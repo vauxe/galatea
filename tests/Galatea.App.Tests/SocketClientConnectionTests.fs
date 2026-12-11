@@ -57,7 +57,9 @@ let tests =
                     Expect.isFalse (Directory.Exists directory) "the client does not create application data"
                 })
             testCaseTask "a malformed admission reply preserves the original wire request for retry" (fun () ->
-                withListener (Protocol.encode hello + "\n") (fun _ _ (stream: NetworkStream) attaching token ->
+                let greeting = "\u3000\r\n" + Protocol.encode hello + "\n"
+
+                withListener greeting (fun _ _ (stream: NetworkStream) attaching token ->
                     task {
                         let! attached = attaching
                         let connection = ok attached
@@ -392,16 +394,20 @@ let tests =
                                             let! next = connection.Read cancellation
                                             Expect.equal next (Some(Ok snapshot)) "buffered notification is retained"
 
-                                            use reader = new StreamReader(stream, leaveOpen = true)
                                             let request = Request.QuitAgent "shutdown"
                                             let! sent = connection.Send(request, cancellation)
                                             Expect.isOk sent "send completes after writing the request"
-                                            let! raw = reader.ReadLineAsync cancellation
 
-                                            Expect.equal
+                                            let expected =
+                                                Encoding.UTF8.GetBytes(ClientProtocol.encode request + "\n")
+
+                                            let raw = Array.zeroCreate<byte> expected.Length
+                                            do! stream.ReadExactlyAsync(raw.AsMemory(), cancellation)
+
+                                            Expect.sequenceEqual
                                                 raw
-                                                (ClientProtocol.encode request)
-                                                "one request is written as one line"
+                                                expected
+                                                "one request is written with a single LF"
 
                                             let reply = ServerFrame.Reply("shutdown", HostReply.Quitting)
 

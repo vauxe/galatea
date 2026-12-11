@@ -1,6 +1,7 @@
 namespace Galatea.Protocol
 
 open System
+open System.Buffers
 open System.Text
 open System.Text.Json
 open Galatea.App.Common
@@ -15,6 +16,13 @@ module internal RequestChecks =
         with :? EncoderFallbackException ->
             None
 
+    let private parseDocument invalidText parse =
+        try
+            Ok(parse ())
+        with
+        | :? ArgumentException -> Error invalidText
+        | :? JsonException as failure -> Error failure.Message
+
     let parseLine maximumBytes invalidText tooLarge (line: string) =
         let size =
             if int64 line.Length * 4L > int64 maximumBytes then
@@ -26,14 +34,29 @@ module internal RequestChecks =
                 Ok()
 
         size
-        |> Result.bind (fun () ->
-            try
-                Ok(JsonDocument.Parse line)
-            with
-            | :? ArgumentException -> Error invalidText
-            | :? JsonException as failure -> Error failure.Message)
+        |> Result.bind (fun () -> parseDocument invalidText (fun () -> JsonDocument.Parse line))
+
+    let parseUtf8Line maximumBytes invalidText tooLarge (line: ReadOnlyMemory<byte>) =
+        if line.Length > maximumBytes then
+            Error tooLarge
+        elif not (Unicode.Utf8.IsValid line.Span) then
+            Error invalidText
+        else
+            parseDocument invalidText (fun () -> JsonDocument.Parse line)
 
     let isBlank (value: string) = String.IsNullOrWhiteSpace value
+
+    let isBlankUtf8 (line: ReadOnlyMemory<byte>) =
+        let bytes = line.Span
+        let mutable offset = 0
+        let mutable blank = true
+
+        while blank && offset < bytes.Length do
+            let status, rune, count = Rune.DecodeFromUtf8(bytes.Slice offset)
+            blank <- status = OperationStatus.Done && Rune.IsWhiteSpace rune
+            offset <- offset + count
+
+        blank
 
     let identity (path: string) (value: string) =
         match utf8Length value with

@@ -58,6 +58,49 @@ let tests =
                 finally
                     File.Delete path
 
+            testCaseTask "UTF-8 frames survive buffer refills and preserve line boundaries"
+            <| fun () ->
+                task {
+                    let first = "first\r\n"
+                    let split = String.replicate (4096 - first.Length - 1) "x" + "界"
+                    let maximum = Utf8.byteCount split + 1
+
+                    use input =
+                        new MemoryStream(
+                            [|
+                                yield! Utf8.encode (first + split + "\r\n")
+                                yield 0xFFuy
+                                yield 10uy
+                                yield! Utf8.encode "last\r"
+                            |]
+                        )
+
+                    let reader = BoundedLineReader(input, maximum)
+                    let read () = reader.ReadUtf8 CancellationToken.None
+
+                    let text =
+                        Option.map (Result.map (fun (frame: ReadOnlyMemory<byte>) -> Utf8.decodeSpan frame.Span))
+
+                    let! short = read ()
+                    let! spanning = read ()
+                    Expect.equal (text short) (Some(Ok "first")) "the next read leaves the earlier frame intact"
+                    Expect.equal (text spanning) (Some(Ok split)) "the exact-limit CRLF frame crosses a UTF-8 split"
+
+                    let! invalid = read ()
+                    Expect.equal invalid (Some(Error "Input line is not valid UTF-8.")) "malformed bytes are refused"
+
+                    let! final = read ()
+                    Expect.equal (text final) (Some(Ok "last\r")) "EOF retains a CR without a following LF"
+
+                    let! eof = read ()
+                    Expect.isNone eof "EOF returns no further frame"
+
+                    use oversized = new MemoryStream(Utf8.encode "界\r\n")
+                    let limited = BoundedLineReader(oversized, 3)
+                    let! exceeded = limited.ReadUtf8 CancellationToken.None
+                    Expect.equal exceeded (Some(Error "Input line exceeds its byte limit.")) "the limit includes the CR"
+                }
+
             testCase "direct file reads traverse a search-only ancestor on Linux"
             <| fun () ->
                 if OperatingSystem.IsLinux() then

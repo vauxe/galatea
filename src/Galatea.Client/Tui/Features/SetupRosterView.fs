@@ -247,7 +247,7 @@ module internal SetupRosterView =
 
         let size (spec: PackReleaseSpec) = $"↓ {mib spec.Bytes:F1} MiB"
 
-        let card title description details download secondary keys =
+        let card (title, description, details, download, secondary, keys) =
             let blank = Ui.empty |> Ui.fixedHeight 1
             let heading = Ui.spans Wrap [ [ Ui.span title (bold palette.Foreground) ] ]
 
@@ -316,13 +316,14 @@ module internal SetupRosterView =
 
         match form.activity with
         | ConfirmDownload spec ->
-            card
-                spec.DisplayName
-                ("Download this companion? " + size spec)
-                [ coloredNote palette.Muted ("Art by " + spec.Author + " · " + spec.License) ]
-                (primary "download" (label "Download companion" "Download") Msg.Download)
-                (btn "back" "Back" Msg.Escape)
+            card (
+                spec.DisplayName,
+                "Download this companion? " + size spec,
+                [ coloredNote palette.Muted ("Art by " + spec.Author + " · " + spec.License) ],
+                primary "download" (label "Download companion" "Download") Msg.Download,
+                btn "back" "Back" Msg.Escape,
                 "Enter confirm · Tab switch · Esc back"
+            )
         | SavingCompanion _ -> statusCard 36 "Saving companion preferences…" []
         | OfferDownload when state.packScan.IsSome ->
             statusCard 32 "Checking local companions…" [ coloredNote palette.Muted "Esc skip · Ctrl+C exit" ]
@@ -336,9 +337,9 @@ module internal SetupRosterView =
             let download = primary "download" caption Msg.Download
             let totalBytes = CompanionReleaseCatalog.all |> List.sumBy _.Bytes
 
-            card
-                "Character companions"
-                $"Download 8 animated 2D companions ({mib totalBytes:F1} MiB), or skip for text only."
+            card (
+                "Character companions",
+                $"Download 8 animated 2D companions ({mib totalBytes:F1} MiB), or skip for text only.",
                 [
                     yield! scanWarning
                     CompanionReleaseCatalog.all
@@ -346,10 +347,11 @@ module internal SetupRosterView =
                     |> String.concat " · "
                     |> coloredNote palette.Foreground
                     coloredNote palette.Muted "Art by ZipZipPipe · CC-BY-NC-SA-4.0 & author sharing statement"
-                ]
-                download
-                (btn "skip" (label "Skip · Text only" "Text only") Msg.SkipCharacter)
+                ],
+                download,
+                btn "skip" (label "Skip · Text only" "Text only") Msg.SkipCharacter,
                 "Enter confirm · Tab switch · Esc skip"
+            )
         | _ ->
             let layout = geometry columns rows
 

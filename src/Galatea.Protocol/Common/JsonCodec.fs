@@ -16,7 +16,7 @@ module JsonCodec =
 
         override this.ToString() = this.path + " " + this.message
 
-    let private error path message =
+    let internal error path message =
         Error { path = path; message = message }
 
     [<NoEquality; NoComparison>]
@@ -27,7 +27,7 @@ module JsonCodec =
                 read: string -> JsonElement -> Result<'T, DecodeError>
             }
 
-    let private codec write read = { write = write; read = read }
+    let internal codec write read = { write = write; read = read }
 
     let private identifierChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".AsSpan())
@@ -43,7 +43,7 @@ module JsonCodec =
         else
             path + "[\"" + JsonEncodedText.Encode(key).ToString() + "\"]"
 
-    let private atProperty path key (failure: DecodeError) =
+    let internal atProperty path key (failure: DecodeError) =
         { failure with
             path = propertyPath path key + failure.path
         }
@@ -52,6 +52,103 @@ module JsonCodec =
         match read "" element with
         | Ok _ as value -> value
         | Error failure -> Error(atProperty path key failure)
+
+    let internal fieldError path key message = error (propertyPath path key) message
+
+    let internal invalidPropertyName path =
+        ValueSome
+            {
+                path = path
+                message = "contains an invalid property name"
+            }
+
+    let private readField path key codec element =
+        readProperty path key codec.read element
+
+    let internal requireField path key codec slot =
+        match slot with
+        | ValueSome element -> readField path key codec element
+        | ValueNone -> fieldError path key "is required"
+
+    let private repeatedField path key =
+        ValueSome
+            {
+                path = propertyPath path key
+                message = "is repeated"
+            }
+
+    let internal storeField path key element (slot: byref<JsonElement voption>) =
+        if slot.IsSome then
+            repeatedField path key
+        else
+            slot <- ValueSome element
+            ValueNone
+
+    let internal storeUnknown
+        path
+        (property: JsonProperty)
+        (first: byref<string | null>)
+        (seen: byref<HashSet<string> | null>)
+        =
+        let name = property.Name
+
+        if isNull first then
+            first <- name
+            ValueNone
+        elif String.Equals(first, name, StringComparison.Ordinal) then
+            repeatedField path name
+        else
+            let names =
+                match seen with
+                | null ->
+                    let names = HashSet<string>(StringComparer.Ordinal)
+                    seen <- names
+                    names
+                | names -> names
+
+            if names.Add name then
+                ValueNone
+            else
+                repeatedField path name
+
+    let internal writeName (w: Utf8JsonWriter) (name: string) (encoded: JsonEncodedText) =
+        if isNull w.Options.Encoder then
+            w.WritePropertyName encoded
+        else
+            w.WritePropertyName name
+
+    let internal keepEarlierField index name (firstIndex: byref<int>) (firstName: byref<string | null>) =
+        if index < firstIndex then
+            firstIndex <- index
+            firstName <- name
+
+    let private readMember path key codec fallback present slot (failure: byref<DecodeError voption>) =
+        match slot, failure with
+        | ValueSome element, ValueNone ->
+            match readField path key codec element with
+            | Ok value -> present value
+            | Error detail ->
+                failure <- ValueSome detail
+                fallback
+        | _ -> fallback
+
+    let internal readPresent path key codec slot (failure: byref<DecodeError voption>) =
+        readMember path key codec Unchecked.defaultof<_> id slot &failure
+
+    let internal readOptional path key codec slot (failure: byref<DecodeError voption>) =
+        readMember path key codec None Some slot &failure
+
+    let internal readDefault path key codec fallback slot (failure: byref<DecodeError voption>) =
+        readMember path key codec fallback id slot &failure
+
+    let internal checkRequired path key (slot: JsonElement voption) (failure: byref<DecodeError voption>) =
+        if failure.IsNone && slot.IsNone then
+            failure <-
+                ValueSome
+                    {
+                        path = propertyPath path key
+                        message = "is required"
+                    }
 
     let encode codec = codec.write
     let decode codec = codec.read "$"
@@ -114,7 +211,7 @@ module JsonCodec =
 
         parsed |> Result.bind (fun doc -> use d = doc in decode codec d.RootElement)
 
-    let private decodeBytesWith limit read (bytes: ReadOnlyMemory<byte>) =
+    let decodeBytes limit codec (bytes: ReadOnlyMemory<byte>) =
         if bytes.Length > limit then
             error "$" $"exceeds {limit} UTF-8 bytes"
         else
@@ -124,10 +221,7 @@ module JsonCodec =
                 with :? JsonException as e ->
                     error (defaultArg (Option.ofObj e.Path) "$") e.Message
 
-            parsed |> Result.bind (fun doc -> use d = doc in read d.RootElement)
-
-    let decodeBytes limit codec bytes =
-        decodeBytesWith limit (decode codec) bytes
+            parsed |> Result.bind (fun doc -> use d = doc in decode codec d.RootElement)
 
     let private scalar write tryRead =
         let read path e =
@@ -438,11 +532,7 @@ module JsonCodec =
 
             get r
             |> Option.iter (fun x ->
-                if isNull w.Options.Encoder then
-                    w.WritePropertyName encoded
-                else
-                    w.WritePropertyName name
-
+                writeName w name encoded
                 inner.write w x)
 
         let build p (xs: Members) =
@@ -470,13 +560,15 @@ module JsonCodec =
     let opt name inner get =
         field name inner Some (fun _ -> Ok None) get
 
-    let optDefault name fallback inner get =
+    let internal validatedFallback inner fallback =
         let encoded = writeElement (fun w -> inner.write w fallback)
 
         match decode inner encoded with
         | Error reason -> invalidArg "fallback" (reason.ToString())
-        | Ok _ -> ()
+        | Ok _ -> fallback
 
+    let optDefault name fallback inner get =
+        let fallback = validatedFallback inner fallback
         field name inner id (fun _ -> Ok fallback) (fun r -> let x = get r in if x = fallback then None else Some x)
 
     let private build fields =
@@ -498,15 +590,6 @@ module JsonCodec =
 
     let objectCodec fields =
         codec (writeObject fields.emit) (objectRead (build fields))
-
-    let internal inputReq name inner =
-        field name inner id (fun () -> error "" "is required") (fun () -> None)
-
-    let internal inputOpt name inner =
-        field name inner Some (fun _ -> Ok None) (fun () -> None)
-
-    let internal decodeObjectBytes limit (fields: Fields<unit, 'T>) bytes =
-        decodeBytesWith limit (objectRead (build fields) "$") bytes
 
     let exclusiveFields first second bothPresent =
         refineWith $"cannot contain both {first} and {second}." (bothPresent >> not)

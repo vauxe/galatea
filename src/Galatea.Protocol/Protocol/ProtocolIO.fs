@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open System
 open System.Text.Json
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -34,27 +35,36 @@ module Protocol =
                 | Error text -> problem None text
                 | Ok id -> problem (Some id) (string failure)
 
-    let decode maximumBytes (line: string) : Result<Request, ProtocolProblem> =
-        match
-            RequestChecks.parseLine
-                maximumBytes
-                "Input is not valid UTF-8 text."
-                "Input line exceeds its byte limit."
-                line
-        with
+    let private decodeLine parse maximumBytes line =
+        match parse maximumBytes "Input is not valid UTF-8 text." "Input line exceeds its byte limit." line with
         | Error detail -> problem None detail
-        | Ok document ->
+        | Ok(document: JsonDocument) ->
             use document = document
             decodeRoot document.RootElement
+
+    let decode maximumBytes line =
+        decodeLine RequestChecks.parseLine maximumBytes line
+
+    /// Validate and decode a UTF-8 request frame.
+    let internal decodeUtf8 maximumBytes line =
+        decodeLine RequestChecks.parseUtf8Line maximumBytes line
 
     let encode = JsonCodec.encodeToString FrameCodec.server
     let encodeStatus = JsonCodec.encodeToString ProtocolCodecs.hostStatusSnapshot
     let encodeWorktreeReply = JsonCodec.encodeToString ProtocolCodecs.worktreeReply
 
+    let internal withLineEnding (payload: ReadOnlyMemory<byte>) =
+        let bytes = GC.AllocateUninitializedArray<byte>(payload.Length + 1)
+        payload.Span.CopyTo(bytes)
+        bytes[payload.Length] <- 10uy
+        ReadOnlyMemory bytes
+
 /// Client encoding and notification decoding for the shared client protocol.
 module ClientProtocol =
     let encode (request: Request) =
         JsonCodec.encodeToString FrameCodec.request request
+
+    let internal encodeUtf8 = JsonCodec.encodeToMemory FrameCodec.request
 
     let internal matchesTextRange (range: HistoryRange) total (slice: RecordTextSlice) =
         slice.range_start = range.offset
@@ -91,15 +101,10 @@ module ClientProtocol =
             | Some id -> ClientReadError.InvalidReply(id, text)
             | None -> ClientReadError.Connection text
 
-    /// Decodes one notification line. A malformed query reply reports its error to the waiting request.
-    let internal readFrame maximumBytes (line: string) =
-        RequestChecks.parseLine
-            maximumBytes
-            "ServerFrame is not valid UTF-8 text."
-            "ServerFrame exceeds its byte limit."
-            line
+    let private readLine parse maximumBytes line =
+        parse maximumBytes "ServerFrame is not valid UTF-8 text." "ServerFrame exceeds its byte limit." line
         |> Result.mapError ClientReadError.Connection
-        |> Result.bind (fun document ->
+        |> Result.bind (fun (document: JsonDocument) ->
             use document = document
             let root = document.RootElement
 
@@ -110,3 +115,11 @@ module ClientProtocol =
                     Error "Conflicting targets in host frame."
                 | notification -> Ok notification)
             |> Result.mapError (readError root))
+
+    /// Decodes one notification line. A malformed query reply reports its error to the waiting request.
+    let internal readFrame maximumBytes line =
+        readLine RequestChecks.parseLine maximumBytes line
+
+    /// Validate and decode a UTF-8 server frame.
+    let internal readFrameUtf8 maximumBytes line =
+        readLine RequestChecks.parseUtf8Line maximumBytes line

@@ -2873,14 +2873,23 @@ let private apiKeyConfiguration kind endpoint key =
 
     config |> withApiKey (CredentialSource.Environment key)
 
+let private readWithClient client clock (model, url, headers, body, onEvent, cancellation) =
+    ProviderHttpStream.readWith
+        client
+        clock
+        ProviderHttpStream.responseHeadersTimeout
+        ProviderHttpStream.bodyInactivityTimeout
+        ProviderHttpStream.responseTimeout
+        model
+        url
+        headers
+        body
+        onEvent
+        cancellation
+
 let private testAdapterFor client clock config =
     scopeWithTransport
-        (ProviderHttpStream.readWith
-            client
-            clock
-            ProviderHttpStream.responseHeadersTimeout
-            ProviderHttpStream.bodyInactivityTimeout
-            ProviderHttpStream.responseTimeout)
+        (readWithClient client clock)
         config
         noFiles
         (RegistrationSources createSource)
@@ -2932,7 +2941,7 @@ let private officialContractTests =
     let run transport =
         runWithCatalog (fun _ _ -> None) transport
 
-    let reply kind inspect _ url _ body onEvent _ =
+    let reply kind inspect (_, url, _, body, onEvent, _) =
         inspect url body
 
         let response =
@@ -3417,7 +3426,7 @@ let private officialContractTests =
                         task {
                             let slug = history.settings.model
 
-                            let unexpected _ _ _ _ _ _ =
+                            let unexpected _ =
                                 failtestf "Rejected model %s reached transport" slug
 
                             let! result = run unexpected (configuration kind endpoint) noFiles history
@@ -3980,7 +3989,7 @@ let private deadlineTests =
 
                     let adapter =
                         scopeWithTransport
-                            (fun _ _ _ _ _ _ -> failtest "Over-budget request reached transport.")
+                            (fun _ -> failtest "Over-budget request reached transport.")
                             (apiKeyConfiguration ProviderKind.OpenAi "https://provider.invalid" key)
                             files
                             (RegistrationSources createSource)
@@ -4747,7 +4756,7 @@ let private scopeTests =
                 task {
                     let mutable sent = ""
 
-                    let transport _ _ _ body (event: JsonElement -> Next) _ =
+                    let transport (_, _, _, body, event: JsonElement -> Next, _) =
                         sent <- (RequestPayload.toJson body)
 
                         let raw =
@@ -4858,7 +4867,7 @@ let private persistentScopeTests =
 
                         let sent = ResizeArray<_>()
 
-                        let transport _ _ headers body onEvent _ =
+                        let transport (_, _, headers, body, onEvent, _) =
                             sent.Add(headers, (RequestPayload.toJson body))
 
                             match onEvent (element responsesTurn) with
@@ -4970,7 +4979,7 @@ let private persistentScopeTests =
 
                                     let mutable submitted = ""
 
-                                    let transport _ _ _ body onEvent _ =
+                                    let transport (_, _, _, body, onEvent, _) =
                                         submitted <- (RequestPayload.toJson body)
 
                                         match onEvent (element raw) with
@@ -5418,7 +5427,7 @@ let private boundaryRegressionTests =
                         let model = resolveModel config configured fixtureScope
                         let history = ChatDialect.decode model (element chatTurn) |> decoded
 
-                        let transport _ _ _ body onEvent _ =
+                        let transport (_, _, _, body, onEvent, _) =
                             Expect.isFalse
                                 ((RequestPayload.toJson body).Contains "marker-thought")
                                 "credential failure renders neutral history"
@@ -5515,7 +5524,7 @@ let private boundaryRegressionTests =
 
                         let mutable bodies = []
 
-                        let transport _ _ _ body onEvent _ =
+                        let transport (_, _, _, body, onEvent, _) =
                             bodies <- parseRendered body :: bodies
                             onEvent (element chatTurn) |> ignore
                             Task.FromResult(Ok StreamEnd.Complete)
@@ -5787,20 +5796,12 @@ let private boundaryRegressionTests =
                                     return new HttpResponseMessage(HttpStatusCode.OK, Content = content)
                                 })
 
-                        let transport =
-                            ProviderHttpStream.readWith
-                                client
-                                TimeProvider.System
-                                ProviderHttpStream.responseHeadersTimeout
-                                ProviderHttpStream.bodyInactivityTimeout
-                                ProviderHttpStream.responseTimeout
-
                         let adapter =
                             ProviderScope.createAdapter
                                 (fun _ _ -> None)
                                 (fun () -> None)
                                 true
-                                transport
+                                (readWithClient client TimeProvider.System)
                                 (apiKeyConfiguration kind endpoint key)
                                 noFiles
                                 (RegistrationSources createSource)

@@ -121,7 +121,7 @@ module ClientPreferences =
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
     let private preferencesCodec: JsonCodec.Codec<ClientPreferences> =
-        let companion =
+        let companionCodec =
             JsonCodec.rawJson
             |> JsonCodec.tryMap
                 (fun value ->
@@ -131,7 +131,7 @@ module ClientPreferences =
                         CompanionOptions.tryParse value)
                 CompanionOptions.toJson
 
-        let avatar =
+        let avatarCodec =
             JsonCodec.rawJson
             |> JsonCodec.tryMap
                 (fun value ->
@@ -141,25 +141,138 @@ module ClientPreferences =
                         AvatarOptions.tryParse value |> Result.bind (ofOption "cannot be null"))
                 (Some >> AvatarOptions.toJson)
 
-        let theme = JsonCodec.string |> JsonCodec.tryMap ClientTheme.parse _.key
+        let themeCodec = JsonCodec.string |> JsonCodec.tryMap ClientTheme.parse _.key
 
-        let notifications =
+        let notificationsCodec =
             JsonCodec.string |> JsonCodec.tryMap NotificationMode.parse _.key
 
-        JsonCodec.record (fun companion avatar theme notifications backdropDim ->
-            {
-                companion = companion
-                avatar = avatar
-                theme = theme
-                notifications = notifications
-                backdropDim = backdropDim
-            })
-        |> JsonCodec.optDefault "companion" defaults.companion companion _.companion
-        |> JsonCodec.opt "avatar" avatar _.avatar
-        |> JsonCodec.optDefault "theme" defaults.theme theme _.theme
-        |> JsonCodec.optDefault "notifications" defaults.notifications notifications _.notifications
-        |> JsonCodec.optDefault "backdrop_dim" defaults.backdropDim JsonCodec.int _.backdropDim
-        |> JsonCodec.objectCodec
+        let companionFallback =
+            JsonCodec.validatedFallback companionCodec defaults.companion
+
+        let themeFallback = JsonCodec.validatedFallback themeCodec defaults.theme
+
+        let notificationsFallback =
+            JsonCodec.validatedFallback notificationsCodec defaults.notifications
+
+        let backdropDimFallback =
+            JsonCodec.validatedFallback JsonCodec.int defaults.backdropDim
+
+        let companionKey = JsonEncodedText.Encode "companion"
+        let avatarKey = JsonEncodedText.Encode "avatar"
+        let themeKey = JsonEncodedText.Encode "theme"
+        let notificationsKey = JsonEncodedText.Encode "notifications"
+        let backdropDimKey = JsonEncodedText.Encode "backdrop_dim"
+
+        let write (writer: Utf8JsonWriter) (preferences: ClientPreferences) =
+            writer.WriteStartObject()
+
+            if preferences.companion <> companionFallback then
+                JsonCodec.writeName writer "companion" companionKey
+                JsonCodec.encode companionCodec writer preferences.companion
+
+            match preferences.avatar with
+            | Some avatar ->
+                JsonCodec.writeName writer "avatar" avatarKey
+                JsonCodec.encode avatarCodec writer avatar
+            | None -> ()
+
+            if preferences.theme <> themeFallback then
+                JsonCodec.writeName writer "theme" themeKey
+                JsonCodec.encode themeCodec writer preferences.theme
+
+            if preferences.notifications <> notificationsFallback then
+                JsonCodec.writeName writer "notifications" notificationsKey
+                JsonCodec.encode notificationsCodec writer preferences.notifications
+
+            if preferences.backdropDim <> backdropDimFallback then
+                JsonCodec.writeName writer "backdrop_dim" backdropDimKey
+                JsonCodec.encode JsonCodec.int writer preferences.backdropDim
+
+            writer.WriteEndObject()
+
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                JsonCodec.error path "must be an object"
+            else
+                let mutable companionSlot = ValueNone
+                let mutable avatarSlot = ValueNone
+                let mutable themeSlot = ValueNone
+                let mutable notificationsSlot = ValueNone
+                let mutable backdropDimSlot = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- JsonCodec.invalidPropertyName path
+                    elif property.NameEquals companionKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "companion" property.Value &companionSlot
+                    elif property.NameEquals avatarKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "avatar" property.Value &avatarSlot
+                    elif property.NameEquals themeKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "theme" property.Value &themeSlot
+                    elif property.NameEquals notificationsKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "notifications" property.Value &notificationsSlot
+                    elif property.NameEquals backdropDimKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "backdrop_dim" property.Value &backdropDimSlot
+                    else
+                        failure <- JsonCodec.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let backdropDim =
+                            JsonCodec.readDefault
+                                path
+                                "backdrop_dim"
+                                JsonCodec.int
+                                backdropDimFallback
+                                backdropDimSlot
+                                &failure
+
+                        let notifications =
+                            JsonCodec.readDefault
+                                path
+                                "notifications"
+                                notificationsCodec
+                                notificationsFallback
+                                notificationsSlot
+                                &failure
+
+                        let theme =
+                            JsonCodec.readDefault path "theme" themeCodec themeFallback themeSlot &failure
+
+                        let avatar = JsonCodec.readOptional path "avatar" avatarCodec avatarSlot &failure
+
+                        let companion =
+                            JsonCodec.readDefault
+                                path
+                                "companion"
+                                companionCodec
+                                companionFallback
+                                companionSlot
+                                &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok
+                                {
+                                    companion = companion
+                                    avatar = avatar
+                                    theme = theme
+                                    notifications = notifications
+                                    backdropDim = backdropDim
+                                }
+                    | name -> JsonCodec.fieldError path name "is not a known field"
+
+        JsonCodec.codec write read
 
     let private parse text =
         StrictJson.withParsedObject "Preferences" text (fun root ->

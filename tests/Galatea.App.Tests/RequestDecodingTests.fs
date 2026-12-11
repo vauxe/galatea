@@ -511,6 +511,18 @@ let tests =
                 Expect.isOk (Protocol.decode size raw) "the exact byte limit is accepted"
                 Expect.isError (Protocol.decode (size - 1) raw) "a multibyte frame exceeds a smaller limit"
 
+                let bytes = ReadOnlyMemory(Utf8.encode raw)
+
+                Expect.equal
+                    (Protocol.decodeUtf8 size bytes)
+                    (Protocol.decode size raw)
+                    "UTF-8 decodes the same request"
+
+                Expect.equal
+                    (Protocol.decodeUtf8 (size - 1) bytes)
+                    (Protocol.decode (size - 1) raw)
+                    "UTF-8 preserves the size refusal"
+
                 let malformed = raw.Replace("界", string (char 0xD800))
 
                 Expect.equal
@@ -582,6 +594,39 @@ let tests =
                     "$.args.sections[0].kind is repeated"
                     (TestJson.currentFrame
                         """{"type":"request","id":"s","op":"settings","args":{"kind":"update","expected_version":"v","sections":[{"kind":"model","\u006bind":"model"}]}}""")
+
+            testCase "request shape reports structural errors in property order"
+            <| fun () ->
+                for properties, expected in
+                    [
+                        """"first":0,"other":1""", "$.first is not a known field"
+                        """"first":0,"other":1,"\u006fther":2,"args":null""", "$.other is repeated"
+                        """"first":0,"\u0066irst":1,"\uD800":2""", "$.first is repeated"
+                        """"first":0,"args":null,"other":1,"\u0066irst":2""", "$.args is repeated"
+                        """"first":0,"other":1,"\uD800":2,"\u0066irst":3""", "$ contains an invalid property name"
+                    ] do
+                    let raw =
+                        """{"type":"request","id":"r","args":{},"""
+                        + properties
+                        + ""","op":"host.quit"}"""
+
+                    refuses (Some "r") expected (TestJson.currentFrame raw)
+
+            testCase "a malformed request operation takes precedence over shape errors"
+            <| fun () ->
+                for operation, expected in
+                    [
+                        "", "$.op is required and must be a unique string"
+                        ""","op":null""", "$.op is required and must be a unique string"
+                        ""","op":"host.quit","\u006fp":"host.quit" """, "$.op is required and must be a unique string"
+                        ""","op":"unknown" """, "$.op is not a known case"
+                    ] do
+                    let raw =
+                        """{"type":"request","id":"r","args":{},"first":0,"other":1,"\u006fther":2,"\uD800":3"""
+                        + operation
+                        + "}"
+
+                    refuses (Some "r") expected (TestJson.currentFrame raw)
 
             testCase "message target variants are closed"
             <| fun () ->
@@ -828,4 +873,28 @@ let tests =
                     Expect.isError
                         (Protocol.decode 4096 ("{\"kind\":\"quit_agent\",\"id\":\"" + text + "\"}"))
                         "an unpaired surrogate is not valid text"
+
+            testCase "malformed UTF-8 bytes refuse before request correlation"
+            <| fun () ->
+                let raw =
+                    TestJson.currentFrame """{"type":"request","id":"q","op":"host.quit","args":{"extra":"~"}}"""
+
+                let bytes =
+                    Utf8.encode raw
+                    |> Array.map (fun byte -> if byte = 0x7Euy then 0xFFuy else byte)
+                    |> ReadOnlyMemory
+
+                let refused maximum text =
+                    Expect.equal
+                        (Protocol.decodeUtf8 maximum bytes)
+                        (Error
+                            {
+                                owner = ProblemOwner.Host
+                                code = ProblemCode.InvalidRequest
+                                text = text
+                            })
+                        "the line is refused before JSON fields are decoded"
+
+                refused bytes.Length "Input is not valid UTF-8 text."
+                refused (bytes.Length - 1) "Input line exceeds its byte limit."
         ]

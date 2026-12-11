@@ -794,7 +794,18 @@ module ConversationView =
 
             configureKeys bindings)
 
-    let internal elementWithChrome = readingElement
+    let internal elementWithChrome
+        key
+        palette
+        snapshot
+        dispatch
+        configureKeys
+        spineTip
+        pulse
+        rewindScrub
+        showPreviousUser
+        =
+        readingElement key palette snapshot dispatch configureKeys spineTip pulse rewindScrub showPreviousUser
 
     let elementFromSnapshot key palette snapshot dispatch configureKeys =
         readingElement key palette snapshot dispatch configureKeys None "⠋" None false

@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open System.Text.Json
 open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
@@ -220,23 +221,110 @@ type CapabilityQuery =
     member this.page_size = this.fields.page_size
 
 module CapabilityQuery =
-    let private fields =
-        JsonCodec.record (fun session_id profile query cursor page_size ->
-            {
-                session_id = session_id
-                profile = profile
-                query = query
-                cursor = cursor
-                page_size = page_size
-            })
-        |> JsonCodec.opt "session_id" ProtocolFields.identity (fun (x: CapabilityQueryFields) -> x.session_id)
-        |> JsonCodec.opt "profile" ProtocolFields.profileName _.profile
-        |> JsonCodec.req "query" (JsonCodec.stringLength 0 256) _.query
-        |> JsonCodec.opt "cursor" JsonCodec.string _.cursor
-        |> JsonCodec.req "page_size" (ProtocolFields.sizedPage 100) _.page_size
-        |> JsonCodec.objectCodec
-        |> JsonCodec.exclusiveFields "session_id" "profile" (fun query ->
-            query.session_id.IsSome && query.profile.IsSome)
+    module J = JsonCodec
+
+    let private fields: J.Codec<CapabilityQueryFields> =
+        let sessionName = JsonEncodedText.Encode "session_id"
+        let profileName = JsonEncodedText.Encode "profile"
+        let queryName = JsonEncodedText.Encode "query"
+        let cursorName = JsonEncodedText.Encode "cursor"
+        let pageSizeName = JsonEncodedText.Encode "page_size"
+        let queryCodec = J.stringLength 0 256
+        let pageSizeCodec = ProtocolFields.sizedPage 100
+
+        let write (writer: Utf8JsonWriter) (query: CapabilityQueryFields) =
+            writer.WriteStartObject()
+
+            match query.session_id with
+            | Some session ->
+                J.writeName writer "session_id" sessionName
+                J.encode ProtocolFields.identity writer session
+            | None -> ()
+
+            match query.profile with
+            | Some profile ->
+                J.writeName writer "profile" profileName
+                J.encode ProtocolFields.profileName writer profile
+            | None -> ()
+
+            J.writeName writer "query" queryName
+            J.encode queryCodec writer query.query
+
+            match query.cursor with
+            | Some cursor ->
+                J.writeName writer "cursor" cursorName
+                J.encode J.string writer cursor
+            | None -> ()
+
+            J.writeName writer "page_size" pageSizeName
+            J.encode pageSizeCodec writer query.page_size
+            writer.WriteEndObject()
+
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                J.error path "must be an object"
+            else
+                let mutable session = ValueNone
+                let mutable profile = ValueNone
+                let mutable query = ValueNone
+                let mutable cursor = ValueNone
+                let mutable pageSize = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- J.invalidPropertyName path
+                    elif property.NameEquals sessionName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "session_id" property.Value &session
+                    elif property.NameEquals profileName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "profile" property.Value &profile
+                    elif property.NameEquals queryName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "query" property.Value &query
+                    elif property.NameEquals cursorName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "cursor" property.Value &cursor
+                    elif property.NameEquals pageSizeName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "page_size" property.Value &pageSize
+                    else
+                        failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let size = J.readPresent path "page_size" pageSizeCodec pageSize &failure
+                        let after = J.readOptional path "cursor" J.string cursor &failure
+                        let text = J.readPresent path "query" queryCodec query &failure
+
+                        let profileName =
+                            J.readOptional path "profile" ProtocolFields.profileName profile &failure
+
+                        let sessionId =
+                            J.readOptional path "session_id" ProtocolFields.identity session &failure
+
+                        J.checkRequired path "query" query &failure
+                        J.checkRequired path "page_size" pageSize &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok
+                                {
+                                    session_id = sessionId
+                                    profile = profileName
+                                    query = text
+                                    cursor = after
+                                    page_size = size
+                                }
+                    | name -> J.fieldError path name "is not a known field"
+
+        J.codec write read
+        |> J.exclusiveFields "session_id" "profile" (fun query -> query.session_id.IsSome && query.profile.IsSome)
 
     let create input =
         JsonCodec.checkValue fields input |> Result.map CapabilityQuery

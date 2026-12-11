@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Threading
 open System.IO
 open System.Text
+open System.Text.Json
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.App.Providers
@@ -101,22 +102,124 @@ module Config =
         |> JsonCodec.objectCodec
 
     let private profileFile: JsonCodec.Codec<ProviderProfile> =
-        JsonCodec.record (fun name definition maxTokens contextWindow contextWindowAuto reasoningSummary ->
-            {
-                name = name
-                definition = definition
-                maxTokens = maxTokens
-                contextWindow = contextWindow
-                contextWindowAuto = contextWindowAuto
-                reasoningSummary = reasoningSummary
-            })
-        |> JsonCodec.req "name" JsonCodec.string (fun (value: ProviderProfile) -> value.name)
-        |> JsonCodec.req "definition" ProtocolCodecs.providerDto _.definition
-        |> JsonCodec.req "max_tokens" JsonCodec.int64 _.maxTokens
-        |> JsonCodec.req "context_window" JsonCodec.int64 _.contextWindow
-        |> JsonCodec.opt "context_window_auto" JsonCodec.bool _.contextWindowAuto
-        |> JsonCodec.opt "reasoning_summary" ProtocolCodecs.reasoningSummary _.reasoningSummary
-        |> JsonCodec.objectCodec
+        let nameKey = JsonEncodedText.Encode "name"
+        let definitionKey = JsonEncodedText.Encode "definition"
+        let maxTokensKey = JsonEncodedText.Encode "max_tokens"
+        let contextWindowKey = JsonEncodedText.Encode "context_window"
+        let contextWindowAutoKey = JsonEncodedText.Encode "context_window_auto"
+        let reasoningSummaryKey = JsonEncodedText.Encode "reasoning_summary"
+
+        let write (writer: Utf8JsonWriter) (profile: ProviderProfile) =
+            writer.WriteStartObject()
+            JsonCodec.writeName writer "name" nameKey
+            JsonCodec.encode JsonCodec.string writer profile.name
+            JsonCodec.writeName writer "definition" definitionKey
+            JsonCodec.encode ProtocolCodecs.providerDto writer profile.definition
+            JsonCodec.writeName writer "max_tokens" maxTokensKey
+            JsonCodec.encode JsonCodec.int64 writer profile.maxTokens
+            JsonCodec.writeName writer "context_window" contextWindowKey
+            JsonCodec.encode JsonCodec.int64 writer profile.contextWindow
+
+            match profile.contextWindowAuto with
+            | Some value ->
+                JsonCodec.writeName writer "context_window_auto" contextWindowAutoKey
+                JsonCodec.encode JsonCodec.bool writer value
+            | None -> ()
+
+            match profile.reasoningSummary with
+            | Some value ->
+                JsonCodec.writeName writer "reasoning_summary" reasoningSummaryKey
+                JsonCodec.encode ProtocolCodecs.reasoningSummary writer value
+            | None -> ()
+
+            writer.WriteEndObject()
+
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                JsonCodec.error path "must be an object"
+            else
+                let mutable nameSlot = ValueNone
+                let mutable definitionSlot = ValueNone
+                let mutable maxTokensSlot = ValueNone
+                let mutable contextWindowSlot = ValueNone
+                let mutable contextWindowAutoSlot = ValueNone
+                let mutable reasoningSummarySlot = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- JsonCodec.invalidPropertyName path
+                    elif property.NameEquals nameKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "name" property.Value &nameSlot
+                    elif property.NameEquals definitionKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "definition" property.Value &definitionSlot
+                    elif property.NameEquals maxTokensKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "max_tokens" property.Value &maxTokensSlot
+                    elif property.NameEquals contextWindowKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "context_window" property.Value &contextWindowSlot
+                    elif property.NameEquals contextWindowAutoKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "context_window_auto" property.Value &contextWindowAutoSlot
+                    elif property.NameEquals reasoningSummaryKey.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "reasoning_summary" property.Value &reasoningSummarySlot
+                    else
+                        failure <- JsonCodec.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let reasoningSummary =
+                            JsonCodec.readOptional
+                                path
+                                "reasoning_summary"
+                                ProtocolCodecs.reasoningSummary
+                                reasoningSummarySlot
+                                &failure
+
+                        let contextWindowAuto =
+                            JsonCodec.readOptional
+                                path
+                                "context_window_auto"
+                                JsonCodec.bool
+                                contextWindowAutoSlot
+                                &failure
+
+                        let contextWindow =
+                            JsonCodec.readPresent path "context_window" JsonCodec.int64 contextWindowSlot &failure
+
+                        let maxTokens =
+                            JsonCodec.readPresent path "max_tokens" JsonCodec.int64 maxTokensSlot &failure
+
+                        let definition =
+                            JsonCodec.readPresent path "definition" ProtocolCodecs.providerDto definitionSlot &failure
+
+                        let name = JsonCodec.readPresent path "name" JsonCodec.string nameSlot &failure
+                        JsonCodec.checkRequired path "name" nameSlot &failure
+                        JsonCodec.checkRequired path "definition" definitionSlot &failure
+                        JsonCodec.checkRequired path "max_tokens" maxTokensSlot &failure
+                        JsonCodec.checkRequired path "context_window" contextWindowSlot &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok
+                                {
+                                    name = name
+                                    definition = definition
+                                    maxTokens = maxTokens
+                                    contextWindow = contextWindow
+                                    contextWindowAuto = contextWindowAuto
+                                    reasoningSummary = reasoningSummary
+                                }
+                    | name -> JsonCodec.fieldError path name "is not a known field"
+
+        JsonCodec.codec write read
 
     let internal storeDirectory directory = Path.Combine(directory, "agent")
 

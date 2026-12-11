@@ -385,7 +385,7 @@ module ProviderScope =
                         | Error failure -> return Error(Fault.toProviderError false failure)
                         | Ok(model, extraHeaders, body) ->
                             let! transported =
-                                transport model url (headers @ extraHeaders) body (onEvent model) cancellation
+                                transport (model, url, headers @ extraHeaders, body, onEvent model, cancellation)
 
                             return
                                 transported

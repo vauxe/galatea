@@ -193,7 +193,8 @@ module internal ProviderHttpStream =
             | TransportFailure.Recognized reason -> return Error { reason with submitted = submitted }
         }
 
-    let read model url headers body onEvent cancellation =
+    // Group the injected transport's inputs to avoid deep generic expansion in NativeAOT.
+    let read (model, url, headers, body, onEvent, cancellation) =
         readWith
             ProviderClient.http
             TimeProvider.System

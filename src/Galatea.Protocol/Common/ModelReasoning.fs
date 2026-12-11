@@ -54,21 +54,107 @@ type AvailableModel =
     }
 
 module AvailableModel =
+    module J = JsonCodec
+
     let codec: JsonCodec.Codec<AvailableModel> =
-        JsonCodec.record (fun slug display_name reasoning_levels context_window default_reasoning_level ->
-            {
-                slug = slug
-                display_name = display_name
-                reasoning_levels = reasoning_levels
-                context_window = context_window
-                default_reasoning_level = default_reasoning_level
-            })
-        |> JsonCodec.req "slug" JsonCodec.string (fun (x: AvailableModel) -> x.slug)
-        |> JsonCodec.req "display_name" JsonCodec.string _.display_name
-        |> JsonCodec.opt "reasoning_levels" (JsonCodec.list JsonCodec.string) _.reasoning_levels
-        |> JsonCodec.opt "context_window" JsonCodec.int64 _.context_window
-        |> JsonCodec.opt "default_reasoning_level" JsonCodec.string _.default_reasoning_level
-        |> JsonCodec.objectCodec
+        let slugName = JsonEncodedText.Encode "slug"
+        let displayName = JsonEncodedText.Encode "display_name"
+        let levelsName = JsonEncodedText.Encode "reasoning_levels"
+        let contextName = JsonEncodedText.Encode "context_window"
+        let defaultLevelName = JsonEncodedText.Encode "default_reasoning_level"
+        let levelsCodec = J.list J.string
+
+        let write (writer: Utf8JsonWriter) (model: AvailableModel) =
+            writer.WriteStartObject()
+            J.writeName writer "slug" slugName
+            J.encode J.string writer model.slug
+            J.writeName writer "display_name" displayName
+            J.encode J.string writer model.display_name
+
+            match model.reasoning_levels with
+            | Some levels ->
+                J.writeName writer "reasoning_levels" levelsName
+                J.encode levelsCodec writer levels
+            | None -> ()
+
+            match model.context_window with
+            | Some context ->
+                J.writeName writer "context_window" contextName
+                J.encode J.int64 writer context
+            | None -> ()
+
+            match model.default_reasoning_level with
+            | Some level ->
+                J.writeName writer "default_reasoning_level" defaultLevelName
+                J.encode J.string writer level
+            | None -> ()
+
+            writer.WriteEndObject()
+
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                J.error path "must be an object"
+            else
+                let mutable slug = ValueNone
+                let mutable display = ValueNone
+                let mutable levels = ValueNone
+                let mutable context = ValueNone
+                let mutable defaultLevel = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- J.invalidPropertyName path
+                    elif property.NameEquals slugName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "slug" property.Value &slug
+                    elif property.NameEquals displayName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "display_name" property.Value &display
+                    elif property.NameEquals levelsName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "reasoning_levels" property.Value &levels
+                    elif property.NameEquals contextName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "context_window" property.Value &context
+                    elif property.NameEquals defaultLevelName.EncodedUtf8Bytes then
+                        failure <- J.storeField path "default_reasoning_level" property.Value &defaultLevel
+                    else
+                        failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let defaultReasoningLevel =
+                            J.readOptional path "default_reasoning_level" J.string defaultLevel &failure
+
+                        let contextWindow = J.readOptional path "context_window" J.int64 context &failure
+
+                        let reasoningLevels =
+                            J.readOptional path "reasoning_levels" levelsCodec levels &failure
+
+                        let displayText = J.readPresent path "display_name" J.string display &failure
+                        let modelSlug = J.readPresent path "slug" J.string slug &failure
+                        J.checkRequired path "slug" slug &failure
+                        J.checkRequired path "display_name" display &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok
+                                {
+                                    slug = modelSlug
+                                    display_name = displayText
+                                    reasoning_levels = reasoningLevels
+                                    context_window = contextWindow
+                                    default_reasoning_level = defaultReasoningLevel
+                                }
+                    | name -> J.fieldError path name "is not a known field"
+
+        J.codec write read
 
     let bounded (project: 'a -> AvailableModel) (models: 'a seq) =
         let valid limit value =

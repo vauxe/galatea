@@ -146,6 +146,8 @@ let private existingTests =
                     for notification in roundTrips do
                         let wire = Protocol.encode notification
                         Expect.equal (decode wire) (Ok notification) wire
+                        let bytes = ReadOnlyMemory(Utf8.encode wire)
+                        Expect.equal (ClientProtocol.readFrameUtf8 bytes.Length bytes) (Ok notification) wire
 
                 testCase "draft capability pages omit the session ID and validate inherited tool lists"
                 <| fun () ->
@@ -307,6 +309,86 @@ let private existingTests =
                     Expect.isError
                         (ClientProtocol.readFrame 10 (Protocol.encode (ServerFrame.Reply("q", HostReply.Quitting))))
                         "line limit"
+
+                testCase "disallowed and unknown fields follow document order after structural checks"
+                <| fun () ->
+                    for properties, expected in
+                        [
+                            """"id":"x","first":0,"other":1""", "$.id is not a known field"
+                            """"first":0,"id":"x","other":1""", "$.first is not a known field"
+                            """"id":"x","first":0,"other":1,"\u006fther":2""", "$.other is repeated"
+                            """"first":0,"id":"x","\u0069d":"y","\u0066irst":1""", "$.id is repeated"
+                        ] do
+                        let raw =
+                            """{"type":"event","data":{},""" + properties + ""","event":"host.stopping"}"""
+
+                        Expect.equal
+                            (decode (TestJson.currentFrame raw))
+                            (Error(ClientReadError.Connection expected))
+                            raw
+
+                testCase "recognized replies check envelope shape before result shape"
+                <| fun () ->
+                    let result =
+                        """"result":{"first":0,"other":1,"\u006fther":2,"\uD800":3,"op":"host.quit"}"""
+
+                    for envelope, expected in
+                        [
+                            "", "$.result.other is repeated"
+                            ""","first":0,"other":1,"\u006fther":2""", "$.other is repeated"
+                            ""","first":0,"other":1""", "$.first is not a known field"
+                        ] do
+                        let raw = """{"type":"reply","id":"r",""" + result + envelope + "}"
+                        Expect.equal (decode (TestJson.currentFrame raw)) (invalidReply "r" expected) raw
+
+                testCase "malformed reply and event discriminators take precedence over shape errors"
+                <| fun () ->
+                    for resultOp, expected in
+                        [
+                            "", "$.result.op is required and must be a unique string"
+                            ""","op":null""", "$.result.op is required and must be a unique string"
+                            ""","op":"host.quit","\u006fp":"unknown" """,
+                            "$.result.op is required and must be a unique string"
+                            ""","op":"unknown" """, "$.result.op is not a known case"
+                        ] do
+                        let raw =
+                            """{"type":"reply","id":"r","first":0,"other":1,"\u006fther":2,"result":{"first":0,"other":1,"\u006fther":2"""
+                            + resultOp
+                            + "}}"
+
+                        Expect.equal (decode (TestJson.currentFrame raw)) (invalidReply "r" expected) raw
+
+                    for event, expected in
+                        [
+                            """"event":null""", "$.event is required and must be a unique string"
+                            """"event":"unknown" """, "$.event is not a known case"
+                        ] do
+                        let raw = """{"type":"event","first":0,"other":1,"\u006fther":2,""" + event + "}"
+
+                        Expect.equal
+                            (decode (TestJson.currentFrame raw))
+                            (Error(ClientReadError.Connection expected))
+                            raw
+
+                testCase "malformed UTF-8 bytes refuse before reply correlation"
+                <| fun () ->
+                    let raw =
+                        TestJson.currentFrame """{"type":"reply","id":"r","result":{"op":"host.quit","extra":"~"}}"""
+
+                    let bytes =
+                        Utf8.encode raw
+                        |> Array.map (fun byte -> if byte = 0x7Euy then 0xFFuy else byte)
+                        |> ReadOnlyMemory
+
+                    Expect.equal
+                        (ClientProtocol.readFrameUtf8 bytes.Length bytes)
+                        (Error(ClientReadError.Connection "ServerFrame is not valid UTF-8 text."))
+                        "malformed UTF-8 inside an unknown field fails at the line boundary"
+
+                    Expect.equal
+                        (ClientProtocol.readFrameUtf8 (bytes.Length - 1) bytes)
+                        (Error(ClientReadError.Connection "ServerFrame exceeds its byte limit."))
+                        "the byte limit takes precedence over UTF-8 validation"
             ]
     ]
 

@@ -4,9 +4,8 @@ open System
 
 // Each # declaration starts a codec. Record and tuple rows use wire[=member] codec,
 // prefixed with ? for optional fields and ?wire!default for defaulted fields.
-// Union rows use Case wire-tag | fields. $name refers to a parameter and @name inserts a pipeline step.
+// Union rows use Case wire-tag | fields. A $name wire key refers to a string parameter.
 // Semicolons separate fields on the same row. Codec expressions and |> tails are F#.
-// The optional `with` clause supplies a constructor for a parameterized record.
 
 let private schema =
     """
@@ -42,7 +41,7 @@ Part part | index (J.intRange 0 System.Int32.MaxValue |> J.tryMap PartIndex.tryC
 "must be a known model dialect."
 #raw
 let availableModel = AvailableModel.codec
-#union private change discriminator field : Change<string> $discriminator
+#union private change (discriminator: string) (field: string) : Change<string> $discriminator
 Keep keep
 Clear clear
 Set set | $field=value identity
@@ -339,9 +338,16 @@ Saved saved | profile profile
 Deleted deleted | name J.string
 
 #enum groupWorkspace : GroupWorkspace None DirRo DirRw Worktree
-#raw
-let private constructGroupAgent constructWorkspace readEffort handle role_prompt profile is_coordinator =
-    constructWorkspace (fun workspace provider model reasoning_effort ->
+#record private presetMember : GroupPresetMember
+handle handleName; ?role_prompt (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes); ?profile profileName
+is_coordinator J.bool; workspace groupWorkspace; ?provider identity; ?model identity
+?reasoning_effort!Change.Keep effortChange
+#tuple private presetFileMember : GroupPresetMember
+handle handleName; ?role_prompt (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes); ?profile profileName
+is_coordinator J.bool; workspace groupWorkspace; ?provider identity; ?model identity
+?reasoning_effort (J.option identity)
+|> J.imap
+    (fun (handle, role_prompt, profile, is_coordinator, workspace, provider, model, effort) ->
         {
             handle = handle
             role_prompt = role_prompt
@@ -350,33 +356,23 @@ let private constructGroupAgent constructWorkspace readEffort handle role_prompt
             workspace = workspace
             provider = provider
             model = model
-            reasoning_effort = readEffort reasoning_effort
+            reasoning_effort = Change.ofOverride effort
         })
-#record private groupAgentCodec constructWorkspace workspaceFields readEffort effortField : GroupAgentSpec<'Workspace> with constructGroupAgent constructWorkspace readEffort
-handle handleName; ?role_prompt (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes); ?profile profileName
-is_coordinator J.bool; @workspaceFields; ?provider identity; ?model identity
-@effortField
+    (fun value ->
+        value.handle,
+        value.role_prompt,
+        value.profile,
+        value.is_coordinator,
+        value.workspace,
+        value.provider,
+        value.model,
+        Change.toOverride value.reasoning_effort)
+#record private groupPresetCodec memberCodec : GroupPreset
+name profileName; title identity; members (J.list memberCodec)
 #raw
-let private wireEffort fields =
-    fields
-    |> J.optDefault "reasoning_effort" Change.Keep effortChange (fun (x: GroupAgentSpec<_>) -> x.reasoning_effort)
-#raw
-let private presetMemberCodec readEffort effortField =
-    groupAgentCodec
-        id
-        (J.req "workspace" groupWorkspace (fun (x: GroupPresetMember) -> x.workspace))
-        readEffort
-        effortField
-#record private groupPresetCodec readEffort effortField : GroupPreset
-name profileName; title identity; members (J.list (presetMemberCodec readEffort effortField))
-#raw
-let groupPreset = groupPresetCodec id wireEffort
+let groupPreset = groupPresetCodec presetMember
 
-let groupPresetFile =
-    groupPresetCodec
-        Change.ofOverride
-        (J.opt "reasoning_effort" (J.option identity) (fun (x: GroupPresetMember) ->
-            Change.toOverride x.reasoning_effort))
+let groupPresetFile = groupPresetCodec presetFileMember
 
 #union groupPresetRequest : GroupPresetRequest kind
 List list
@@ -390,21 +386,34 @@ Listed listed | names (J.list profileName)
 Found found | preset groupPreset
 Saved saved | preset groupPreset
 Deleted deleted | name J.string
-#raw
-let inlineAgentSpec: J.Codec<InlineAgentSpec> =
-    groupAgentCodec
-        (fun build workspace workdir -> build (workspace, workdir))
-        (fun fields ->
-            fields
-            |> J.req "workspace" groupWorkspace (_.workspace >> fst)
-            |> J.opt "workdir" AbsolutePath.codec (_.workspace >> snd))
-        id
-        wireEffort
-    |> J.tryMap
-        (fun member_ ->
-            let workspace, workdir = member_.workspace
-            InlineWorkspace.create workspace workdir |> Result.map member_.WithWorkspace)
-        (fun member_ -> member_.WithWorkspace(member_.workspace.kind, member_.workspace.directory))
+#tuple inlineAgentSpec : InlineAgentSpec
+handle handleName; ?role_prompt (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes); ?profile profileName
+is_coordinator J.bool; workspace groupWorkspace; ?workdir AbsolutePath.codec; ?provider identity; ?model identity
+?reasoning_effort!Change.Keep effortChange
+|> J.tryMap
+    (fun (handle, role_prompt, profile, is_coordinator, workspace, workdir, provider, model, reasoning_effort) ->
+        InlineWorkspace.create workspace workdir
+        |> Result.map (fun workspace ->
+            {
+                handle = handle
+                role_prompt = role_prompt
+                profile = profile
+                is_coordinator = is_coordinator
+                workspace = workspace
+                provider = provider
+                model = model
+                reasoning_effort = reasoning_effort
+            }))
+    (fun value ->
+        value.handle,
+        value.role_prompt,
+        value.profile,
+        value.is_coordinator,
+        value.workspace.kind,
+        value.workspace.directory,
+        value.provider,
+        value.model,
+        value.reasoning_effort)
 
 #union groupMemberSpec : GroupMemberSpec kind
 ExistingSession existing_session | session_id identity; ?handle handleName; is_coordinator J.bool
@@ -464,8 +473,11 @@ group_id J.string; messages (J.list groupMessage); ?next_after J.int64
 #union groupMemberEdit : GroupMemberEdit kind
 Remove remove | session_id identity
 SetMuted set_muted | session_id identity; muted J.bool
+#raw
+let private coordinatorChange = change "kind" "session_id"
+
 #record groupEdit : GroupEdit
-?title identity; coordinator (change "kind" "session_id"); ?archived J.bool; additions (J.list groupMemberSpec)
+?title identity; coordinator coordinatorChange; ?archived J.bool; additions (J.list groupMemberSpec)
 members (J.list groupMemberEdit)
 #union groupRequest : GroupRequest kind
 List list | ?query J.string; ?cursor identity
@@ -521,11 +533,44 @@ session_id identity; title J.string
 #enum problemCode : ProblemCode InvalidRequest Refused Conflict NotFound ActiveSubtree TooLarge Unavailable Internal
 """
 
+let private malformed row =
+    invalidOp $"Invalid protocol codec declaration: {row}"
+
+let private emitEnum binding target cases error =
+    let options = cases |> Array.map (fun name -> $"{target}.{name}")
+    let joined = String.concat "; " options
+
+    let enumeration =
+        match error with
+        | [] -> "|> J.enumeration"
+        | [ text ] -> $"|> J.enumerationWithError {text}"
+        | _ -> malformed binding
+
+    let map = "|> List.map (fun value -> value, value.key)"
+    let inlineValues = $"{target}.values {map} {enumeration}"
+
+    [
+        $"let {binding} ="
+        if cases = [| "values" |] && inlineValues.Length <= 80 then
+            $"    {inlineValues}"
+        else
+            if cases = [| "values" |] then
+                $"    {target}.values"
+            elif joined.Length <= 76 then
+                $"    [ {joined} ]"
+            else
+                "    ["
+                yield! options |> Array.map ((+) "        ")
+                "    ]"
+
+            $"    {map}"
+            $"    {enumeration}"
+    ]
+
 type private Presence =
     | Required
     | Optional
     | Defaulted of string
-    | Pipeline
 
 type private Field =
     {
@@ -541,18 +586,8 @@ let private split (separator: string) (value: string) =
 let private words (value: string) =
     value.Split(' ', StringSplitOptions.RemoveEmptyEntries)
 
-let private malformed row =
-    invalidOp $"Invalid protocol codec declaration: {row}"
-
 let private field row =
     match split " " row with
-    | [| step |] when step.StartsWith("@", StringComparison.Ordinal) && step.Length > 1 ->
-        {
-            Wire = ""
-            Member = ""
-            Presence = Pipeline
-            Codec = step.Substring(1)
-        }
     | [| name; codec |] when codec <> "" ->
         let optional = name.StartsWith("?", StringComparison.Ordinal)
         let name = if optional then name.Substring(1) else name
@@ -586,110 +621,18 @@ let private fields (rows: string list) =
     |> List.collect (fun row -> row.Split(';', StringSplitOptions.TrimEntries) |> Array.toList)
     |> List.map field
 
+let private requireDistinct owner names =
+    if List.length (List.distinct names) <> List.length names then
+        malformed owner
+
+let private isParameter (value: string) =
+    value.StartsWith("$", StringComparison.Ordinal)
+
 let private literal (value: string) =
-    if value.StartsWith("$", StringComparison.Ordinal) then
+    if isParameter value then
         value.Substring(1)
     else
         $"\"{value}\""
-
-let private emitField indent getter field =
-    let wire = literal field.Wire
-
-    let op, args =
-        match field.Presence with
-        | Required -> "J.req", [ wire; field.Codec; getter ]
-        | Optional -> "J.opt", [ wire; field.Codec; getter ]
-        | Defaulted fallback -> "J.optDefault", [ wire; fallback; field.Codec; getter ]
-        | Pipeline -> field.Codec, []
-
-    let pipe = $"{indent}|> {op}"
-    let line = String.concat " " (pipe :: args)
-
-    if line.Length <= 120 then
-        line
-    else
-        String.concat $"\n{indent}    " (pipe :: args)
-
-let private tupleFields indent all =
-    all
-    |> List.mapi (fun index field ->
-        let getter =
-            match all.Length with
-            | 1 -> "id"
-            | 2 -> if index = 0 then "fst" else "snd"
-            | _ ->
-                let pattern =
-                    all
-                    |> List.mapi (fun i f -> if i = index then f.Member else "_")
-                    |> String.concat ", "
-
-                $"(fun ({pattern}) -> {field.Member})"
-
-        emitField indent getter field)
-
-// The generated constructors follow the widths in the pinned Fantomas configuration.
-let private lambda (indent: string) names (body: string list) =
-    let args = String.concat " " names
-    let head = $"(fun {args} ->"
-    let short = $"{indent}J.record {head}"
-
-    match body with
-    | [ item ] when short.Length + item.Length + 2 <= 120 -> [ $"{short} {item})" ]
-    | _ ->
-        let opening, padding =
-            if short.Length <= 120 then
-                [ short ], indent + "    "
-            else
-                let width = indent + "        "
-                let args = String.concat $"\n{width}" names
-                let long = $"{indent}    {head}"
-
-                let signature =
-                    if long.Length <= 120 then
-                        long
-                    else
-                        $"{indent}    (fun\n{width}{args} ->"
-
-                [ $"{indent}J.record"; signature ], width
-
-        let body = String.concat $"\n{padding}" body
-        opening @ [ $"{padding}{body})" ]
-
-let private tupleConstructor indent (all: Field list) =
-    let names = all |> List.map _.Member
-
-    match names with
-    | [] -> [ $"{indent}J.record ()" ]
-    | [ _ ] -> [ $"{indent}J.record id" ]
-    | _ -> lambda indent names [ String.concat ", " names ]
-
-let private recordPipeline target (constructor: string option) all =
-    let names = all |> List.map _.Member
-    let members = names |> List.map (fun name -> $"{name} = {name}")
-    let inlineRecord = "{ " + String.concat "; " members + " }"
-
-    let body =
-        if inlineRecord.Length <= 40 then
-            [ inlineRecord ]
-        else
-            "{" :: List.map ((+) "    ") members @ [ "}" ]
-
-    let construct =
-        match constructor with
-        | None -> lambda "    " names body
-        | Some expr -> [ $"    J.record ({expr})" ]
-
-    [
-        yield! construct
-        for i, field in List.indexed all do
-            let getter =
-                if i = 0 || constructor.IsSome then
-                    $"(fun (x: {target}) -> x.{field.Member})"
-                else
-                    $"_.{field.Member}"
-
-            emitField "    " getter field
-    ]
 
 let private unionCases rows =
     let rec parse (remaining: string list) =
@@ -711,113 +654,401 @@ let private unionCases rows =
 
     parse rows
 
-let private emitUnion target tag rows =
-    let caseType = (split "<" target)[0]
-    let cases = unionCases rows
-    let tag = literal tag
-    let readers = cases |> List.map (fun (name, _, _) -> $"case{name}")
-    let inlineReaders = String.concat "; " readers
-    let tagged = $"    J.tagged {tag} [ {inlineReaders} ] (function"
-    let inlineTag = tagged.Length <= 120 && inlineReaders.Length <= 76
+let private indent lines =
+    lines |> List.map (fun line -> if line = "" then "" else "    " + line)
 
+let private wireName index = $"name{index}"
+let private slotName index = $"slot{index}"
+let private fieldCodec index = $"fieldCodec{index}"
+let private fallbackName index = $"fallback{index}"
+let private valueName index = $"value{index}"
+
+let private spaced leading trailing sections =
     [
-        for name, value, payload in cases do
-            let value = literal value
-            let qualified = $"{caseType}.{name}"
-            let binding = $"    let case{name}, write{name} ="
-            let constructor = tupleConstructor "        " payload
+        let mutable previous = leading
 
-            let inject =
-                if List.isEmpty payload then
-                    $"(fun () -> {qualified})"
-                else
-                    qualified
+        for multiline, lines in sections do
+            if previous |> Option.exists (fun wasMultiline -> wasMultiline || multiline) then
+                ""
 
-            let pipeline =
-                constructor
-                @ tupleFields "        " payload
-                @ [ $"        |> J.case {value} {inject}" ]
+            yield! lines
+            previous <- Some multiline
 
-            let inlinePipeline =
-                pipeline |> List.map (fun line -> line.Trim()) |> String.concat " "
-
-            if List.isEmpty payload && binding.Length + inlinePipeline.Length + 1 <= 88 then
-                $"{binding} {inlinePipeline}"
-            else
-                binding
-
-                if inlinePipeline.Length <= 80 then
-                    $"        {inlinePipeline}"
-                else
-                    yield! pipeline
-
+        if previous = Some true && trailing then
             ""
-
-        if inlineTag then
-            tagged
-        else
-            "    J.tagged"
-            $"        {tag}"
-            "        ["
-            yield! readers |> List.map (fun name -> $"            {name}")
-            "        ]"
-            "        (function"
-
-        for index, (name, _, payload) in List.indexed cases do
-            let qualified = $"{caseType}.{name}"
-
-            let pattern, value =
-                match payload |> List.map _.Member with
-                | [] -> qualified, "()"
-                | [ arg ] -> $"{qualified} {arg}", arg
-                | args ->
-                    let items = String.concat ", " args
-                    let tuple = $"({items})"
-                    $"{qualified}{tuple}", tuple
-
-            let indent = if inlineTag then "        " else "         "
-            let tail = if index = cases.Length - 1 then ")" else ""
-            let branch = $"{indent}| {pattern} ->"
-            let write = $"write{name} {value}{tail}"
-
-            let space =
-                if branch.Length + 1 + write.Length <= 120 then
-                    " "
-                else
-                    $"\n{indent}    "
-
-            $"{branch}{space}{write}"
     ]
 
-let private emitEnum binding target cases error =
-    let options = cases |> Array.map (fun name -> $"{target}.{name}")
-    let joined = String.concat "; " options
+let private valueBinding name expression =
+    let line = $"let {name} = {expression}"
 
-    let enumeration =
-        match error with
-        | [] -> "|> J.enumeration"
-        | [ text ] -> $"|> J.enumerationWithError {text}"
-        | _ -> malformed binding
+    if line.Length <= 84 then
+        false, [ line ]
+    else
+        true, [ $"let {name} ="; $"    {expression}" ]
 
-    let map = "|> List.map (fun value -> value, value.key)"
-    let inlineValues = $"{target}.values {map} {enumeration}"
+let private boundFields fields =
+    [
+        for index, field in fields do
+            valueBinding (fieldCodec index) field.Codec
+
+            match field.Presence with
+            | Defaulted fallback ->
+                valueBinding (fallbackName index) $"J.validatedFallback {fieldCodec index} {fallback}"
+            | _ -> ()
+    ]
+    |> spaced (Some false) false
+
+let private names wires =
+    [
+        for index, wire in List.indexed wires do
+            $"let {wireName index} = JsonEncodedText.Encode {literal wire}"
+    ]
+
+let private writeField slots index field value =
+    let wire = literal field.Wire
+    let name = wireName (Map.find field.Wire slots)
+    let codec = fieldCodec index
+
+    let write value =
+        [ $"J.writeName w {wire} {name}"; $"J.encode {codec} w {value}" ]
+
+    match field.Presence with
+    | Required -> write value
+    | Optional ->
+        [
+            $"match {value} with"
+            "| Some item ->"
+            yield! indent (write "item")
+            "| None -> ()"
+        ]
+    | Defaulted _ -> [ $"if {value} <> {fallbackName index} then"; yield! indent (write value) ]
+
+let private emitFields slots valueFor leading trailing fields =
+    fields
+    |> List.map (fun (index, field) -> field.Presence <> Required, writeField slots index field (valueFor index field))
+    |> spaced (Some leading) trailing
+
+// Presence is checked after decoding field values, in the order of the original object codec.
+let private readFields slots fields finish =
+    let required = fields |> List.filter (fun (_, field) -> field.Presence = Required)
+
+    let readers =
+        [
+            for index, field in List.rev fields do
+                let wire = literal field.Wire
+                let slot = slotName (Map.find field.Wire slots)
+                let codec = fieldCodec index
+                let value = valueName index
+
+                let read =
+                    match field.Presence with
+                    | Required -> $"J.readPresent path {wire} {codec}"
+                    | Optional -> $"J.readOptional path {wire} {codec}"
+                    | Defaulted _ -> $"J.readDefault path {wire} {codec} {fallbackName index}"
+
+                valueBinding value $"{read} {slot} &failure"
+        ]
 
     [
-        $"let {binding} ="
-        if cases = [| "values" |] && inlineValues.Length <= 80 then
-            $"    {inlineValues}"
-        else
-            if cases = [| "values" |] then
-                $"    {target}.values"
-            elif joined.Length <= 76 then
-                $"    [ {joined} ]"
-            else
-                "    ["
-                yield! options |> Array.map ((+) "        ")
-                "    ]"
+        yield! spaced None (not (List.isEmpty required)) readers
 
-            $"    {map}"
-            $"    {enumeration}"
+        for _, field in required do
+            let slot = slotName (Map.find field.Wire slots)
+            $"J.checkRequired path {literal field.Wire} {slot} &failure"
+
+        ""
+        "match failure with"
+        "| ValueSome detail -> Error detail"
+        yield! finish "| ValueNone ->"
+    ]
+
+let private scan wires ordered =
+    [
+        for index in 0 .. List.length wires - 1 do
+            $"let mutable {slotName index} = ValueNone"
+
+            if Set.contains index ordered then
+                $"let mutable order{index} = Int32.MaxValue"
+
+        "let mutable firstUnknown = null"
+        "let mutable otherUnknown = null"
+        "let mutable failure = ValueNone"
+
+        if not (Set.isEmpty ordered) then
+            "let mutable unknownOrder = Int32.MaxValue"
+            "let mutable order = 0"
+
+        "let mutable properties = element.EnumerateObject()"
+        ""
+        "while failure.IsNone && properties.MoveNext() do"
+        "    let property = properties.Current"
+        ""
+        "    if not (StrictJson.validPropertyName property) then"
+        "        failure <- J.invalidPropertyName path"
+
+        for index, wire in List.indexed wires do
+            let name = literal wire
+            // EncodedUtf8Bytes can escape characters that NameEquals compares as plain UTF-8.
+            let propertyName =
+                if wire |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_') then
+                    $"{wireName index}.EncodedUtf8Bytes"
+                else
+                    name
+
+            $"    elif property.NameEquals {propertyName} then"
+
+            if Set.contains index ordered then
+                $"        order{index} <- order"
+
+            $"        failure <- J.storeField path {name} property.Value &{slotName index}"
+
+        "    else"
+
+        if not (Set.isEmpty ordered) then
+            "        if isNull firstUnknown then"
+            "            unknownOrder <- order"
+            ""
+
+        "        failure <- J.storeUnknown path property &firstUnknown &otherUnknown"
+
+        if not (Set.isEmpty ordered) then
+            ""
+            "    order <- order + 1"
+
+        ""
+        "match failure with"
+        "| ValueSome detail -> Error detail"
+        "| ValueNone ->"
+    ]
+
+let private knownOnly firstUnknown slots payload finish =
+    [
+        $"match {firstUnknown} with"
+
+        if List.isEmpty payload then
+            yield! finish "| null ->"
+        else
+            "| null ->"
+            yield! indent (readFields slots payload finish)
+
+        "| name -> J.fieldError path name \"is not a known field\""
+    ]
+
+let private reader wires ordered read =
+    [
+        "let read path (element: JsonElement) ="
+        "    if element.ValueKind <> JsonValueKind.Object then"
+        "        J.error path \"must be an object\""
+        "    else"
+        yield! indent (indent (scan wires ordered @ indent read))
+    ]
+
+let private tupleExpression values =
+    match values with
+    | [] -> "()"
+    | [ value ] -> value
+    | values -> "(" + String.concat ", " values + ")"
+
+let private asArgument (value: string) =
+    if value.StartsWith("(", StringComparison.Ordinal) then
+        value
+    else
+        " " + value
+
+let private returnValue width expression head =
+    let result = "Ok" + expression
+    let line = $"{head} {result}"
+
+    if width + line.Length <= 120 then
+        [ line ]
+    else
+        [ head; $"    {result}" ]
+
+let private emitObject isRecord target payload =
+    let indexed = List.indexed payload
+    let wires = payload |> List.map _.Wire
+    requireDistinct target wires
+    let slots = wires |> List.mapi (fun index wire -> wire, index) |> Map.ofList
+    let variables = indexed |> List.map (fst >> valueName)
+
+    let writePattern =
+        if isRecord then
+            $"(value: {target})"
+        else
+            tupleExpression variables
+
+    let get index field =
+        if isRecord then
+            $"value.{field.Member}"
+        else
+            valueName index
+
+    let construct (head: string) =
+        if isRecord then
+            let members =
+                indexed
+                |> List.map (fun (index, field) -> $"{field.Member} = {valueName index}")
+
+            let joined = String.concat "; " members
+
+            if joined.Length + 4 <= 40 then
+                [ $"{head} Ok {{ {joined} }}" ]
+            else
+                [
+                    head
+                    "    Ok"
+                    "        {"
+                    yield! indent (indent (indent members))
+                    "        }"
+                ]
+        else
+            returnValue 20 (tupleExpression variables |> asArgument) head
+
+    [
+        yield! names wires
+        yield! boundFields indexed
+        ""
+        $"let write (w: Utf8JsonWriter) {writePattern} ="
+        "    w.WriteStartObject()"
+        yield! indent (emitFields slots get false true indexed)
+        "    w.WriteEndObject()"
+        ""
+        yield! reader wires Set.empty (knownOnly "firstUnknown" slots indexed construct)
+        ""
+        "J.codec write read"
+    ]
+
+let private emitUnion target tag rows =
+    let caseType = (split "<" target)[0]
+    let parsed = unionCases rows
+
+    if List.isEmpty parsed then
+        malformed target
+
+    requireDistinct target (parsed |> List.map (fun (_, value, _) -> value))
+
+    for _, _, payload in parsed do
+        requireDistinct target (tag :: (payload |> List.map _.Wire))
+
+    let fields =
+        parsed
+        |> List.collect (fun (_, _, payload) -> payload)
+        |> List.distinctBy (fun field -> field.Wire, field.Presence, field.Codec)
+
+    let indexed = List.indexed fields
+
+    let fieldIndices =
+        indexed
+        |> List.map (fun (i, f) -> (f.Wire, f.Presence, f.Codec), i)
+        |> Map.ofList
+
+    let wires = tag :: (fields |> List.map _.Wire |> List.distinct)
+    let slots = wires |> List.mapi (fun index wire -> wire, index) |> Map.ofList
+
+    let cases =
+        parsed
+        |> List.map (fun (name, value, payload) ->
+            let fields =
+                payload
+                |> List.map (fun f -> Map.find (f.Wire, f.Presence, f.Codec) fieldIndices, f)
+
+            let all = payload |> List.map _.Wire |> Set.ofList |> Set.add tag
+            let inactive = wires |> List.filter (fun wire -> not (Set.contains wire all))
+            ($"{caseType}.{name}", value, fields, inactive))
+
+    let ordered =
+        cases
+        |> List.collect (fun (_, _, _, inactive) -> inactive)
+        |> List.map (fun wire -> Map.find wire slots)
+        |> Set.ofList
+
+    let pattern qualified payload =
+        match payload with
+        | [] -> qualified
+        | _ ->
+            qualified
+            + (payload |> List.map (fst >> valueName) |> tupleExpression |> asArgument)
+
+    let write =
+        [
+            $"let write (w: Utf8JsonWriter) (value: {target}) ="
+            "    w.WriteStartObject()"
+            ""
+            "    match value with"
+
+            for index, (qualified, tagValue, payload, _) in List.indexed cases do
+                $"    | {pattern qualified payload} ->"
+                "        if isNull w.Options.Encoder then"
+                $"            w.WriteString({wireName 0}, encodedTag{index})"
+                "        else"
+                $"            w.WriteString({literal tag}, {literal tagValue})"
+
+                if not (List.isEmpty payload) then
+                    let requiredFirst = (List.head payload |> snd).Presence = Required
+
+                    yield!
+                        indent (indent (emitFields slots (fun index _ -> valueName index) requiredFirst false payload))
+
+            ""
+            "    w.WriteEndObject()"
+        ]
+
+    let read =
+        [
+            $"match J.requireField path {literal tag} J.string {slotName 0} with"
+            "| Error detail -> Error detail"
+
+            for qualified, tagValue, payload, inactive in cases do
+                $"| Ok {literal tagValue} ->"
+
+                let firstUnknown =
+                    if List.isEmpty inactive then
+                        "firstUnknown"
+                    else
+                        "firstInactive"
+
+                if not (List.isEmpty inactive) then
+                    "    let mutable firstInactive = firstUnknown"
+                    "    let mutable firstOrder = unknownOrder"
+
+                    for wire in inactive do
+                        let index = Map.find wire slots
+                        $"    J.keepEarlierField order{index} {literal wire} &firstOrder &firstInactive"
+
+                    ""
+
+                let finish = returnValue 24 $"({pattern qualified payload})"
+                yield! indent (knownOnly firstUnknown slots payload finish)
+
+            $"| Ok _ -> J.fieldError path {literal tag} \"is not a known case\""
+        ]
+
+    [
+        yield! names wires
+
+        for index, (_, value, _, _) in List.indexed cases do
+            $"let encodedTag{index} = JsonEncodedText.Encode {literal value}"
+
+        yield! boundFields indexed
+
+        // The property scanner shares one slot per wire key across all cases.
+        for index, wire in List.indexed wires do
+            for previous in List.take index wires do
+                if isParameter wire || isParameter previous then
+                    ""
+                    $"if {literal previous} = {literal wire} then"
+
+                    if previous = tag then
+                        "    invalidArg \"tag\" \"Tag collides with a field.\""
+                    else
+                        "    invalidArg \"name\" \"Duplicate codec field.\""
+
+        ""
+        yield! write
+        ""
+        yield! reader wires ordered read
+        ""
+        "J.codec write read"
     ]
 
 let private declaration header =
@@ -827,19 +1058,6 @@ let private declaration header =
         | [| kind; binding |], parts when parts.Length > 0 -> kind, binding, parts[0], parts[1..]
         | _ -> malformed header
     | _ -> malformed header
-
-let private signature binding target =
-    let annotation = $": J.Codec<{target}> ="
-
-    match words binding |> Array.toList with
-    | [ _ ] -> [ $"let {binding}{annotation}" ]
-    | "private" :: name :: args when binding.Length + annotation.Length + 5 > 120 ->
-        [
-            $"let private {name}"
-            yield! List.map ((+) "    ") args
-            $"    {annotation}"
-        ]
-    | _ -> [ $"let {binding} {annotation}" ]
 
 let private emitBlock (block: string) =
     match block.TrimEnd('\n').Split('\n') |> Array.toList with
@@ -851,30 +1069,36 @@ let private emitBlock (block: string) =
             body
             |> List.takeWhile (fun line -> not (line.StartsWith("|>", StringComparison.Ordinal)))
 
-        let tail =
-            body
-            |> List.skip spec.Length
-            |> List.map (fun line -> if line = "" then "" else $"    {line}")
+        let tail = body |> List.skip spec.Length
 
-        let objectCodec pipeline =
-            signature binding target @ pipeline @ [ "    |> J.objectCodec" ] @ tail
+        let emit lines =
+            let declaration = binding.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries)
+
+            let hasArguments =
+                declaration.Length > 2
+                || (declaration.Length = 2 && declaration[0] <> "private")
+
+            let colon = if hasArguments then " :" else ":"
+
+            let lines =
+                match tail with
+                | [ rule ] -> (List.take (List.length lines - 1) lines) @ [ List.last lines + " " + rule ]
+                | _ -> lines @ tail
+
+            [ $"let {binding}{colon} J.Codec<{target}> ="; yield! indent lines ]
 
         match kind, options with
         | "enum", cases when cases.Length > 0 -> emitEnum binding target cases body
-        | "union", [| tag |] -> signature binding target @ emitUnion target tag spec @ tail
-        | "record", [||] -> objectCodec (recordPipeline target None (fields spec))
-        | "record", args when args.Length > 1 && args[0] = "with" ->
-            objectCodec (recordPipeline target (Some(String.concat " " args[1..])) (fields spec))
-        | "tuple", [||] ->
-            let payload = fields spec
-            objectCodec (tupleConstructor "    " payload @ tupleFields "    " payload)
+        | "union", [| tag |] -> emit (emitUnion target tag spec)
+        | "record", [||] -> emit (emitObject true target (fields spec))
+        | "tuple", [||] -> emit (emitObject false target (fields spec))
         | _ -> malformed header
     | [] -> malformed block
 
 let render () =
     let header =
         "// <auto-generated> Generated by tools/Build --target protocol-codecs. Edit tools/Build/ProtocolCodecsGen.fs instead. </auto-generated>\n"
-        + "module internal Galatea.Protocol.ProtocolCodecs\n\nopen Galatea.App.Common\n\nmodule J = JsonCodec\n\nopen ProtocolFields"
+        + "module internal Galatea.Protocol.ProtocolCodecs\n\nopen System\nopen System.Text.Json\nopen Galatea.App.Common\n\nmodule J = JsonCodec\n\nopen ProtocolFields"
 
     schema.Replace("\r\n", "\n", StringComparison.Ordinal).Split("\n#", StringSplitOptions.RemoveEmptyEntries)
     |> Array.map (emitBlock >> String.concat "\n")

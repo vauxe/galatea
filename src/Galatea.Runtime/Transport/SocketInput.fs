@@ -92,11 +92,9 @@ module internal NotificationLine =
                             text = "ServerFrame exceeds the client line limit; narrow or page the query."
                         })
 
-        let bytes = GC.AllocateUninitializedArray<byte>(payload.Length + 1)
-        payload.Span.CopyTo(bytes)
-        bytes[payload.Length] <- 10uy
-
-        { bytes = ReadOnlyMemory bytes }
+        {
+            bytes = Protocol.withLineEnding payload
+        }
 
 // Only this writer touches the connection's output. Producers never wait for
 // a client; a full queue closes that connection.
@@ -546,16 +544,16 @@ module internal SocketInput =
                             let mutable reading = true
 
                             while reading && not token.IsCancellationRequested do
-                                match! reader.Read token with
+                                match! reader.ReadUtf8 token with
                                 | None ->
                                     writer.Disconnect()
                                     reading <- false
                                 | Some(Error detail) ->
                                     problem ProblemCode.InvalidRequest None detail
                                     reading <- false
-                                | Some(Ok line) when String.IsNullOrWhiteSpace line -> ()
+                                | Some(Ok line) when RequestChecks.isBlankUtf8 line -> ()
                                 | Some(Ok line) ->
-                                    match Protocol.decode ClientLimits.maxObjectUtf8Bytes line with
+                                    match Protocol.decodeUtf8 ClientLimits.maxObjectUtf8Bytes line with
                                     | Error detail -> send (ServerFrame.Problem detail)
                                     | Ok(Request.QuitAgent _ as request) -> do! respond request token
                                     | Ok request ->

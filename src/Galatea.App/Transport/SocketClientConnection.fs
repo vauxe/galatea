@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Net.Sockets
 open System.Runtime.ExceptionServices
-open System.Text
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -20,21 +19,21 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
     static let readNotification (reader: BoundedLineReader) cancellation =
         task {
-            let! initial = reader.Read cancellation
+            let! initial = reader.ReadUtf8 cancellation
             let mutable packet = initial
 
             while packet
                   |> Option.exists (function
-                      | Ok line -> String.IsNullOrWhiteSpace line
+                      | Ok line -> RequestChecks.isBlankUtf8 line
                       | Error _ -> false) do
-                let! next = reader.Read cancellation
+                let! next = reader.ReadUtf8 cancellation
                 packet <- next
 
             return
                 packet
                 |> Option.map (
                     Result.mapError ClientReadError.Connection
-                    >> Result.bind (ClientProtocol.readFrame maximumBytes)
+                    >> Result.bind (ClientProtocol.readFrameUtf8 maximumBytes)
                 )
         }
 
@@ -121,12 +120,12 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
                 let encoded =
                     try
-                        let text = ClientProtocol.encode request
+                        let bytes = ClientProtocol.encodeUtf8 request
 
-                        if Encoding.UTF8.GetByteCount text > maximumBytes then
+                        if bytes.Length > maximumBytes then
                             refuse ProblemCode.TooLarge "Request exceeds its byte limit."
                         else
-                            Ok text
+                            Ok bytes
                     with :? ArgumentException as error ->
                         refuse ProblemCode.InvalidRequest error.Message
 
@@ -138,10 +137,10 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                             cancellation,
                             fun stop ->
                                 task {
-                                    let bytes = Utf8.encode (encoded + "\n")
+                                    let bytes = Protocol.withLineEnding encoded
 
                                     try
-                                        do! stream.WriteAsync(bytes.AsMemory(), stop)
+                                        do! stream.WriteAsync(bytes, stop)
                                         do! stream.FlushAsync(stop)
                                         return Ok()
                                     // boundary: A failed write may have left a partial frame on this connection.

@@ -435,6 +435,7 @@ let private integration =
 
                         let! accepted = post stream reader "unicode" packet
                         Expect.equal (kind accepted) "session.message" "Unicode request is decoded as UTF-8"
+                        do! send stream " \t\u3000\r" stop.Token
                         do! send stream (String.replicate (ClientLimits.maxObjectUtf8Bytes + 1) "a") stop.Token
 
                         let mutable eof = false
@@ -447,6 +448,8 @@ let private integration =
                                 let item = parseJson (ok line)
 
                                 if kind item = "host.error" then
+                                    let detail = (TestJson.payload item).GetProperty("text").GetString()
+                                    Expect.equal detail "Input line exceeds its byte limit." "blank lines are ignored"
                                     refused <- true
 
                         Expect.isTrue refused "overflow receives a problem before closure"

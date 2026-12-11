@@ -197,22 +197,89 @@ module CompanionOptions =
             |> ofOption ("Unknown companion display: " + key)
 
     let private optionsFile =
-        let mode = JsonCodec.string |> JsonCodec.tryMap parseMode modeKey
-        let display = JsonCodec.string |> JsonCodec.tryMap parseDisplay _.Key
-        let color = JsonCodec.string |> JsonCodec.tryMap StageColor.Parse _.Key
+        let modeCodec = JsonCodec.string |> JsonCodec.tryMap parseMode modeKey
+        let displayCodec = JsonCodec.string |> JsonCodec.tryMap parseDisplay _.Key
+        let colorCodec = JsonCodec.string |> JsonCodec.tryMap StageColor.Parse _.Key
+        let colorFallback = JsonCodec.validatedFallback colorCodec defaults.Color
+        let modeName = JsonEncodedText.Encode "mode"
+        let displayName = JsonEncodedText.Encode "display"
+        let colorName = JsonEncodedText.Encode "color"
+        let emotesName = JsonEncodedText.Encode "emotes"
 
-        JsonCodec.record (fun mode display color emotes ->
-            {
-                Mode = defaultArg mode defaults.Mode
-                Display = defaultArg display defaults.Display
-                Color = color
-                Emotes = defaultArg emotes defaults.Emotes
-            })
-        |> JsonCodec.opt "mode" mode (fun options -> Some options.Mode)
-        |> JsonCodec.opt "display" display (fun options -> Some options.Display)
-        |> JsonCodec.optDefault "color" defaults.Color color _.Color
-        |> JsonCodec.opt "emotes" JsonCodec.bool (fun options -> Some options.Emotes)
-        |> JsonCodec.objectCodec
+        let write (writer: Utf8JsonWriter) (options: CompanionOptions) =
+            writer.WriteStartObject()
+            JsonCodec.writeName writer "mode" modeName
+            JsonCodec.encode modeCodec writer options.Mode
+            JsonCodec.writeName writer "display" displayName
+            JsonCodec.encode displayCodec writer options.Display
+
+            if options.Color <> colorFallback then
+                JsonCodec.writeName writer "color" colorName
+                JsonCodec.encode colorCodec writer options.Color
+
+            JsonCodec.writeName writer "emotes" emotesName
+            JsonCodec.encode JsonCodec.bool writer options.Emotes
+            writer.WriteEndObject()
+
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                JsonCodec.error path "must be an object"
+            else
+                let mutable modeSlot = ValueNone
+                let mutable displaySlot = ValueNone
+                let mutable colorSlot = ValueNone
+                let mutable emotesSlot = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- JsonCodec.invalidPropertyName path
+                    elif property.NameEquals modeName.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "mode" property.Value &modeSlot
+                    elif property.NameEquals displayName.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "display" property.Value &displaySlot
+                    elif property.NameEquals colorName.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "color" property.Value &colorSlot
+                    elif property.NameEquals emotesName.EncodedUtf8Bytes then
+                        failure <- JsonCodec.storeField path "emotes" property.Value &emotesSlot
+                    else
+                        failure <- JsonCodec.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let emotes =
+                            JsonCodec.readDefault path "emotes" JsonCodec.bool defaults.Emotes emotesSlot &failure
+
+                        let color =
+                            JsonCodec.readDefault path "color" colorCodec colorFallback colorSlot &failure
+
+                        let display =
+                            JsonCodec.readDefault path "display" displayCodec defaults.Display displaySlot &failure
+
+                        let mode =
+                            JsonCodec.readDefault path "mode" modeCodec defaults.Mode modeSlot &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok
+                                {
+                                    Mode = mode
+                                    Display = display
+                                    Color = color
+                                    Emotes = emotes
+                                }
+                    | name -> JsonCodec.fieldError path name "is not a known field"
+
+        JsonCodec.codec write read
 
     let tryParse (element: JsonElement) =
         JsonCodec.decode optionsFile element |> Result.mapError string
@@ -280,20 +347,70 @@ module CompanionPack =
         |> JsonCodec.objectCodec
 
     let private faceFile =
-        JsonCodec.record (fun x y width height rotation ->
-            {
-                X = x
-                Y = y
-                Width = width
-                Height = height
-                RotationDeg = rotation
-            })
-        |> JsonCodec.req "x" JsonCodec.int _.X
-        |> JsonCodec.req "y" JsonCodec.int _.Y
-        |> JsonCodec.req "width" JsonCodec.int _.Width
-        |> JsonCodec.req "height" JsonCodec.int _.Height
-        |> JsonCodec.req "rotation_deg" JsonCodec.single _.RotationDeg
-        |> JsonCodec.objectCodec
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                JsonCodec.error path "must be an object"
+            else
+                let mutable xSlot = ValueNone
+                let mutable ySlot = ValueNone
+                let mutable widthSlot = ValueNone
+                let mutable heightSlot = ValueNone
+                let mutable rotationSlot = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- JsonCodec.invalidPropertyName path
+                    elif property.NameEquals "x" then
+                        failure <- JsonCodec.storeField path "x" property.Value &xSlot
+                    elif property.NameEquals "y" then
+                        failure <- JsonCodec.storeField path "y" property.Value &ySlot
+                    elif property.NameEquals "width" then
+                        failure <- JsonCodec.storeField path "width" property.Value &widthSlot
+                    elif property.NameEquals "height" then
+                        failure <- JsonCodec.storeField path "height" property.Value &heightSlot
+                    elif property.NameEquals "rotation_deg" then
+                        failure <- JsonCodec.storeField path "rotation_deg" property.Value &rotationSlot
+                    else
+                        failure <- JsonCodec.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let rotation =
+                            JsonCodec.readPresent path "rotation_deg" JsonCodec.single rotationSlot &failure
+
+                        let height = JsonCodec.readPresent path "height" JsonCodec.int heightSlot &failure
+                        let width = JsonCodec.readPresent path "width" JsonCodec.int widthSlot &failure
+                        let y = JsonCodec.readPresent path "y" JsonCodec.int ySlot &failure
+                        let x = JsonCodec.readPresent path "x" JsonCodec.int xSlot &failure
+                        JsonCodec.checkRequired path "x" xSlot &failure
+                        JsonCodec.checkRequired path "y" ySlot &failure
+                        JsonCodec.checkRequired path "width" widthSlot &failure
+                        JsonCodec.checkRequired path "height" heightSlot &failure
+                        JsonCodec.checkRequired path "rotation_deg" rotationSlot &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok
+                                {
+                                    X = x
+                                    Y = y
+                                    Width = width
+                                    Height = height
+                                    RotationDeg = rotation
+                                }
+                    | name -> JsonCodec.fieldError path name "is not a known field"
+
+        JsonCodec.codec (fun _ _ -> invalidOp "Companion manifests can only be decoded.") read
 
     let private poseBounds (canvas: CanvasSize) (head: RectF) (bitmap: RgbaBitmap) =
         let pixels = bitmap.Pixels.AsSpan()
@@ -534,20 +651,132 @@ module CompanionPack =
                 }
         }
 
+    let private modelMatchFile = JsonCodec.list JsonCodec.string
+    let private assetPathsFile = JsonCodec.map JsonCodec.string
+    let private facesFile = JsonCodec.map assetPathsFile
+
     let private packFile cancellation root revision =
-        JsonCodec.record (buildPack cancellation root revision)
-        |> JsonCodec.inputReq "schema_version" JsonCodec.int
-        |> JsonCodec.inputReq "id" JsonCodec.string
-        |> JsonCodec.inputReq "display_name" JsonCodec.string
-        |> JsonCodec.inputReq "author" JsonCodec.string
-        |> JsonCodec.inputReq "license" JsonCodec.string
-        |> JsonCodec.inputReq "license_file" JsonCodec.string
-        |> JsonCodec.inputReq "model_match" (JsonCodec.list JsonCodec.string)
-        |> JsonCodec.inputReq "canvas" canvasFile
-        |> JsonCodec.inputReq "face_rect" faceFile
-        |> JsonCodec.inputReq "poses" (JsonCodec.map JsonCodec.string)
-        |> JsonCodec.inputOpt "faces" (JsonCodec.map (JsonCodec.map JsonCodec.string))
-        |> JsonCodec.inputOpt "overlays" (JsonCodec.map JsonCodec.string)
+        let read path (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                JsonCodec.error path "must be an object"
+            else
+                let mutable versionSlot = ValueNone
+                let mutable idSlot = ValueNone
+                let mutable displayNameSlot = ValueNone
+                let mutable authorSlot = ValueNone
+                let mutable licenseSlot = ValueNone
+                let mutable licenseFileSlot = ValueNone
+                let mutable modelMatchSlot = ValueNone
+                let mutable canvasSlot = ValueNone
+                let mutable faceRectSlot = ValueNone
+                let mutable posesSlot = ValueNone
+                let mutable facesSlot = ValueNone
+                let mutable overlaysSlot = ValueNone
+                let mutable firstUnknown = null
+                let mutable otherUnknown = null
+                let mutable failure = ValueNone
+                let mutable properties = element.EnumerateObject()
+
+                while failure.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if not (StrictJson.validPropertyName property) then
+                        failure <- JsonCodec.invalidPropertyName path
+                    elif property.NameEquals "schema_version" then
+                        failure <- JsonCodec.storeField path "schema_version" property.Value &versionSlot
+                    elif property.NameEquals "id" then
+                        failure <- JsonCodec.storeField path "id" property.Value &idSlot
+                    elif property.NameEquals "display_name" then
+                        failure <- JsonCodec.storeField path "display_name" property.Value &displayNameSlot
+                    elif property.NameEquals "author" then
+                        failure <- JsonCodec.storeField path "author" property.Value &authorSlot
+                    elif property.NameEquals "license" then
+                        failure <- JsonCodec.storeField path "license" property.Value &licenseSlot
+                    elif property.NameEquals "license_file" then
+                        failure <- JsonCodec.storeField path "license_file" property.Value &licenseFileSlot
+                    elif property.NameEquals "model_match" then
+                        failure <- JsonCodec.storeField path "model_match" property.Value &modelMatchSlot
+                    elif property.NameEquals "canvas" then
+                        failure <- JsonCodec.storeField path "canvas" property.Value &canvasSlot
+                    elif property.NameEquals "face_rect" then
+                        failure <- JsonCodec.storeField path "face_rect" property.Value &faceRectSlot
+                    elif property.NameEquals "poses" then
+                        failure <- JsonCodec.storeField path "poses" property.Value &posesSlot
+                    elif property.NameEquals "faces" then
+                        failure <- JsonCodec.storeField path "faces" property.Value &facesSlot
+                    elif property.NameEquals "overlays" then
+                        failure <- JsonCodec.storeField path "overlays" property.Value &overlaysSlot
+                    else
+                        failure <- JsonCodec.storeUnknown path property &firstUnknown &otherUnknown
+
+                match failure with
+                | ValueSome detail -> Error detail
+                | ValueNone ->
+                    match firstUnknown with
+                    | null ->
+                        let overlays =
+                            JsonCodec.readOptional path "overlays" assetPathsFile overlaysSlot &failure
+
+                        let faces = JsonCodec.readOptional path "faces" facesFile facesSlot &failure
+                        let poses = JsonCodec.readPresent path "poses" assetPathsFile posesSlot &failure
+                        let faceRect = JsonCodec.readPresent path "face_rect" faceFile faceRectSlot &failure
+                        let canvas = JsonCodec.readPresent path "canvas" canvasFile canvasSlot &failure
+
+                        let modelMatch =
+                            JsonCodec.readPresent path "model_match" modelMatchFile modelMatchSlot &failure
+
+                        let licenseFile =
+                            JsonCodec.readPresent path "license_file" JsonCodec.string licenseFileSlot &failure
+
+                        let license =
+                            JsonCodec.readPresent path "license" JsonCodec.string licenseSlot &failure
+
+                        let author =
+                            JsonCodec.readPresent path "author" JsonCodec.string authorSlot &failure
+
+                        let displayName =
+                            JsonCodec.readPresent path "display_name" JsonCodec.string displayNameSlot &failure
+
+                        let id = JsonCodec.readPresent path "id" JsonCodec.string idSlot &failure
+
+                        let version =
+                            JsonCodec.readPresent path "schema_version" JsonCodec.int versionSlot &failure
+
+                        JsonCodec.checkRequired path "schema_version" versionSlot &failure
+                        JsonCodec.checkRequired path "id" idSlot &failure
+                        JsonCodec.checkRequired path "display_name" displayNameSlot &failure
+                        JsonCodec.checkRequired path "author" authorSlot &failure
+                        JsonCodec.checkRequired path "license" licenseSlot &failure
+                        JsonCodec.checkRequired path "license_file" licenseFileSlot &failure
+                        JsonCodec.checkRequired path "model_match" modelMatchSlot &failure
+                        JsonCodec.checkRequired path "canvas" canvasSlot &failure
+                        JsonCodec.checkRequired path "face_rect" faceRectSlot &failure
+                        JsonCodec.checkRequired path "poses" posesSlot &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone ->
+                            Ok(
+                                buildPack
+                                    cancellation
+                                    root
+                                    revision
+                                    version
+                                    id
+                                    displayName
+                                    author
+                                    license
+                                    licenseFile
+                                    modelMatch
+                                    canvas
+                                    faceRect
+                                    poses
+                                    faces
+                                    overlays
+                            )
+                    | name -> JsonCodec.fieldError path name "is not a known field"
+
+        JsonCodec.codec (fun _ _ -> invalidOp "Companion manifests can only be decoded.") read
 
     let load (cancellation: CancellationToken) packDirectory : Result<CompanionPack, string> =
         try
@@ -574,10 +803,7 @@ module CompanionPack =
                 revision.AppendData(SHA256.HashData(ReadOnlySpan<byte>(bytes, 0, count)))
 
                 return!
-                    JsonCodec.decodeObjectBytes
-                        65536
-                        (packFile cancellation root revision)
-                        (ReadOnlyMemory(bytes, 0, count))
+                    JsonCodec.decodeBytes 65536 (packFile cancellation root revision) (ReadOnlyMemory(bytes, 0, count))
                     |> Result.mapError string
                     |> Result.bind id
             }

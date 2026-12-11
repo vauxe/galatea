@@ -178,6 +178,16 @@ let private integration =
                             Expect.stringContains reason ("$." + removed + " is not a known field") removed
                         | Ok _ -> failtestf "Removed preference %s was accepted." removed
 
+                    for raw, expected in
+                        [
+                            """{"extra":0,"backdrop_dim":"60"}""", ClientPreferences.backdropDimError
+                            """{"second":0,"first":0,"notifications":"invalid"}""", "$.second is not a known field"
+                            """{"theme":"!","notifications":"invalid"}""",
+                            "$.notifications must be desktop, bell, or off."
+                        ] do
+                        File.WriteAllText(path, raw)
+                        Expect.equal (ClientPreferences.load path) (Error expected) raw
+
                     let model = TestJson.text (Path.Combine(root, "character.pmx"))
 
                     for removed in

@@ -225,19 +225,17 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int) =
         if maximumBytes < 1 then
             invalidArg "maximumBytes" "Expected a positive line limit."
 
-    let decode (bytes: byte array) start count terminated =
-        try
-            let count =
-                if terminated && count > 0 && bytes[start + count - 1] = 13uy then
-                    count - 1
-                else
-                    count
+    let finish consume (bytes: byte array) start count terminated =
+        let count =
+            if terminated && count > 0 && bytes[start + count - 1] = 13uy then
+                count - 1
+            else
+                count
 
-            Some(Ok(Utf8.decodeSpan (ReadOnlySpan(bytes, start, count))))
-        with :? DecoderFallbackException ->
-            Some(Error "Input line is not valid UTF-8.")
+        Some(consume bytes start count)
 
-    let overflow = Some(Error "Input line exceeds its byte limit.")
+    let invalidUtf8 = "Input line is not valid UTF-8."
+    let overflow = "Input line exceeds its byte limit."
 
     let refill cancellation =
         task {
@@ -246,7 +244,7 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int) =
             available <- count
         }
 
-    member _.Read(cancellation: CancellationToken) =
+    let readFrame consume (cancellation: CancellationToken) =
         task {
             if offset = available then
                 do! refill cancellation
@@ -262,9 +260,9 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int) =
 
                     return
                         if newline > maximumBytes then
-                            overflow
+                            Some(Error overflow)
                         else
-                            decode buffer start newline true
+                            finish consume buffer start newline true
                 else
                     use line = new MemoryStream()
                     let mutable finished = false
@@ -298,7 +296,29 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int) =
 
                     return
                         if exceeded then
-                            overflow
+                            Some(Error overflow)
                         else
-                            decode (line.GetBuffer()) 0 (int line.Length) terminated
+                            finish consume (line.GetBuffer()) 0 (int line.Length) terminated
         }
+
+    member _.Read(cancellation: CancellationToken) =
+        readFrame
+            (fun bytes start count ->
+                try
+                    Ok(Utf8.decodeSpan (ReadOnlySpan(bytes, start, count)))
+                with :? DecoderFallbackException ->
+                    Error invalidUtf8)
+            cancellation
+
+    member _.ReadUtf8(cancellation: CancellationToken) =
+        readFrame
+            (fun bytes start count ->
+                let frame = ReadOnlyMemory(bytes, start, count)
+
+                if not (Unicode.Utf8.IsValid frame.Span) then
+                    Error invalidUtf8
+                elif obj.ReferenceEquals(bytes, buffer) then
+                    Ok(ReadOnlyMemory(frame.ToArray()))
+                else
+                    Ok frame)
+            cancellation

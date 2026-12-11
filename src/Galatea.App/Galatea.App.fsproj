@@ -9,11 +9,14 @@
     <StripSymbols>true</StripSymbols>
     <InvariantGlobalization>false</InvariantGlobalization>
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <EventSourceSupport>false</EventSourceSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <MetricsSupport>false</MetricsSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(PublishAot)' == 'true'">
-    <!-- Wide F# record codecs partially apply their constructor for each field. -->
-    <IlcArg Include="--maxgenericcycle:32;--maxgenericcyclebreadth:48" />
     <DirectPInvoke Include="galatea-avatar-gpu;e_sqlite3" />
     <StaticAotInput Include="$(AvatarNativeDir)/libgalatea-avatar-gpu.a;$(AvatarNativeDir)/libwgpu_native.a" BuildTarget="avatar-native" />
     <StaticAotInput Include="$(SqliteNativeDir)/libe_sqlite3.a" BuildTarget="sqlite-native" />

@@ -66,6 +66,29 @@ let private packTests =
 
                 use empty = JsonDocument.Parse "{}"
                 Expect.equal (CompanionOptions.tryParse empty.RootElement |> ok) CompanionOptions.defaults "defaults"
+
+                for color, expected in
+                    [
+                        StageColor.Color, """{"mode":"auto","display":"chars","emotes":true}"""
+                        StageColor.Mono, """{"mode":"auto","display":"chars","color":"mono","emotes":true}"""
+                    ] do
+                    let options =
+                        { CompanionOptions.defaults with
+                            Color = color
+                        }
+
+                    Expect.equal ((CompanionOptions.toJson options).GetRawText()) expected "legacy option bytes"
+            testCase "invalid options preserve field error precedence"
+            <| fun () ->
+                for raw, expected in
+                    [
+                        """{"mode":false,"display":"bad","color":false,"emotes":null}""",
+                        "$.emotes has the wrong value type"
+                        """{"extra":0,"emotes":null}""", "$.extra is not a known field"
+                        """{"extra":0,"display":"chars","displ\u0061y":"pixel"}""", "$.display is repeated"
+                    ] do
+                    use document = JsonDocument.Parse raw
+                    Expect.equal (CompanionOptions.tryParse document.RootElement) (Error expected) raw
             testList
                 "invalid preferences"
                 [
@@ -117,6 +140,32 @@ let private packTests =
                             fixture.Manifest(manifest.Replace(before, after, StringComparison.Ordinal))
                             CompanionPack.load CancellationToken.None fixture.Root |> refused
                 ]
+            testCase "invalid manifests preserve field error precedence"
+            <| fun () ->
+                use fixture = new PackFixture()
+
+                for raw, expected in
+                    [
+                        """{"schema_version":"invalid","id":false,"overlays":null}""", "$.overlays must be an object"
+                        """{"schema_version":"invalid","id":false}""", "$.id has the wrong value type"
+                        """{"schema_version":1}""", "$.id is required"
+                        "{}", "$.schema_version is required"
+                        """{"extra":0,"overlays":null}""", "$.extra is not a known field"
+                        """{"extra":0,"id":"first","\u0069d":"second"}""", "$.id is repeated"
+                        """{"extra":0,"other":0,"oth\u0065r":1}""", "$.other is repeated"
+                        """{"extra":0,"\uD800":1}""", "$ contains an invalid property name"
+                        """{"face_rect":{"x":false,"rotation_deg":1e80}}""",
+                        "$.face_rect.rotation_deg has the wrong value type"
+                        """{"face_rect":{"x":0}}""", "$.face_rect.y is required"
+                        """{"face_rect":{"extra":0,"rotation_deg":false}}""", "$.face_rect.extra is not a known field"
+                        """{"face_rect":{"extra":0,"x":0,"\u0078":1}}""", "$.face_rect.x is repeated"
+                    ] do
+                    fixture.Manifest raw
+
+                    Expect.equal
+                        (CompanionPack.load CancellationToken.None fixture.Root |> Result.map ignore)
+                        (Error expected)
+                        raw
             testCase "missing empty oversized files and symbolic links are rejected"
             <| fun () ->
                 use fixture = new PackFixture()
