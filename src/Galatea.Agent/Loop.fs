@@ -113,7 +113,7 @@ The user's request and acceptance criteria.
 Agreed choices, rules, and dead ends to avoid repeating.
 
 ## Progress
-Completed work, key errors, and the current state.
+Completed work, key errors, and the current state. Distinguish verified checks from unverified checks and retain key failed commands and short error excerpts.
 
 ## Next steps
 Remaining tasks in order.
