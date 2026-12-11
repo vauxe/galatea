@@ -293,8 +293,10 @@ module internal HostTools =
             {
                 directory = current.settings.directory
                 sessionDirectory = sessionDirectory
+                projectMemory = None
                 worktreeRoot = None
                 readablePaths = []
+                deniedPaths = []
                 extraDirs = extraDirs
                 readOnlyExtraPaths = ExtraDir.readOnlyPaths extraDirs
                 protectedPaths = []
@@ -480,6 +482,15 @@ module internal HostTools =
                                     && not (Permissions.within scope.sessionDirectory path)
                                     ->
                                     Error "Blind reviews can read only their mounted worktree and Session files."
+                                | _, ToolKind.Read, Target.Path path when
+                                    current.parent.IsSome
+                                    && Permissions.requiresReadApproval
+                                        scope.deniedPaths
+                                        scope.sessionDirectory
+                                        scope.projectMemory
+                                        path
+                                    ->
+                                    Error "Child Sessions cannot read protected data."
                                 | _, ToolKind.Edit, Target.Path path when
                                     scope.worktreeRoot
                                     |> Option.exists (fun root -> Galatea.HostPaths.protects root path)

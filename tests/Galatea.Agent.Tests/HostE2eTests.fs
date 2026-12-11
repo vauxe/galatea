@@ -587,6 +587,87 @@ let tests =
                         "denied"
                 }
 
+            testCaseTask "protected reads prompt the root and refuse its child without asking Auto"
+            <| fun () ->
+                task {
+                    let reviews = ConcurrentQueue<Target>()
+
+                    let reader =
+                        { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun path _ -> returned path) with
+                            target = fun _ path -> Ok(Target.Path path)
+                        }
+
+                    use f =
+                        fixtureWithStore (fun store c ->
+                            { c with
+                                model = fun _ -> commandModel ignore
+                                toolSnapshot = fun () -> ToolSnapshot.defaults [ reader ]
+                                permissionScope =
+                                    fun _ scope _ ->
+                                        Task.FromResult(
+                                            Ok
+                                                { scope with
+                                                    home = "/work"
+                                                    deniedPaths = [ "/work/.ssh"; "/outside/.netrc"; store.Directory ]
+                                                }
+                                        )
+                                classifier =
+                                    Some(fun request _ ->
+                                        reviews.Enqueue request.subject.target
+                                        Task.FromResult(Ok(Verdict.Allow, Usage.zero)))
+                            })
+
+                    let root = createdIn f (settings PermissionMode.Auto)
+                    let child = childOf f root
+
+                    let protectedCalls =
+                        [
+                            call "inside" "probe" "/work/.ssh/identity"
+                            call "outside" "probe" "/outside/.netrc"
+                            call "data" "probe" (Path.Combine(f.directory, "config.json"))
+                        ]
+
+                    invoke f root protectedCalls
+                    do! settle f
+                    let prompts = f.events |> Seq.choose permissionPrompt |> List.ofSeq
+                    Expect.hasLength prompts protectedCalls.Length "each root call needs a human decision"
+
+                    let own = Path.Combine(f.store.SessionDirectory child.id, "files", "out")
+                    invoke f child (call "owned" "probe" own :: protectedCalls)
+                    do! settle f
+
+                    for request in protectedCalls do
+                        Expect.equal
+                            (outcomeOf f child request.id)
+                            (Outcome.Denied "Child Sessions cannot read protected data.")
+                            "a child cannot ask for a protected read"
+
+                    Expect.equal (outcomeOf f child "owned") (Outcome.Returned [ Part.Text own ]) "child's own file"
+
+                    for mode in [ PermissionMode.Plan; PermissionMode.Ask; PermissionMode.Bypass ] do
+                        let child = childOf f (createdIn f (settings mode))
+                        invoke f child [ protectedCalls.Head ]
+                        do! settle f
+
+                        Expect.equal
+                            (outcomeOf f child protectedCalls.Head.id)
+                            (Outcome.Denied "Child Sessions cannot read protected data.")
+                            $"protected child read in %O{mode}"
+
+                    Expect.isEmpty reviews "even the out-of-workspace target skipped the classifier"
+
+                    for prompt in prompts do
+                        Expect.isOk (f.host.Answer(prompt.id, true)) "one-time approval"
+
+                    do! settle f
+
+                    for request in protectedCalls do
+                        Expect.equal
+                            (outcomeOf f root request.id)
+                            (Outcome.Returned [ Part.Text request.arguments ])
+                            "approved read"
+                }
+
             testCaseTask "Auto mode runs calls the classifier allows and prompts for blocked ones"
             <| fun () ->
                 task {
@@ -800,10 +881,57 @@ let tests =
                         "the summary retains only its own exchange"
                 }
 
+            testCaseTask "compaction skips cache cleanup while a background tool is running"
+            <| fun () ->
+                task {
+                    let compacted = ConcurrentQueue<SessionId>()
+
+                    use f =
+                        fixture (fun c ->
+                            { c with
+                                onSessionCompacted = compacted.Enqueue
+                            })
+
+                    let s = createdIn f (settings PermissionMode.Ask)
+                    f.model.Reply(fun _ -> turn "starting" [ call "build" "slow" "" ])
+                    f.model.Reply(fun _ -> turn "building" [])
+                    send f s.id "build"
+                    let! idle = whenStepsIdle f.host f.store within
+                    Expect.isTrue idle "background handle delivered"
+
+                    f.model.Reply(fun _ -> turn "busy summary" [])
+                    Expect.isOk (f.host.Compact s.id) "compaction starts during the build"
+                    let! idle = whenStepsIdle f.host f.store within
+                    Expect.isTrue idle "compaction finished"
+                    Expect.hasLength (f.store.UnfinishedTasks s.id) 1 "the build is still active"
+
+                    match List.last (f.Bodies s.id) with
+                    | MessageBody.Summary text -> Expect.stringContains text "busy summary" "summary committed"
+                    | body -> failtestf "Expected a committed summary, got %O" body
+
+                    Expect.isEmpty compacted "keep the active build's cache"
+                    f.model.Reply(fun _ -> turn "built" [])
+                    f.release.SetResult()
+                    do! settle f
+                    Expect.isEmpty compacted "cleanup was not deferred to task completion"
+
+                    f.model.Reply(fun _ -> turn "idle summary" [])
+                    Expect.isOk (f.host.Compact s.id) "idle compaction starts"
+                    do! settle f
+                    Expect.equal (List.ofSeq compacted) [ s.id ] "idle compaction clears the cache once"
+                }
+
             testCaseTask "explicit compaction summarizes the path and refuses while busy"
             <| fun () ->
                 task {
-                    use f = fixture id
+                    let compacted = ConcurrentQueue<SessionId>()
+
+                    use f =
+                        fixture (fun c ->
+                            { c with
+                                onSessionCompacted = compacted.Enqueue
+                            })
+
                     let s = createdIn f (settings PermissionMode.Ask)
                     f.model.Reply(fun _ -> turn "answer" [])
                     send f s.id "question"
@@ -825,6 +953,7 @@ let tests =
                     Expect.isError (f.host.Compact s.id) "a second compaction is refused while busy"
                     f.host.Interrupt s.id
                     do! settle f
+                    Expect.isEmpty compacted "interrupted compaction leaves resources intact"
 
                     Expect.equal
                         (List.last (f.Bodies s.id))
@@ -839,6 +968,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "the summary" [])
                     Expect.equal (f.host.Compact s.id) (Ok()) "compaction starts again"
                     do! settle f
+                    Expect.equal (List.ofSeq compacted) [ s.id ] "one hook per committed summary"
 
                     expectNoArchive f s.id
 
@@ -862,6 +992,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "new summary" [])
                     Expect.isOk (f.host.Compact s.id) "the summary can be compacted again"
                     do! settle f
+                    Expect.equal (List.ofSeq compacted) [ s.id; s.id ] "repeat compaction"
 
                     Expect.equal
                         (f.Bodies s.id)
@@ -1236,6 +1367,90 @@ let tests =
                     Expect.equal (lastText (List.rev (f.Bodies s.id))) (Some "after summary") "step continued"
                 }
 
+            testCaseTask "failed Session hooks report faults without changing committed outcomes"
+            <| fun () ->
+                task {
+                    use f =
+                        fixture (fun c ->
+                            { c with
+                                onSessionCompacted = fun _ -> raise (IOException "compact")
+                                onSessionEnded = fun _ -> raise (IOException "end")
+                            })
+
+                    let session = createdIn f (settings PermissionMode.Auto)
+                    f.model.Reply(fun _ -> turn "answer" [])
+                    send f session.id "question"
+                    do! settle f
+                    f.model.Reply(fun _ -> turn "summary" [])
+                    Expect.isOk (f.host.Compact session.id) "compaction admitted"
+                    do! settle f
+
+                    match f.Bodies session.id with
+                    | [ MessageBody.Summary _ ] -> ()
+                    | bodies -> failtestf "Expected a committed summary, received %O" bodies
+
+                    let! deleted = f.host.Delete(session.id, true)
+                    Expect.equal deleted (Ok [ session.id ]) "the deletion is committed"
+                    Expect.isNone (f.store.Session session.id) "deleted record"
+
+                    Expect.equal
+                        (f.events
+                         |> Seq.choose (function
+                             | Event.SessionFault(id, reason) when id = session.id -> Some reason
+                             | _ -> None)
+                         |> List.ofSeq)
+                        [
+                            "Session lifecycle hook failed: compact"
+                            "Session lifecycle hook failed: end"
+                            "Session lifecycle hook failed: end"
+                        ]
+                        "compaction, close and delete failures remain visible"
+                }
+
+            testCaseTask "session cleanup waits for a background tool to exit and skips open sessions at shutdown"
+            <| fun () ->
+                task {
+                    let entered, stopped, release = signal (), signal (), signal ()
+                    let ended = ConcurrentQueue<SessionId>()
+
+                    let writer =
+                        tool "slow" ToolKind.Read TimeSpan.Zero (fun _ token ->
+                            task {
+                                use _registration = token.Register(fun () -> stopped.TrySetResult() |> ignore)
+                                entered.SetResult()
+                                do! release.Task.WaitAsync within
+                                return Outcome.Cancelled
+                            })
+
+                    use f =
+                        fixture (fun c ->
+                            { c with
+                                model = fun _ -> commandModel ignore
+                                toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
+                                onSessionEnded = ended.Enqueue
+                            })
+
+                    let session = createdIn f (settings PermissionMode.Auto)
+                    let keep = createdIn f session.settings
+                    invoke f session [ call "background" "slow" "{}" ]
+
+                    try
+                        do! entered.Task.WaitAsync within
+                        do! eventually (fun () -> not (f.host.IsStepping session.id)) "background handle delivered"
+                        f.host.Close session.id
+                        do! stopped.Task.WaitAsync within
+                        Expect.isEmpty ended "the tool still owns its resources while handling cancellation"
+                    finally
+                        release.TrySetResult() |> ignore
+
+                    do! settle f
+                    Expect.equal (List.ofSeq ended) [ session.id ] "cleanup finished with the background tool"
+                    f.host.Close session.id
+                    do! f.host.ShutdownAsync().WaitAsync within
+                    Expect.isTrue (f.store.IsOpen keep.id) "the other Session remains open"
+                    Expect.equal (List.ofSeq ended) [ session.id ] "no second close or shutdown cleanup"
+                }
+
             testCaseTask "deletion refuses an open subtree and waits for cancelled work before removing files"
             <| fun () ->
                 task {
@@ -1244,6 +1459,8 @@ let tests =
 
                     let ended =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let hooks = ConcurrentQueue<SessionId * bool option>()
 
                     let adapter =
                         { tool "slow" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "unused") with
@@ -1261,8 +1478,9 @@ let tests =
                         }
 
                     use f =
-                        fixture (fun config ->
+                        fixtureWithStore (fun store config ->
                             { config with
+                                onSessionEnded = fun id -> hooks.Enqueue(id, store.Session id |> Option.map _.closed)
                                 toolSnapshot =
                                     fun () ->
                                         { config.toolSnapshot () with
@@ -1290,11 +1508,17 @@ let tests =
                     Expect.equal refusal (Error DeleteSessionError.ActiveSubtree) "open work is preserved"
 
                     Expect.isFalse ended.Task.IsCompleted "refusal leaves the child running"
+                    Expect.isEmpty hooks "a refused deletion has no effect"
                     let! deleted = f.host.Delete(root.id, true)
                     Expect.equal deleted (Ok [ root.id; child.id ]) "forced subtree deletion"
                     Expect.isTrue ended.Task.IsCompletedSuccessfully "work exits before deletion returns"
 
                     for id in [ root.id; child.id ] do
+                        Expect.equal
+                            (hooks |> Seq.filter (fst >> (=) id) |> Seq.map snd |> List.ofSeq)
+                            [ Some true; None ]
+                            "force deletion closes then removes each Session"
+
                         Expect.isNone (f.store.Session id) "record removed"
                         Expect.isEmpty (f.store.Tasks id) "tasks removed"
                         Expect.isEmpty (f.store.Log id) "history removed"
@@ -1620,7 +1844,14 @@ let tests =
             <| fun () ->
                 task {
                     for followUp in [ true; false ] do
-                        use f = fixture id
+                        let ended = ConcurrentQueue<SessionId>()
+
+                        use f =
+                            fixture (fun c ->
+                                { c with
+                                    onSessionEnded = ended.Enqueue
+                                })
+
                         let root = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "kept" [])
                         send f root.id "keep this"
@@ -1691,6 +1922,7 @@ let tests =
                             Expect.isTrue childToken.IsCancellationRequested "the abandoned child loop stops"
 
                             Expect.isTrue (f.store.Session abandoned.id).Value.closed "abandoned child is closed"
+                            Expect.isEmpty ended "the child is still exiting"
 
                             Expect.isFalse (f.store.Session retained.id).Value.closed "kept child stays open"
                             Expect.isFalse (f.store.HasQueued root.id) "queued branch input was detached"
@@ -1698,6 +1930,7 @@ let tests =
                             finish.TrySetResult() |> ignore
 
                         do! settle f
+                        Expect.equal (List.ofSeq ended) [ abandoned.id ] "only the abandoned child is cleaned up"
 
                         Expect.equal
                             (f.store.Session root.id).Value.head

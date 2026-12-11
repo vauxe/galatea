@@ -224,7 +224,8 @@ let private detail (service: AgentService) id =
     |> snd
 
 let private withProfileServiceUsing configure body =
-    withDirectorySync "profile-service-" (fun root ->
+    withDirectorySync "profile-service-" (fun fixture ->
+        let root = Directory.CreateDirectory(Path.Combine(fixture, "data")).FullName
         let config = Config.parse "{}" |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
         use store = Store.Open(Config.storeDirectory root)
@@ -253,6 +254,10 @@ let private withProfileServiceUsing configure body =
 
 let private withProfileService body = withProfileServiceUsing id body
 
+let private profileSettings (service: AgentService) =
+    let fixture = Directory.GetParent service.Directory |> nonNull
+    settings (fixture.CreateSubdirectory("work").FullName)
+
 let private profileServiceTests =
     testList
         "profile service/unit"
@@ -260,19 +265,9 @@ let private profileServiceTests =
             testCase "fork holds exclusive Session access before creating its destination"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings: Settings =
-                        {
-                            providerProfile = None
-                            instructions = None
-                            model = ""
-                            effort = None
-                            workspace =
-                                Galatea.Agent.Workspace.Dir(service.Directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
-                            extraDirs = []
-                            profile = None
-                            rawPrompt = false
+                    let settings =
+                        { profileSettings service with
                             tools = set [ "mounted" ]
-                            mode = PermissionMode.Ask
                         }
 
                     let source = service.Host.CreateSession(service.Store, settings) |> ok
@@ -357,19 +352,9 @@ let private profileServiceTests =
             testCase "forking a child preserves its own profile and raw prompt mode"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings: Settings =
-                        {
-                            providerProfile = None
+                    let settings =
+                        { profileSettings service with
                             instructions = Some "literal prompt"
-                            model = ""
-                            effort = None
-                            workspace =
-                                Galatea.Agent.Workspace.Dir(service.Directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
-                            extraDirs = []
-                            profile = None
-                            rawPrompt = false
-                            tools = Set.empty
-                            mode = PermissionMode.Ask
                         }
 
                     let root =
@@ -429,7 +414,7 @@ let private profileServiceTests =
             <| fun () ->
                 withProfileService (fun service _ ->
                     let session =
-                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+                        service.Host.CreateSession(service.Store, profileSettings service) |> ok
 
                     let id = BackendProjection.sessionText session.id
 
@@ -476,8 +461,7 @@ let private profileServiceTests =
             testCase "host status splits a single Session by task ID and preserves its full waiting state"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let root =
-                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+                    let root = service.Host.CreateSession(service.Store, profileSettings service) |> ok
 
                     service.Store.Append(
                         root.id,
@@ -544,7 +528,7 @@ let private profileServiceTests =
             testCase "settling a lookahead task does not skip its open Session"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings = settings service.Directory
+                    let settings = profileSettings service
 
                     service.Host.CreateSession(service.Store, settings, id = SessionId "aaa")
                     |> ok
@@ -591,7 +575,7 @@ let private profileServiceTests =
             testCase "a one-row status cursor keeps children with their parent across pages"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings = settings service.Directory
+                    let settings = profileSettings service
 
                     let root =
                         service.Host.CreateSession(service.Store, settings, id = SessionId "middle")
@@ -630,7 +614,7 @@ let private profileServiceTests =
             testCase "host status bounds escaped titles before encoding the frame"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings = settings service.Directory
+                    let settings = profileSettings service
 
                     let statusSession =
                         service.Host.CreateSession(service.Store, settings, title = String('<', 180000))
@@ -661,7 +645,7 @@ let private profileServiceTests =
                     let create selector =
                         service.Host.CreateSession(
                             service.Store,
-                            settings service.Directory,
+                            profileSettings service,
                             id = SessionId(SessionTarget.ofSelector selector),
                             selector = selector
                         )
@@ -703,8 +687,7 @@ let private profileServiceTests =
             testCase "deletion waits for an ordinary mutation and observes cancellation while waiting"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let root =
-                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+                    let root = service.Host.CreateSession(service.Store, profileSettings service) |> ok
 
                     let target = BackendProjection.sessionText root.id
 
@@ -740,8 +723,7 @@ let private profileServiceTests =
                 withProfileService (fun service _ ->
                     use caller = new CancellationTokenSource()
 
-                    let root =
-                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+                    let root = service.Host.CreateSession(service.Store, profileSettings service) |> ok
 
                     let writer = service.Store.ConnectionHandles[0]
                     // closeSession has updated the Session row when it begins sealing owned worktrees.
@@ -783,7 +765,7 @@ let private profileServiceTests =
                         use stage = service.Store.StageSession()
 
                         service.Host.CreateRootInput(
-                            settings service.Directory,
+                            profileSettings service,
                             id,
                             "pending",
                             None,
@@ -829,7 +811,7 @@ let private profileServiceTests =
             <| fun () ->
                 for fault in [ "copy"; "append" ] do
                     withProfileService (fun service _ ->
-                        let settings = settings service.Directory
+                        let settings = profileSettings service
                         let source = service.Host.CreateSession(service.Store, settings) |> ok
 
                         service.Store.Append(
@@ -991,8 +973,10 @@ let private profileServiceTests =
 
             testCaseTask "service shutdown retains Group and session locks until slow workers finish"
             <| fun () ->
-                withDirectory "service-drain-" (fun root ->
+                withDirectory "service-drain-" (fun fixture ->
                     task {
+                        let root = Directory.CreateDirectory(Path.Combine(fixture, "data")).FullName
+                        let work = Directory.CreateDirectory(Path.Combine(fixture, "work")).FullName
                         let config = Config.parse "{}" |> ok
                         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
                         use store = Store.Open(Config.storeDirectory root)
@@ -1027,7 +1011,7 @@ let private profileServiceTests =
                                 source = ToolSource.Local "fixture"
                                 kind = ToolKind.Read
                                 inlineWait = fun _ -> ToolInlineWait.Background
-                                target = fun _ _ -> Ok(Target.Path root)
+                                target = fun _ _ -> Ok(Target.Path work)
                                 run =
                                     fun context _ token ->
                                         task {
@@ -1098,18 +1082,9 @@ let private profileServiceTests =
                         use _service = service :> IAsyncDisposable
                         owner <- Some service
 
-                        let settings: Settings =
-                            {
-                                providerProfile = None
-                                instructions = None
-                                model = ""
-                                effort = None
-                                workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
-                                extraDirs = []
-                                profile = None
-                                rawPrompt = false
+                        let settings =
+                            { settings work with
                                 tools = Set.singleton "slow"
-                                mode = PermissionMode.Ask
                             }
 
                         let session = service.Host.CreateSession(service.Store, settings) |> ok
@@ -1133,7 +1108,7 @@ let private profileServiceTests =
             <| fun () ->
                 withProfileService (fun service _ ->
                     let source =
-                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+                        service.Host.CreateSession(service.Store, profileSettings service) |> ok
 
                     let target = SessionId(SessionTarget.ofSelector "copying")
 
@@ -1554,8 +1529,9 @@ let private creationTests =
         [
             testCaseTask "group directory advances empty search pages and counts members without sending rosters"
             <| fun () ->
-                withDirectory "group-directory-" (fun root ->
+                withDirectory "group-directory-" (fun work ->
                     task {
+                        let root = Directory.CreateDirectory(Path.Combine(work, "data")).FullName
                         use store = Store.Open(Config.storeDirectory root)
 
                         do!
@@ -1575,7 +1551,7 @@ let private creationTests =
                                             |> ok
                                             |> ignore
 
-                                        let a = service.Host.CreateSession(service.Store, settings root) |> ok
+                                        let a = service.Host.CreateSession(service.Store, settings work) |> ok
 
                                         let! saved =
                                             ask service (GroupRequest.Create("Équipe", [ sessionSpec a "Reviewer" ]))
@@ -1608,15 +1584,16 @@ let private creationTests =
 
             testCaseTask "group edits merge disjoint patches and validate removed members"
             <| fun () ->
-                withDirectory "group-atomic-edit-" (fun root ->
+                withDirectory "group-atomic-edit-" (fun work ->
                     task {
+                        let root = Directory.CreateDirectory(Path.Combine(work, "data")).FullName
                         use store = Store.Open(Config.storeDirectory root)
 
                         do!
                             withService store root (fun _ _ _ -> failtest "editing does not wake work") (fun service ->
                                 task {
-                                    let a = service.Host.CreateSession(service.Store, settings root) |> ok
-                                    let b = service.Host.CreateSession(service.Store, settings root) |> ok
+                                    let a = service.Host.CreateSession(service.Store, settings work) |> ok
+                                    let b = service.Host.CreateSession(service.Store, settings work) |> ok
 
                                     let! opened =
                                         ask service (GroupRequest.Create("Before", [ sessionSpec a "alpha" ]))
@@ -1898,8 +1875,9 @@ let private routingTests =
 
             testCaseTask "sixteen maximal escaped approvals fit in group subscription and update frames"
             <| fun () ->
-                withDirectory "group-question-budget-" (fun root ->
+                withDirectory "group-question-budget-" (fun work ->
                     task {
+                        let root = Directory.CreateDirectory(Path.Combine(work, "data")).FullName
                         use store = Store.Open(Config.storeDirectory root)
                         let config = """{"permissions":{"mode":"ask","ask":["group_post"]}}"""
 
@@ -1925,7 +1903,7 @@ let private routingTests =
                                                 let session =
                                                     service.Host.CreateSession(
                                                         service.Store,
-                                                        { settings root with
+                                                        { settings work with
                                                             tools = Set.singleton BuiltInTool.GroupPost
                                                         }
                                                     )
@@ -2122,8 +2100,7 @@ let private routingTests =
                         let directory name =
                             Directory.CreateDirectory(Path.Combine(root, name)).FullName
 
-                        let data, alpha, beta, temp =
-                            directory "data", directory "alpha", directory "beta", directory "scratch"
+                        let data, alpha, beta = directory "data", directory "alpha", directory "beta"
 
                         use store = Store.Open(Config.storeDirectory data)
                         let requests = ConcurrentQueue<ModelRequest>()
@@ -2174,13 +2151,15 @@ let private routingTests =
                                     for request in requests do
                                         let own = request.settings.directory.Value
                                         let other = if own = alpha then beta else alpha
+                                        let (SessionId id) = request.messages.Head.session
 
                                         let policy =
                                             Sandbox.policy
+                                                ""
                                                 (ShellAccess.Workspace NetworkAccess.Offline)
                                                 data
                                                 own
-                                                temp
+                                                request.messages.Head.session
                                                 (None, [])
                                                 []
                                             |> ok
@@ -2194,8 +2173,18 @@ let private routingTests =
 
                                         Expect.contains
                                             binds
-                                            [ "--tmpfs"; data; "--remount-ro" ]
-                                            "Galatea data remains hidden"
+                                            [ "--bind"; Path.Combine(root, "data-tmp", id); "/tmp" ]
+                                            "each member gets its own temporary directory"
+
+                                        if HostFilePath.within "/tmp" data then
+                                            Expect.isFalse
+                                                (binds |> List.exists (List.contains data))
+                                                "private /tmp keeps Galatea data hidden"
+                                        else
+                                            Expect.contains
+                                                binds
+                                                [ "--tmpfs"; data; "--remount-ro" ]
+                                                "Galatea data remains hidden"
                                 })
                     })
 
@@ -2634,15 +2623,16 @@ let private ordering =
 let private admission =
     testCaseTask "member inspection, print admission, coordinator availability and standalone resumption"
     <| fun () ->
-        withDirectory "group-admission" (fun directory ->
+        withDirectory "group-admission" (fun work ->
             task {
+                let directory = Directory.CreateDirectory(Path.Combine(work, "data")).FullName
                 use store = Store.Open(Config.storeDirectory directory)
 
                 do!
                     withService store directory (fun req _ _ -> Task.FromResult(reply req "done")) (fun service ->
                         task {
-                            let a = service.Host.CreateSession(service.Store, settings directory) |> ok
-                            let b = service.Host.CreateSession(service.Store, settings directory) |> ok
+                            let a = service.Host.CreateSession(service.Store, settings work) |> ok
+                            let b = service.Host.CreateSession(service.Store, settings work) |> ok
                             let sid = BackendProjection.sessionText a.id
 
                             let! opened =

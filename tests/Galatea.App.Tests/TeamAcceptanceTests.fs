@@ -1582,8 +1582,10 @@ let private groupRollback =
                             reasoning_effort = Galatea.Protocol.Change.Keep
                         }
 
+                let outsideRepo = Path.GetDirectoryName repo |> nonNull
+
                 let command =
-                    GroupRequest.Create("rollback", [ spec "first" repo; spec "second" data ])
+                    GroupRequest.Create("rollback", [ spec "first" repo; spec "second" outsideRepo ])
 
                 let! reply =
                     AgentRequests.handle service (Request.Group("create", command)) CancellationToken.None

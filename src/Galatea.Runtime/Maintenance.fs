@@ -8,6 +8,7 @@ open Microsoft.Data.Sqlite
 open Microsoft.Win32.SafeHandles
 open Galatea
 open Galatea.App.Backend
+open Galatea.App.Tools
 open Galatea.App.Transport
 open Galatea.App.Common
 open ResultWorkflow
@@ -571,11 +572,25 @@ module internal Maintenance =
                         let! dataRoot = HostFilePath.resolveRealPath directory
                         let! worktreeRoot = WorktreeHost.root dataRoot
 
-                        let protectedDirectories =
-                            dataRoot :: worktreeRoot :: Galatea.App.Tools.Sandbox.reservedMountPaths
+                        let! tempRoot = SessionTemp.root dataRoot
+                        let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+                        let! credentials = PathPolicy.credentials home dataRoot
 
-                        let migrateFiles plan commit =
+                        let migrateFiles (plan: Galatea.Agent.StoreMigrationPlan) commit =
                             result {
+                                for session in plan.sessions do
+                                    for _, path in Option.toList session.workspace do
+                                        do! PathPolicy.validateWorkdir credentials.deniedPaths tempRoot path
+
+                                    for _, path in session.remappedExtraDirs do
+                                        do!
+                                            PathPolicy.validateExtra
+                                                credentials.deniedPaths
+                                                dataRoot
+                                                (Some worktreeRoot)
+                                                tempRoot
+                                                path
+
                                 let! entries = planMemoryMigration dataRoot plan
 
                                 if
@@ -599,7 +614,7 @@ module internal Maintenance =
                                 dryRun,
                                 migrateFiles,
                                 cwd = cwd,
-                                protectedDirectories = protectedDirectories
+                                protectedDirectories = PathPolicy.extraExclusions dataRoot (Some worktreeRoot) tempRoot
                             )
 
                         return

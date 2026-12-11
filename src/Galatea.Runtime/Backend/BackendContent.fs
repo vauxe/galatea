@@ -222,7 +222,7 @@ module internal BackendFiles =
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> 0L
 
-    let treeLength (root: string) (cancellation: System.Threading.CancellationToken) =
+    let treeLength (roots: string list) (cancellation: System.Threading.CancellationToken) =
         let started = Diagnostics.Stopwatch.GetTimestamp()
         let budget = TimeSpan.FromMilliseconds 50.
         let mutable bytes = 0L
@@ -253,10 +253,14 @@ module internal BackendFiles =
             with
             | :? FileNotFoundException
             | :? DirectoryNotFoundException -> ()
+            | :? IOException
+            | :? UnauthorizedAccessException -> complete <- false
 
-        walk root 0
+        for root in roots do
+            if complete then
+                walk root 0
 
         if complete then
             Ok bytes
         else
-            Error "The sessions directory exceeds the status scan limit."
+            Error "The Session storage scan could not be completed."

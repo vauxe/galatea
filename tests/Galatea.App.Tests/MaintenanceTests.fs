@@ -451,7 +451,7 @@ let tests =
                                     [ { extra with path = newDocs } ]
                                     "the extra path and its access persisted"))
                     testCase
-                        "migrate refuses extra directory destinations inside Galatea data or managed worktree roots"
+                        "migrate refuses extra directory destinations inside Galatea data, worktree or temporary roots"
                         (fun () ->
                             withDirectorySync "galatea-protected-extra-" (fun root ->
                                 let root = HostFilePath.resolveRealPath root |> ok
@@ -478,11 +478,11 @@ let tests =
                                         .id
 
                                 let destinations =
-                                    [ home; managed ]
+                                    [ home; managed; Galatea.App.Tools.SessionTemp.root home |> ok ]
                                     |> List.map (fun root ->
                                         Directory.CreateDirectory(Path.Combine(root, "moved")).FullName)
 
-                                for destination in destinations @ Galatea.App.Tools.Sandbox.reservedMountPaths do
+                                for destination in destinations @ Galatea.App.Tools.PathPolicy.reservedMountPaths do
                                     match Maintenance.migrate home source destination false with
                                     | Ok _ -> failtest "migration exposed a protected directory"
                                     | Error reason ->
@@ -494,6 +494,35 @@ let tests =
                                     (store.RequireSession id).settings.extraDirs
                                     [ extra ]
                                     "no grant was changed"))
+                    testCase "migrate checks each remapped workdir before copying memory or committing" (fun () ->
+                        withDirectorySync "galatea-private-workspace-" (fun root ->
+                            let home = Path.Combine(root, "data")
+                            let source = Path.Combine(root, "old")
+                            let oldWork = Path.Combine(source, "project")
+                            let destination = Directory.CreateDirectory(Path.Combine(root, "new")).FullName
+                            let alias = Path.Combine(destination, "project")
+                            seedWorkspaces home [ oldWork ]
+                            writeMemory home source "source memory" |> ignore
+
+                            for target in [ home; Galatea.App.Tools.SessionTemp.root home |> ok ] do
+                                Directory.CreateDirectory target |> ignore
+                                Directory.CreateSymbolicLink(alias, target) |> ignore
+
+                                for dryRun in [ true; false ] do
+                                    match Maintenance.migrate home source destination dryRun with
+                                    | Ok _ -> failtest "a nested protected workdir was accepted"
+                                    | Error reason -> Expect.stringContains reason "protected" "invalid workspace"
+
+                                    Expect.isFalse
+                                        (File.Exists(ProjectMemory.path home destination))
+                                        "no memory copied"
+
+                                Directory.Delete alias
+
+                            use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+                            let session = store.Sessions() |> List.exactlyOne
+                            Expect.equal session.settings.directory (Some oldWork) "no binding changed"))
+
                     testCase
                         "migrate updates sessions, copies MEMORY.md while keeping source, skips existing targets, and reports permission reminders without mutating config.json"
                         (fun () ->

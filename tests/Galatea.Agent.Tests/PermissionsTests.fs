@@ -14,7 +14,9 @@ let private directory =
     {
         directory = Some "/work"
         sessionDirectory = "/data/sessions/s"
+        projectMemory = None
         readablePaths = []
+        deniedPaths = []
         extraDirs = []
         readOnlyExtraPaths = []
         worktreeRoot = None
@@ -168,6 +170,36 @@ let tests =
             testList
                 "filesystem/integration"
                 [
+                    testCase "credential aliases inside owned storage still require explicit approval"
+                    <| fun () ->
+                        let temp = Directory.CreateTempSubdirectory()
+
+                        try
+                            let data = Path.Combine(temp.FullName, "data")
+                            let session = Path.Combine(data, "sessions", "own")
+                            let privateFiles = Directory.CreateDirectory(Path.Combine(session, "credentials"))
+                            let ssh = Path.Combine(temp.FullName, ".ssh")
+                            Directory.CreateSymbolicLink(ssh, privateFiles.FullName) |> ignore
+                            let alias = Path.Combine(temp.FullName, "alias")
+                            Directory.CreateSymbolicLink(alias, ssh) |> ignore
+
+                            let scope =
+                                { directory with
+                                    directory = Some temp.FullName
+                                    sessionDirectory = session
+                                    deniedPaths = [ data; ssh ]
+                                }
+
+                            let decide path =
+                                Permissions.decide PermissionMode.Auto Permissions.empty scope (read path)
+
+                            for root in [ ssh; privateFiles.FullName; alias ] do
+                                Expect.equal (decide (Path.Combine(root, "identity"))) Decision.Ask root
+
+                            Expect.equal (decide (Path.Combine(session, "files", "result"))) Decision.Allow "own result"
+                        finally
+                            temp.Delete true
+
                     testCase "an absent Git hooks directory protects case variants before creation"
                     <| fun () ->
                         let temp = Directory.CreateTempSubdirectory()
@@ -346,6 +378,72 @@ let tests =
             testList
                 "unit"
                 [
+                    testCase "protected reads require approval outside Bypass and deny rules always win"
+                    <| fun () ->
+                        let scope =
+                            { directory with
+                                directory = Some directory.home
+                                deniedPaths = [ "/data"; "/home/user/.ssh"; "/home/user/.netrc" ]
+                                readablePaths = [ "/data" ]
+                                projectMemory = Some "/data/memory/project"
+                            }
+
+                        let allow =
+                            { Permissions.empty with
+                                allow = [ rule "read" ]
+                            }
+
+                        let ask = { allow with ask = [ rule "read" ] }
+                        let deny = { ask with deny = [ rule "read" ] }
+
+                        for mode in PermissionMode.Plan :: modes do
+                            let decide rules path =
+                                Permissions.decide mode rules scope (read path)
+
+                            let expected =
+                                if mode = PermissionMode.Bypass then
+                                    Decision.Allow
+                                else
+                                    Decision.Ask
+
+                            for path in
+                                [
+                                    "/home/user/.ssh/key"
+                                    "/home/user/.netrc"
+                                    "/data"
+                                    "/data/sessions/sibling/files/input"
+                                    "/data/memory/project-other/MEMORY.md"
+                                ] do
+                                Expect.equal (decide Permissions.empty path) expected $"%O{mode} %s{path}"
+                                Expect.equal (decide allow path) expected "allow cannot override protected reads"
+                                Expect.equal (decide ask path) expected "Bypass precedes ask"
+                                Expect.equal (decide deny path) (Decision.Deny "A deny rule blocks read.") "deny wins"
+
+                            for path in
+                                [
+                                    "/data/sessions/s/files/out"
+                                    "/data/memory/project/MEMORY.md"
+                                    "/home/user/.ssh-old"
+                                ] do
+                                Expect.equal (decide Permissions.empty path) Decision.Allow path
+
+                        let memory = read "/data/memory/project/MEMORY.md"
+                        let outside = { scope with readablePaths = [] }
+
+                        Expect.equal
+                            (Permissions.decide PermissionMode.Auto Permissions.empty outside memory)
+                            Decision.Allow
+                            "project memory is an explicit read grant"
+
+                        Expect.equal
+                            (Permissions.decide
+                                PermissionMode.Auto
+                                Permissions.empty
+                                { scope with projectMemory = None }
+                                memory)
+                            Decision.Ask
+                            "a broad readable path never grants project memory"
+
                     testCase "extra directories scope reads and writes while preserving explicit rules"
                     <| fun () ->
                         let extraDirs =

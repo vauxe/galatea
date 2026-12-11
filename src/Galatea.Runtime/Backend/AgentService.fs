@@ -76,7 +76,7 @@ type internal AgentService
         store: Store,
         transport: SocketInput.SocketTransport,
         services: Services,
-        worktreeNotices: string list,
+        recoveryNotices: string list,
         stopping: CancellationTokenSource
     ) as this =
 
@@ -221,11 +221,82 @@ type internal AgentService
         | Error _ -> false
         | Ok actual -> Directory.Exists actual && HostFilePath.samePath extra.path actual
 
-    let extraDirOverlaps protectedPaths (extra: ExtraDir) =
-        protectedPaths
-        |> List.exists (fun path ->
-            Galatea.HostPaths.protects path extra.path
-            || Galatea.HostPaths.protects extra.path path)
+    let privatePaths home =
+        result {
+            let! credentials = PathPolicy.credentials home directory
+            let! tempRoot = SessionTemp.root directory
+            return credentials.deniedPaths, tempRoot
+        }
+
+    let readScope home sessionDirectory workspace =
+        result {
+            let! credentials, tempRoot = privatePaths home
+            let! data = HostFilePath.resolveRealPath directory
+            let! actual = HostFilePath.resolveRealPath sessionDirectory
+            let expected = Path.Combine(data, Path.GetRelativePath(directory, sessionDirectory))
+            do! check (actual = expected) "The Session file directory contains a symbolic link."
+
+            let memory =
+                if Workspace.isBlindReview workspace then
+                    None
+                else
+                    Workspace.projectMemoryDirectory workspace
+                    |> Option.map (ProjectMemory.forBoundWorkspace directory)
+                    |> Option.bind (fun file -> file.ResolveDirectory() |> Result.toOption)
+
+            return tempRoot, credentials, actual, memory
+        }
+
+    let permissionPaths workspace (scope: Scope) =
+        result {
+            let! tempRoot, credentials, sessionDirectory, memory =
+                readScope scope.home scope.sessionDirectory workspace
+
+            let denied = tempRoot :: credentials
+            let! root = WorktreeHost.root directory
+            let! workdir = traverseOption HostFilePath.resolveRealPath scope.directory
+
+            let! home =
+                if Path.IsPathFullyQualified scope.home then
+                    HostFilePath.resolveRealPath scope.home
+                else
+                    Ok ""
+
+            let workdir =
+                workdir
+                |> Option.filter (PathPolicy.validateWorkdir credentials tempRoot >> Result.isOk)
+
+            let extraDirs =
+                scope.extraDirs
+                |> List.filter (fun extra ->
+                    extraDirAvailable extra
+                    && Result.isOk (PathPolicy.validateExtra credentials directory (Some root) tempRoot extra.path))
+
+            let! git =
+                Option.toList workdir @ (extraDirs |> List.map _.path)
+                |> traverse (PathPolicy.gitProtection false)
+
+            let gitPaths =
+                git
+                |> List.collect (fun paths -> paths.existing @ paths.aliases @ paths.missing)
+
+            return
+                { scope with
+                    worktreeRoot = Some root
+                    directory = workdir
+                    sessionDirectory = sessionDirectory
+                    projectMemory = memory
+                    readablePaths =
+                        if Workspace.isBlindReview workspace then
+                            []
+                        else
+                            PathPolicy.readablePaths scope.home (root :: denied)
+                    extraDirs = extraDirs
+                    home = home
+                    deniedPaths = denied
+                    protectedPaths = denied @ gitPaths
+                }
+        }
 
     let hostConfig =
         let snapshot = currentTools ()
@@ -259,69 +330,13 @@ type internal AgentService
             worktrees.apply = WorktreeHost.createApply directory
             worktrees.seal = WorktreeHost.sealWorktree directory
             worktrees.reclaim = WorktreeHost.reclaimWorktree directory
+            onSessionEnded = SessionTemp.remove directory
+            onSessionCompacted = SessionTemp.clearCache directory
             stop = services.stop
             permissionScope =
                 fun session scope ct ->
                     task {
-                        let paths =
-                            result {
-                                let! workdir = traverseOption HostFilePath.resolveRealPath scope.directory
-                                let! sessionDirectory = HostFilePath.resolveRealPath scope.sessionDirectory
-                                let! home = HostFilePath.resolveRealPath scope.home
-                                let! root = WorktreeHost.root directory
-
-                                let! protectedPaths =
-                                    match workdir with
-                                    | Some path -> Sandbox.protectedPaths directory path
-                                    | None -> Ok [ directory ]
-
-                                let masked = directory :: root :: Sandbox.reservedMountPaths
-
-                                let extraDirs =
-                                    scope.extraDirs
-                                    |> List.filter (fun extra ->
-                                        extraDirAvailable extra && not (extraDirOverlaps masked extra))
-
-                                let extraDirs, extraGitPaths =
-                                    (([], []), extraDirs)
-                                    ||> List.fold (fun (usable, gitPaths) extra ->
-                                        let target =
-                                            try
-                                                Sandbox.protectedGit extra.path |> HostFilePath.resolveRealPath
-                                            with
-                                            | :? IOException
-                                            | :? UnauthorizedAccessException as failure -> Error failure.Message
-
-                                        match target with
-                                        | Ok path -> extra :: usable, path :: gitPaths
-                                        | Error _ -> usable, Path.Combine(extra.path, ".git") :: gitPaths)
-                                    |> fun (usable, gitPaths) -> List.rev usable, List.rev gitPaths
-
-                                let readablePaths =
-                                    let workspace = session.settings.workspace
-
-                                    if Workspace.isBlindReview workspace then
-                                        []
-                                    else
-                                        Workspace.projectMemoryDirectory workspace
-                                        |> Option.map (ProjectMemory.forBoundWorkspace directory)
-                                        |> Option.bind (fun file -> file.ResolveDirectory() |> Result.toOption)
-                                        |> Option.toList
-
-                                return
-                                    {
-                                        worktreeRoot = Some root
-                                        directory = workdir
-                                        sessionDirectory = sessionDirectory
-                                        readablePaths = readablePaths
-                                        extraDirs = extraDirs
-                                        readOnlyExtraPaths = scope.readOnlyExtraPaths
-                                        home = home
-                                        protectedPaths = protectedPaths @ extraGitPaths
-                                    }
-                            }
-
-                        match paths with
+                        match permissionPaths session.settings.workspace scope with
                         | Error reason -> return Error reason
                         | Ok scope ->
                             let canRead = readableWorktrees session ct
@@ -378,18 +393,27 @@ type internal AgentService
     let agent = lazy Host.Start(store, hostConfig, cancellation = stopping.Token)
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
-    let suggest adapters (session: Session, directory) name arguments =
+    let suggest adapters (session: Session, workdir) name arguments =
+        let sessionDirectory = store.SessionDirectory session.id
+
         adapters session
         |> List.tryFind (fun t -> t.spec.name = name)
         |> Option.bind (fun adapter ->
             adapter.target
                 {
-                    directory = directory
+                    directory = workdir
                     workspace = session.settings.workspace
-                    sessionDirectory = store.SessionDirectory session.id
+                    sessionDirectory = sessionDirectory
                 }
                 arguments
             |> Result.toOption
+            |> Option.filter (function
+                | Target.Path path when adapter.kind = ToolKind.Read ->
+                    match readScope hostConfig.home sessionDirectory session.settings.workspace with
+                    | Error _ -> false
+                    | Ok(tempRoot, credentials, files, memory) ->
+                        not (Permissions.requiresReadApproval (tempRoot :: credentials) files memory path)
+                | _ -> true)
             |> Option.bind (fun target ->
                 Permissions.suggest
                     {
@@ -669,12 +693,19 @@ type internal AgentService
 
     member _.Directory = directory
 
+    member _.ValidateWorkdir(path: string) =
+        result {
+            let! denied, tempRoot = privatePaths hostConfig.home
+            do! PathPolicy.validateWorkdir denied tempRoot path
+        }
+
     member _.ValidateExtraDirs(extras: ExtraDir list) =
         result {
             do! ExtraDir.validatePaths extras
 
             if not extras.IsEmpty then
                 let! root = WorktreeHost.root directory
+                let! denied, tempRoot = privatePaths hostConfig.home
 
                 for extra in extras do
                     do!
@@ -682,15 +713,7 @@ type internal AgentService
                             (extraDirAvailable extra)
                             $"Extra directory '{extra.path}' no longer resolves to its bound directory."
 
-                    do!
-                        check
-                            (not (extraDirOverlaps [ directory; root ] extra))
-                            $"Extra directory '{extra.path}' overlaps Galatea data or the managed worktree root."
-
-                    do!
-                        check
-                            (not (extraDirOverlaps Sandbox.reservedMountPaths extra))
-                            $"Extra directory '{extra.path}' overlaps a reserved sandbox mount."
+                    do! PathPolicy.validateExtra denied directory (Some root) tempRoot extra.path
         }
 
     member this.NormalizeExtraDirs(requested: ExtraDirDto list) =
@@ -927,7 +950,7 @@ type internal AgentService
 
     member _.Notices =
         [
-            yield! worktreeNotices
+            yield! recoveryNotices
             if configuration.Current.model.IsNone then
                 yield SettingsSnapshot.noModelNotice
             yield! configuration.EffortNotices()
@@ -1274,7 +1297,11 @@ type internal AgentService
 
             let sessionsBytes =
                 if cursor.IsNone then
-                    BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
+                    SessionTemp.ownedRoot directory
+                    |> Result.bind (fun root ->
+                        BackendFiles.treeLength
+                            (Path.Combine(store.Directory, "sessions") :: Option.toList root)
+                            cancellation)
                     |> Result.toOption
                 else
                     None
@@ -1428,9 +1455,12 @@ type internal AgentService
 
     static member Open(directory, configuration, store: Store, transport, services, cancellation) =
         task {
-            let! notices =
+            let! worktreeNotices =
                 StartupRecovery.run store DateTimeOffset.UtcNow (fun () ->
                     WorktreeHost.reconcileStartup directory store cancellation)
+
+            let notices =
+                worktreeNotices @ SessionTemp.sweep directory store.IsOpen cancellation
 
             cancellation.ThrowIfCancellationRequested()
             let stopping = CancellationTokenSource.CreateLinkedTokenSource cancellation

@@ -20,11 +20,13 @@ type ShellAccess =
     | Workspace of NetworkAccess
     | ChildWorkspace
 
-type SandboxPolicy =
+type internal SandboxPolicy =
     {
         workdir: string
-        tempDirectory: string
-        dataDirectory: string
+        tempRoot: string
+        tempDirectory: string option
+        credentials: Credentials
+        readablePaths: string list
         worktreeRoot: string option
         allowedReadWorktrees: string list
         extraReadOnlyDirs: string list
@@ -36,8 +38,8 @@ type SandboxPolicy =
 
 type Sandbox =
     private
-    | Bubblewrap of program: string * dataDirectory: string
-    | Seatbelt of dataDirectory: string
+    | Bubblewrap of program: string * home: string * dataDirectory: string
+    | Seatbelt of home: string * dataDirectory: string
 
 module Sandbox =
     let internal offline access =
@@ -47,103 +49,37 @@ module Sandbox =
         function
         | ShellAccess.Workspace _
         | ShellAccess.ChildWorkspace -> true
-        | _ -> false
+        | ShellAccess.ReadOnly
+        | ShellAccess.ReviewWorktree -> false
 
-    let private gitEntry workdir =
-        let kind path =
-            Galatea.UnixFileStatus.entry path |> Option.map (fun (kind, _, _) -> kind)
-
-        let git = Path.Combine(workdir, ".git")
-
-        match kind git with
-        | Some 0x4000 ->
-            let hooks = Path.Combine(git, "hooks")
-
-            match kind hooks with
-            | None -> Some(git, false)
-            | Some kind -> Some(hooks, (kind = 0xa000))
-        | Some kind -> Some(git, (kind = 0xa000))
-        | None -> None
-
-    let internal protectedGit workdir =
-        match gitEntry workdir with
-        | Some(path, _) -> path
-        | None -> Path.Combine(workdir, ".git", "hooks")
-
-    let internal protectedPaths dataDirectory workdir =
-        try
-            traverse HostFilePath.resolveRealPath [ dataDirectory; protectedGit workdir ]
-            |> Result.map List.distinct
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
-
-    let private gitProtection write workdir =
-        let kind path =
-            Galatea.UnixFileStatus.entry path |> Option.map (fun (kind, _, _) -> kind)
-
-        let git = Path.Combine(workdir, ".git")
-
-        try
-            match gitEntry workdir with
-            | Some(path, true) when write -> Error $"A protected Git path is a symbolic link: %s{path}"
-            | Some(path, true) ->
-                HostFilePath.resolveRealPath path
-                |> Result.map (fun actual ->
-                    if Option.isSome (kind actual) then
-                        [ actual ], [ path ], []
-                    else
-                        [], [ path; actual ], [])
-            | Some(path, false) -> Ok([ path ], [], [])
-            | None -> Ok([], [], [ Path.Combine(git, "hooks") ])
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
-
-    let private protects directory path =
-        ExtraDir.containsPath directory path
-        || Galatea.HostPaths.protects directory path
-
-    let private overlaps left right =
-        protects left right || protects right left
-
-    let internal reservedMountPaths =
-        if OperatingSystem.IsLinux() then
-            [ "/dev"; "/proc" ]
-        else
-            []
-
-    let private hidesRun policy =
-        offline policy.access
+    let private hidesRun access workdir extras =
+        offline access
         && not (
-            HostFilePath.within "/run" policy.workdir
-            || HostFilePath.within "/run" policy.tempDirectory
-            || (policy.extraReadOnlyDirs @ policy.extraReadWriteDirs
-                |> List.exists (HostFilePath.samePath "/run"))
+            HostFilePath.within "/run" workdir
+            || List.exists (HostFilePath.samePath "/run") extras
         )
 
+    let private privateTmp (policy: SandboxPolicy) =
+        policy.workdir :: policy.extraReadOnlyDirs @ policy.extraReadWriteDirs
+        |> List.exists (HostFilePath.samePath "/tmp")
+        |> not
+
     let internal policy
+        home
         access
         dataDirectory
         workdir
-        tempDirectory
+        sessionId
         (worktreeRoot, allowedReadWorktrees)
         (extraDirs: ExtraDir list)
         =
         result {
             let requested = workdir
             let! workdir = HostFilePath.resolveRealPath requested
+            let! credentials = PathPolicy.credentials home dataDirectory
             let! dataDirectory = HostFilePath.resolveRealPath dataDirectory
-            let! tempDirectory = HostFilePath.resolveRealPath tempDirectory
-            let masked = dataDirectory :: reservedMountPaths
-
-            do!
-                check
-                    (not (
-                        HostFilePath.within dataDirectory workdir
-                        || HostFilePath.within dataDirectory tempDirectory
-                    ))
-                    "The shell workdir and temporary directory must be outside Galatea data."
+            let! tempRoot = SessionTemp.root dataDirectory
+            do! PathPolicy.validateWorkdir credentials.deniedPaths tempRoot workdir
 
             do!
                 check
@@ -162,92 +98,53 @@ module Sandbox =
                                 (HostFilePath.samePath path extra.path && Directory.Exists path)
                                 $"The extra directory is unavailable at its bound path: %s{extra.path}"
 
-                        do!
-                            check
-                                (masked @ Option.toList worktreeRoot |> List.exists (overlaps path) |> not)
-                                $"The extra directory overlaps a protected directory: %s{path}"
-
+                        do! PathPolicy.validateExtra credentials.deniedPaths dataDirectory worktreeRoot tempRoot path
                         return { extra with path = path }
                     })
 
             let paths = List.map (fun (extra: ExtraDir) -> extra.path)
+            let explicitReadOnly = ExtraDir.readOnlyPaths extraDirs
 
-            let explicitReadOnly =
-                extraDirs
-                |> List.choose (fun extra ->
-                    if extra.access = WorkspaceAccess.ReadOnly then
-                        Some extra.path
-                    else
-                        None)
+            let canWrite path =
+                writable access
+                && not (List.exists (fun root -> PathPolicy.protects root path) explicitReadOnly)
 
             let extraReadWriteDirs, extraReadOnlyDirs =
                 extraDirs
-                |> List.partition (fun extra ->
-                    writable access
-                    && extra.access = WorkspaceAccess.ReadWrite
-                    && not (List.exists (fun root -> Galatea.HostPaths.protects root extra.path) explicitReadOnly))
+                |> List.partition (fun extra -> extra.access = WorkspaceAccess.ReadWrite && canWrite extra.path)
 
-            let writeWorkdir =
-                writable access
-                && not (List.exists (fun root -> Galatea.HostPaths.protects root workdir) explicitReadOnly)
+            let! git =
+                traverse
+                    (fun (write, path) -> PathPolicy.gitProtection write path)
+                    [
+                        canWrite workdir, workdir
+                        for extra in extraReadWriteDirs do
+                            true, extra.path
+                        for extra in extraReadOnlyDirs do
+                            false, extra.path
+                    ]
 
-            let! gitPaths =
-                if writable access then
-                    traverse
-                        (fun (write, path) -> gitProtection write path)
-                        [
-                            writeWorkdir, workdir
-                            for extra in extraReadWriteDirs do
-                                true, extra.path
-                            for extra in extraReadOnlyDirs do
-                                false, extra.path
-                        ]
-                else
-                    Ok []
-
-            let mounted, aliases, missing = List.unzip3 gitPaths
-            let aliases = List.concat aliases
-
-            let policy =
-                {
-                    workdir = workdir
-                    tempDirectory = tempDirectory
-                    dataDirectory = dataDirectory
-                    worktreeRoot = worktreeRoot
-                    allowedReadWorktrees = allowedReadWorktrees
-                    extraReadOnlyDirs = paths extraReadOnlyDirs
-                    extraReadWriteDirs = paths extraReadWriteDirs
-                    readOnlyPaths = List.concat mounted |> List.distinct
-                    readOnlyAliases = aliases @ List.concat missing |> List.distinct
-                    access = access
-                }
-
-            let gitPaths = List.distinct (policy.readOnlyPaths @ aliases)
+            let mounted = git |> List.collect _.existing |> List.distinct
+            let aliases = git |> List.collect _.aliases
+            let missing = git |> List.collect _.missing
+            let gitPaths = mounted @ aliases
 
             let overlapsMask reopened root git =
-                overlaps root git
-                && (protects git root
+                PathPolicy.overlaps root git
+                && (PathPolicy.protects git root
                     || not (
                         reopened
                         |> List.exists (fun path -> HostFilePath.within root path && HostFilePath.within path git)
                     ))
 
-            let worktreeOpen =
-                allowedReadWorktrees |> List.filter (HostFilePath.samePath workdir)
-
-            let runMasks =
-                if OperatingSystem.IsLinux() && hidesRun policy then
-                    [ "/run", policy.extraReadOnlyDirs @ policy.extraReadWriteDirs ]
-                else
-                    []
-
             let protectedMounts =
                 [
-                    for root in masked do
+                    for root in tempRoot :: credentials.deniedPaths @ PathPolicy.reservedMountPaths do
                         root, []
                     for root in Option.toList worktreeRoot do
-                        root, worktreeOpen
-                    yield! runMasks
+                        root, allowedReadWorktrees |> List.filter (HostFilePath.samePath workdir)
+                    if OperatingSystem.IsLinux() && hidesRun access workdir (paths extraDirs) then
+                        "/run", paths extraDirs
                 ]
 
             do!
@@ -262,17 +159,51 @@ module Sandbox =
             do!
                 check
                     (extraDirs
-                     |> List.forall (fun extra -> gitPaths |> List.forall (fun git -> not (protects git extra.path))))
+                     |> List.forall (fun extra ->
+                         gitPaths |> List.forall (fun git -> not (PathPolicy.protects git extra.path))))
                     "An extra directory is inside protected Git metadata."
 
-            return policy
+            let readablePaths =
+                if access = ShellAccess.ReviewWorktree then
+                    []
+                else
+                    PathPolicy.readablePaths home (tempRoot :: Option.toList worktreeRoot @ credentials.deniedPaths)
+
+            let! tempDirectory =
+                if writable access then
+                    result {
+                        do!
+                            check
+                                (credentials.deniedPaths |> List.exists (PathPolicy.overlaps tempRoot) |> not)
+                                "The session temporary directory overlaps a protected directory."
+
+                        return! SessionTemp.prepare tempRoot sessionId |> Result.map Some
+                    }
+                else
+                    Ok None
+
+            return
+                {
+                    workdir = workdir
+                    tempRoot = tempRoot
+                    tempDirectory = tempDirectory
+                    credentials = credentials
+                    readablePaths = readablePaths
+                    worktreeRoot = worktreeRoot
+                    allowedReadWorktrees = allowedReadWorktrees
+                    extraReadOnlyDirs = paths extraReadOnlyDirs
+                    extraReadWriteDirs = paths extraReadWriteDirs
+                    readOnlyPaths = mounted
+                    readOnlyAliases = aliases @ missing |> List.distinct
+                    access = access
+                }
         }
 
     let private writeRoots (policy: SandboxPolicy) =
         if writable policy.access then
-            policy.workdir :: policy.tempDirectory :: policy.extraReadWriteDirs
+            policy.workdir :: policy.extraReadWriteDirs
             |> List.filter (fun path ->
-                not (List.exists (fun root -> Galatea.HostPaths.protects root path) policy.extraReadOnlyDirs))
+                not (List.exists (fun root -> PathPolicy.protects root path) policy.extraReadOnlyDirs))
         else
             []
 
@@ -289,13 +220,19 @@ module Sandbox =
                 parent :: ancestors parent
             | _ -> []
 
-        policy.dataDirectory
-        :: (Option.toList policy.worktreeRoot
-            @ policy.readOnlyPaths
-            @ policy.extraReadOnlyDirs)
-        |> List.collect ancestors
+        [
+            yield!
+                policy.credentials.deniedPaths @ policy.readOnlyAliases
+                |> List.collect ancestors
+                |> List.filter (fun path -> Directory.Exists path && not (HostFilePath.containsLink path))
+            for path in
+                policy.tempRoot :: Option.toList policy.worktreeRoot
+                @ policy.readOnlyPaths
+                @ policy.extraReadOnlyDirs do
+                yield! ancestors path
+        ]
         |> List.filter (fun path ->
-            not (List.exists (fun root -> Galatea.HostPaths.protects root path) policy.extraReadOnlyDirs))
+            not (List.exists (fun root -> PathPolicy.protects root path) policy.extraReadOnlyDirs))
         |> List.distinct
         |> List.sort
 
@@ -305,44 +242,82 @@ module Sandbox =
         let managed =
             root |> Option.exists (fun path -> HostFilePath.within path policy.workdir)
 
-        let inManagedWorkdir path =
-            managed && HostFilePath.within policy.workdir path
+        let extras = policy.extraReadOnlyDirs @ policy.extraReadWriteDirs
+        let maskRun = hidesRun policy.access policy.workdir extras
+        let maskTmp = privateTmp policy
+        let review = policy.access = ShellAccess.ReviewWorktree
+        let reviewPaths = [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64" ]
+        let grants = policy.workdir :: extras @ policy.allowedReadWorktrees
+        let within = ExtraDir.containsPath
 
-        let ancestors = protectedAncestors policy
-        let maskRun = hidesRun policy
+        // A private mount already hides the host tree. Only a deliberately reopened subtree
+        // may need nested masks or binds, otherwise even empty mountpoints persist in /tmp.
+        let visibleBeforeWorktrees path =
+            let exposed parent =
+                not (within parent path)
+                || List.exists (fun grant -> within parent grant && within grant path) grants
 
-        let inRun path =
-            maskRun && HostFilePath.within "/run" path
+            (not maskTmp || exposed "/tmp")
+            && (not maskRun || exposed "/run")
+            && (not review
+                || List.exists (fun grant -> within grant path) (reviewPaths @ grants))
 
-        let grantedInRun path =
-            inRun path
-            && (policy.extraReadOnlyDirs @ policy.extraReadWriteDirs
-                |> List.exists (fun extra -> HostFilePath.within extra path))
+        let visible path =
+            visibleBeforeWorktrees path
+            && (not (Option.exists (fun root -> within root path) root)
+                || List.exists (fun grant -> within grant path) policy.allowedReadWorktrees)
+
+        let inManagedWorkdir path = managed && within policy.workdir path
+
+        let ancestors =
+            protectedAncestors policy |> List.filter visible |> List.sortBy String.length
 
         let writeMounts =
             writeRoots policy @ ancestors |> List.distinct |> List.sortBy String.length
 
-        let readOnlyMounts =
-            policy.readOnlyPaths @ policy.extraReadOnlyDirs
-            |> List.distinct
+        let readOnlyGrants =
+            [
+                if
+                    not managed
+                    && (review
+                        || (not (writable policy.access) && maskTmp && within "/tmp" policy.workdir))
+                then
+                    policy.workdir
+                yield! policy.extraReadOnlyDirs
+            ]
             |> List.sortBy String.length
 
         [
-            if policy.access = ShellAccess.ReviewWorktree then
-                for path in [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64" ] do
+            if review then
+                for path in reviewPaths do
                     yield! [ "--ro-bind-try"; path; path ]
-
-                if not managed then
-                    yield! [ "--ro-bind"; policy.workdir; policy.workdir ]
+            elif List.contains "/" writeMounts then
+                yield! [ "--bind"; "/"; "/" ]
             else
                 yield! [ "--ro-bind"; "/"; "/" ]
 
+            if maskTmp then
+                match policy.tempDirectory with
+                | Some temp -> yield! [ "--bind"; temp; "/tmp" ]
+                | None -> yield! [ "--tmpfs"; "/tmp" ]
+
+            if maskRun then
+                yield! [ "--tmpfs"; "/run" ]
+
+            // Restore package sources hidden by /tmp or /run before any nested writable grant.
+            for path in policy.readablePaths |> List.sortBy String.length do
+                if not (visibleBeforeWorktrees path) then
+                    yield! [ "--ro-bind"; path; path ]
+
             for path in writeMounts do
-                if not (inManagedWorkdir path || inRun path) then
+                if path <> "/" && not (inManagedWorkdir path) then
                     yield! [ "--bind"; path; path ]
 
+            for path in readOnlyGrants do
+                yield! [ "--ro-bind"; path; path ]
+
             match root with
-            | Some root ->
+            | Some root when visibleBeforeWorktrees root || not policy.allowedReadWorktrees.IsEmpty ->
                 yield! [ "--tmpfs"; root ]
 
                 for path in policy.allowedReadWorktrees do
@@ -351,38 +326,50 @@ module Sandbox =
                     else
                         yield! [ "--ro-bind-try"; path; path ]
 
-                for path in ancestors |> List.sortBy String.length do
+                for path in ancestors do
                     if inManagedWorkdir path then
                         yield! [ "--bind"; path; path ]
 
                 yield! [ "--remount-ro"; root ]
-            | None -> ()
+            | _ -> ()
 
             yield! [ "--dev"; "/dev"; "--proc"; "/proc" ]
 
             if offline policy.access then
                 yield! [ "--unshare-net"; "--unshare-ipc"; "--seccomp"; "3" ]
 
-            for path in readOnlyMounts do
-                if not (inRun path) then
+            if writable policy.access then
+                for path in policy.readOnlyPaths |> List.filter visible |> List.sortBy String.length do
                     yield! [ "--ro-bind"; path; path ]
 
-            yield! [ "--tmpfs"; policy.dataDirectory; "--remount-ro"; policy.dataDirectory ]
+            if
+                Directory.Exists policy.tempRoot
+                && (visible policy.tempRoot || (not maskTmp && policy.tempDirectory.IsSome))
+            then
+                yield! [ "--tmpfs"; policy.tempRoot ]
+
+                if not maskTmp then
+                    for temp in Option.toList policy.tempDirectory do
+                        yield! [ "--bind"; temp; temp ]
+
+                yield! [ "--remount-ro"; policy.tempRoot ]
+
+            for mask in policy.credentials.masks do
+                match mask with
+                | CredentialMask.Directory path ->
+                    if visible path then
+                        yield! [ "--tmpfs"; path; "--remount-ro"; path ]
+                | CredentialMask.File path ->
+                    if visible path then
+                        yield! [ "--ro-bind"; "/dev/null"; path ]
 
             if maskRun then
-                yield! [ "--tmpfs"; "/run" ]
-
-                for path in writeMounts do
-                    if grantedInRun path then
-                        yield! [ "--bind"; path; path ]
-
-                for path in readOnlyMounts do
-                    if grantedInRun path then
-                        yield! [ "--ro-bind"; path; path ]
-
                 yield! [ "--remount-ro"; "/run" ]
 
-            if policy.access = ShellAccess.ReviewWorktree then
+            if maskTmp && policy.tempDirectory.IsNone then
+                yield! [ "--remount-ro"; "/tmp" ]
+
+            if review then
                 yield! [ "--remount-ro"; "/" ]
 
             yield!
@@ -499,8 +486,6 @@ module Sandbox =
 
         let subpath = pathFilter "subpath"
         let literal = pathFilter "literal"
-        let temp = subpath policy.tempDirectory
-        let data = subpath policy.dataDirectory
         let root = policy.worktreeRoot
         let worktrees = policy.workdir :: policy.allowedReadWorktrees
 
@@ -528,8 +513,10 @@ module Sandbox =
                 """(allow network-inbound (local ip "localhost:*"))"""
                 """(allow network-outbound (remote ip "localhost:*"))"""
                 "(allow system-socket (socket-domain AF_UNIX))"
-                $"(allow network-bind (local unix-socket %s{temp}))"
-                $"(allow network-outbound (remote unix-socket %s{temp}))"
+
+                for temp in Option.toList policy.tempDirectory do
+                    $"(allow network-bind (local unix-socket %s{subpath temp}))"
+                    $"(allow network-outbound (remote unix-socket %s{subpath temp}))"
             match policy.access with
             | ShellAccess.ReadOnly
             | ShellAccess.ReviewWorktree -> """(allow file-write-data (literal "/dev/null"))"""
@@ -559,10 +546,18 @@ module Sandbox =
                 for path in worktrees |> List.collect ancestors |> List.distinct do
                     if Some path <> root then
                         $"(allow file-read-metadata %s{literal path})"
-            for path in policy.readOnlyPaths @ policy.readOnlyAliases @ policy.extraReadOnlyDirs do
+            $"(deny file-read* file-write* %s{subpath policy.tempRoot})"
+            for temp in Option.toList policy.tempDirectory do
+                $"(allow file-read-metadata %s{literal policy.tempRoot})"
+                $"(allow file-read* file-write* %s{subpath temp})"
+            for path in policy.extraReadOnlyDirs do
                 $"(deny file-write* %s{subpath path})"
-            $"(deny file-read* file-write* %s{data})"
-            $"(deny network-outbound (remote unix-socket %s{data}))"
+            for path in policy.readOnlyPaths @ policy.readOnlyAliases do
+                $"(deny file-write* %s{subpath path})"
+                $"(deny file-write-unlink %s{literal path})"
+            for path in policy.credentials.deniedPaths do
+                $"(deny file-read* file-write* %s{subpath path})"
+                $"(deny network-outbound (remote unix-socket %s{subpath path}))"
 
             for path in protectedAncestors policy do
                 $"(deny file-write-unlink (require-all (vnode-type DIRECTORY) %s{literal path}))"
@@ -609,39 +604,48 @@ module Sandbox =
             finally
                 free buffer
 
-    let internal requireLinux resolveExecutable dataDirectory =
+    let internal requireLinux resolveExecutable home dataDirectory =
         [ "/usr/bin/bwrap"; "/bin/bwrap" ]
         |> List.tryPick resolveExecutable
-        |> Option.map (fun program -> Bubblewrap(program, dataDirectory))
+        |> Option.map (fun program -> Bubblewrap(program, home, dataDirectory))
         |> ofOption
             "bubblewrap (bwrap) is required on Linux and WSL2. Install it (for example: sudo apt install bubblewrap) and restart Galatea."
 
-    let require dataDirectory =
+    let internal requireWithHome home dataDirectory =
         if OperatingSystem.IsLinux() then
-            requireLinux trustedLinuxExecutable dataDirectory
+            requireLinux trustedLinuxExecutable home dataDirectory
         elif OperatingSystem.IsMacOS() then
             if executable "/usr/bin/sandbox-exec" then
-                Ok(Seatbelt dataDirectory)
+                Ok(Seatbelt(home, dataDirectory))
             else
                 Error "/usr/bin/sandbox-exec is required on macOS."
         else
             Error "The workspace sandbox requires Linux, WSL2, or macOS."
 
-    let internal command sandbox access workdir tempDirectory worktrees extraDirs invocation =
-        match sandbox with
-        | Bubblewrap(program, dataDirectory) ->
-            result {
-                let! policy = policy access dataDirectory workdir tempDirectory worktrees extraDirs
+    let require dataDirectory =
+        requireWithHome (Environment.GetFolderPath Environment.SpecialFolder.UserProfile) dataDirectory
 
+    let internal command sandbox access workdir sessionId worktrees extraDirs invocation =
+        result {
+            let home, dataDirectory =
+                match sandbox with
+                | Bubblewrap(_, home, dataDirectory)
+                | Seatbelt(home, dataDirectory) -> home, dataDirectory
+
+            let! policy = policy home access dataDirectory workdir sessionId worktrees extraDirs
+            let temp = Option.defaultValue "/tmp" policy.tempDirectory
+
+            match sandbox with
+            | Bubblewrap(program, _, _) ->
                 let! filter =
                     if offline access then
                         offlineFilter () |> Result.map Some
                     else
                         Ok None
 
-                return program, bubblewrapArguments policy invocation, policy.workdir, filter
-            }
-        | Seatbelt dataDirectory ->
-            policy access dataDirectory workdir tempDirectory worktrees extraDirs
-            |> Result.map (fun policy ->
-                "/usr/bin/sandbox-exec", [ "-p"; seatbeltProfile policy ] @ invocation, policy.workdir, None)
+                let temp = if privateTmp policy then "/tmp" else temp
+                return program, bubblewrapArguments policy invocation, policy.workdir, temp, filter
+            | Seatbelt _ ->
+                return
+                    "/usr/bin/sandbox-exec", [ "-p"; seatbeltProfile policy ] @ invocation, policy.workdir, temp, None
+        }

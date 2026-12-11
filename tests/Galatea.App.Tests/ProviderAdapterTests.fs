@@ -2384,9 +2384,11 @@ let private httpTests =
                             }))
             testCaseWithKey "Attached discovery resolves named endpoint and credential through the host"
             <| fun variable ->
-                Fixtures.withDirectory "models-host-" (fun directory ->
+                Fixtures.withDirectory "models-host-" (fun workdir ->
                     withHttpServer 20. (fun url deadline next ->
                         task {
+                            let directory = Directory.CreateDirectory(Path.Combine(workdir, "data")).FullName
+
                             let keyPath =
                                 ApiKeyStore.write directory "router" "file-fixture"
                                 |> Result.defaultWith failtest
@@ -2553,7 +2555,7 @@ let private httpTests =
                                                 { Galatea.Protocol.SessionSetup.empty with
                                                     provider = Some "responses"
                                                     model = Some "tts-private"
-                                                    workdir = Some(Galatea.Protocol.AbsolutePath.create directory)
+                                                    workdir = Some(Galatea.Protocol.AbsolutePath.create workdir)
                                                 }
                                         )
 

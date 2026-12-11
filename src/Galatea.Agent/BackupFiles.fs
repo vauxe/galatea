@@ -3,7 +3,6 @@ namespace Galatea.Agent
 open System
 open System.ComponentModel
 open System.IO
-open System.Runtime.InteropServices
 open Microsoft.Win32.SafeHandles
 open Microsoft.Data.Sqlite
 open Galatea.UnixFileStatus
@@ -11,24 +10,6 @@ open StoreSql
 
 /// Source names are opened relative to the directory being enumerated, even if it gets renamed.
 module internal BackupFiles =
-    [<DllImport("libc", SetLastError = true)>]
-    extern nativeint private fdopendir(int fd)
-
-    [<DllImport("libc", EntryPoint = "fdopendir$INODE64", SetLastError = true)>]
-    extern nativeint private darwinFdOpenDir64(int fd)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private closedir(nativeint dir)
-
-    [<DllImport("libc", EntryPoint = "readdir64", SetLastError = true)>]
-    extern nativeint private linuxReadDir(nativeint dir)
-
-    [<DllImport("libc", EntryPoint = "readdir", SetLastError = true)>]
-    extern nativeint private darwinReadDir(nativeint dir)
-
-    [<DllImport("libc", EntryPoint = "readdir$INODE64", SetLastError = true)>]
-    extern nativeint private darwinReadDir64(nativeint dir)
-
     let private failure relative (code: int) =
         IOException($"Cannot copy '%s{relative}' as a regular file or directory: %s{(Win32Exception code).Message}")
 
@@ -38,55 +19,6 @@ module internal BackupFiles =
 
     let private unsupported relative =
         IOException $"Cannot copy '%s{relative}': expected a regular file or directory."
-
-    let private eachName parent relative action =
-        use handle = openRequired parent "." relative
-
-        let openDirectory =
-            if
-                OperatingSystem.IsMacOS()
-                && RuntimeInformation.ProcessArchitecture = Architecture.X64
-            then
-                darwinFdOpenDir64
-            else
-                fdopendir
-
-        let dir = withDescriptor handle openDirectory
-
-        if dir = 0n then
-            raise (failure relative (Marshal.GetLastPInvokeError()))
-
-        handle.SetHandleAsInvalid()
-
-        try
-            // The d_name offset in Linux dirent64 is 19 and in Darwin dirent64 it is 21.
-            let next, offset =
-                if OperatingSystem.IsLinux() then
-                    linuxReadDir, 19
-                elif RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
-                    darwinReadDir, 21
-                else
-                    darwinReadDir64, 21
-
-            let mutable reading = true
-
-            while reading do
-                let row = next dir
-
-                if row = 0n then
-                    let code = Marshal.GetLastPInvokeError()
-
-                    if code <> 0 then
-                        raise (failure relative code)
-
-                    reading <- false
-                else
-                    let name = Marshal.PtrToStringUTF8(row + nativeint offset) |> nonNull
-
-                    if name <> "." && name <> ".." then
-                        action name
-        finally
-            closedir dir |> ignore
 
     let private writeFile (handle: SafeFileHandle) target preserveAttributes =
         use input = new FileStream(handle, FileAccess.Read)

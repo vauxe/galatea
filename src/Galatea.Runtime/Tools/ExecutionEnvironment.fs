@@ -134,48 +134,65 @@ module internal ExecutionEnvironment =
         |> List.tryFind isExecutable
         |> ofOption "setsid is required for process-group execution on Linux and WSL2."
 
-    let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory worktrees extraDirs command =
+    let private tempVariables = [ "TMPDIR"; "TMP"; "TEMP" ]
+
+    let private tempEnvironment directory =
+        tempVariables |> List.map (fun name -> name, directory)
+
+    let private basePlan excluded (workingDirectory: string) command =
         result {
             do!
                 check
                     (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory)
                     $"The working directory does not exist: %s{workingDirectory}"
 
-            let tempVariables = [ "TMPDIR"; "TMP"; "TEMP" ]
-
-            let basePlan =
+            return
                 {
                     program = shell ()
                     arguments = [ "-c"; command ]
                     hostWorkingDirectory = workingDirectory
                     keepEnvironment = Some(keepEnvironment excluded Set.empty)
-                    additionalEnvironment = tempVariables |> List.map (fun name -> name, tempDirectory)
+                    additionalEnvironment = []
                     setsid = None
                     seccomp = None
                 }
+        }
 
-            match launch with
-            | ShellLaunch.Sandboxed access ->
-                let invocation, additional =
-                    shellInvocation
-                        (Set.difference passed (Set.ofList tempVariables))
-                        (basePlan.program :: basePlan.arguments)
+    let sandboxed sandbox access (excluded, passed) workingDirectory sessionId worktrees extraDirs command =
+        result {
+            let! plan = basePlan excluded workingDirectory command
 
-                let! program, arguments, realWorkdir, filter =
-                    Sandbox.command sandbox access workingDirectory tempDirectory worktrees extraDirs invocation
+            let invocation, additional =
+                shellInvocation (Set.difference passed (Set.ofList tempVariables)) (plan.program :: plan.arguments)
 
-                return
-                    { basePlan with
-                        program = program
-                        arguments = arguments
-                        hostWorkingDirectory = realWorkdir
-                        additionalEnvironment = additional @ basePlan.additionalEnvironment
-                        seccomp = filter
-                    }
-            | ShellLaunch.Unsandboxed when OperatingSystem.IsLinux() ->
-                let! setsid = resolveSetsid HostFilePath.linuxExecutable
+            let! program, arguments, realWorkdir, temp, filter =
+                Sandbox.command sandbox access workingDirectory sessionId worktrees extraDirs invocation
 
-                return { basePlan with setsid = Some setsid }
-            | ShellLaunch.Unsandboxed when OperatingSystem.IsMacOS() -> return basePlan
-            | ShellLaunch.Unsandboxed -> return! Error "Unsandboxed commands require Linux, WSL2, or macOS."
+            return
+                { plan with
+                    program = program
+                    arguments = arguments
+                    hostWorkingDirectory = realWorkdir
+                    additionalEnvironment = additional @ tempEnvironment temp @ SessionTemp.cacheEnvironment temp
+                    seccomp = filter
+                }
+        }
+
+    let unsandboxed excluded workingDirectory tempDirectory command =
+        result {
+            let! plan = basePlan excluded workingDirectory command
+
+            let! setsid =
+                if OperatingSystem.IsLinux() then
+                    resolveSetsid HostFilePath.linuxExecutable |> Result.map Some
+                elif OperatingSystem.IsMacOS() then
+                    Ok None
+                else
+                    Error "Unsandboxed commands require Linux, WSL2, or macOS."
+
+            return
+                { plan with
+                    additionalEnvironment = tempEnvironment tempDirectory
+                    setsid = setsid
+                }
         }

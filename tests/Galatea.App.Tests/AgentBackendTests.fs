@@ -2110,7 +2110,7 @@ let private backendWithWorkspace configure directory workdir (model: FakeModel) 
     }
 
 let private backendWith configure directory model body =
-    backendWithWorkspace configure directory (Path.Combine(directory, "work")) model body
+    Fixtures.withDirectory "agent-work" (fun workdir -> backendWithWorkspace configure directory workdir model body)
 
 let private backend = backendWith id
 
@@ -3632,8 +3632,9 @@ let private e2eTests =
 
             testCaseTask "a config file reload exposes unsandboxed to a new Session immediately"
             <| fun () ->
-                Fixtures.withDirectory "shell-policy-reload" (fun directory ->
+                Fixtures.withDirectory "shell-policy-reload" (fun workdir ->
                     task {
+                        let directory = Path.Combine(workdir, "data")
                         AgentDirectory.initialize directory
                         let path = Config.configurationPath directory
                         File.WriteAllText(path, """{"permissions":{"allow_unsandboxed":false}}""")
@@ -3669,7 +3670,7 @@ let private e2eTests =
                                             task {
                                                 let! receipt =
                                                     client.Ask(
-                                                        message ("input-" + selector) selector directory "fixture"
+                                                        message ("input-" + selector) selector workdir "fixture"
                                                     )
 
                                                 acceptedOf receipt |> ignore
@@ -4339,7 +4340,7 @@ let private e2eTests =
                         (fun client workdir ->
                             task {
                                 let alternate =
-                                    Directory.CreateDirectory(Path.Combine(directory, "alternate")).FullName
+                                    Directory.CreateDirectory(Path.Combine(workdir, "alternate")).FullName
 
                                 let! _ = client.Subscribe(Some "main")
                                 let! response = client.Ask(message "m1" "main" workdir "build")
@@ -6487,7 +6488,9 @@ let private instructionTests =
                             worktreeRoot = None
                             directory = Some root
                             sessionDirectory = Path.Combine(data, "session")
-                            readablePaths = [ memory ]
+                            projectMemory = Some memory
+                            readablePaths = []
+                            deniedPaths = [ data ]
                             extraDirs = []
                             readOnlyExtraPaths = []
                             protectedPaths = [ data ]
@@ -6527,6 +6530,197 @@ let private hostStatusTests =
     testList
         "host status and deletion/e2e"
         [
+            testCaseTask "startup leaves an unrelated owner-only sibling directory intact"
+            <| fun () ->
+                Fixtures.withDirectory "session-collision" (fun root ->
+                    let data = Path.Combine(root, "data")
+                    AgentDirectory.initialize data
+                    let sibling = data + "-tmp"
+                    Fixtures.createPrivateDirectory sibling
+                    let reports = Directory.CreateDirectory(Path.Combine(sibling, "reports"))
+                    let saved = Path.Combine(reports.FullName, "report.txt")
+                    File.WriteAllText(saved, "unrelated")
+                    let config = Config.parse "{}" |> Result.defaultWith failtest
+                    let services = fakeServices config [] (fun _ _ -> FakeModel().Adapter)
+
+                    withService data config services (fun _ service ->
+                        task {
+                            Expect.isTrue
+                                (service.Notices |> List.exists (fun text -> text.Contains "sweep"))
+                                "the unsafe sweep was reported"
+
+                            Expect.isError (SessionTemp.prepare sibling (SessionId "reports")) "no takeover"
+                            Expect.equal (File.ReadAllText saved) "unrelated" "the sibling contents survived"
+
+                            let status =
+                                service.HostStatus(None, None, CancellationToken.None)
+                                |> Result.defaultWith failtest
+
+                            Expect.isNone status.sessions_dir_bytes "cannot measure a foreign root"
+                        }))
+
+            testCaseTask
+                "startup sweeps abandoned scratch, compaction clears caches and close or deletion removes scratch"
+            <| fun () ->
+                Fixtures.withDirectory "session-scratch" (fun root ->
+                    let data = Path.Combine(root, "data")
+                    AgentDirectory.initialize data
+                    let tempRoot = SessionTemp.root data |> Result.defaultWith failtest
+
+                    let scratch id =
+                        SessionTemp.prepare tempRoot id |> Result.defaultWith failtest
+
+                    let active, closed =
+                        use store = Store.Open(Config.storeDirectory data)
+
+                        let create () =
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
+
+                        let active = create ()
+                        let closed = create ()
+                        store.CloseSessions([ closed.id ], at)
+                        store.Append(active.id, user "hello", at) |> ignore
+                        store.Append(active.id, turn "hello back" [], at) |> ignore
+                        active.id, closed.id
+
+                    let files = scratch active
+                    let closedFiles = scratch closed
+                    let orphan = scratch (SessionId "orphan")
+                    let preserved = Path.Combine(files, "saved")
+                    let cache = Path.Combine(files, ".galatea-cache")
+                    File.WriteAllText(preserved, "keep")
+                    File.WriteAllText(Path.Combine(cache, "cached"), "cache")
+                    Directory.CreateSymbolicLink(Path.Combine(cache, "link"), files) |> ignore
+                    Directory.CreateSymbolicLink(Path.Combine(orphan, "link"), files) |> ignore
+                    let outside = Path.Combine(tempRoot, "alias")
+                    Directory.CreateSymbolicLink(outside, files) |> ignore
+                    let config = Config.parse "{}" |> Result.defaultWith failtest
+                    let model = FakeModel()
+                    let services = fakeServices config [] (fun _ _ -> model.Adapter)
+
+                    withService data config services (fun store service ->
+                        task {
+                            let size () =
+                                let status =
+                                    service.HostStatus(None, None, CancellationToken.None)
+                                    |> Result.defaultWith failtest
+
+                                status.sessions_dir_bytes
+
+                            Expect.isFalse (Directory.Exists closedFiles) "closed Session was swept"
+                            Expect.isFalse (Directory.Exists orphan) "orphan was swept"
+                            Expect.isTrue (Directory.Exists outside) "sweep skipped the symlink"
+                            Expect.equal (size ()) (Some 9L) "scratch and cache counted once"
+
+                            model.Reply("summary", [])
+                            service.Host.Compact active |> Result.defaultWith failtest
+                            let! settled = service.Host.WhenIdle within
+                            Expect.isTrue settled "compaction settled"
+                            Expect.isFalse (Directory.Exists cache) "the entire cache was cleared"
+                            Expect.equal (File.ReadAllText preserved) "keep" "user scratch survived compaction"
+                            Expect.equal (size ()) (Some 4L) "only scratch remains"
+
+                            service.Host.Close active
+                            let! settled = service.Host.WhenIdle within
+                            Expect.isTrue settled "close and cleanup settled"
+                            Expect.isFalse (Directory.Exists files) "closed Session scratch was removed"
+
+                            let stale = scratch closed
+                            let! deleted = service.Host.Delete(closed, false)
+                            Expect.equal deleted (Ok [ closed ]) "deleted a previously closed Session"
+                            Expect.isNone (store.Session closed) "deleted Session no longer exists"
+                            Expect.isFalse (Directory.Exists stale) "deletion retries cleanup"
+                            Expect.equal (size ()) (Some 0L) "the remaining symlink is not counted"
+                        }))
+
+            testCaseTask "read-only tool directories are cleaned before a named Session is reused"
+            <| fun () ->
+                Fixtures.withDirectory "readonly-scratch" (fun root ->
+                    task {
+                        let data = Path.Combine(root, "data")
+                        AgentDirectory.initialize data
+                        let tempRoot = SessionTemp.root data |> Fixtures.ok
+                        let selector = "build"
+                        let name = SessionTarget.ofSelector selector
+                        let id = SessionId name
+
+                        let prepare () =
+                            SessionTemp.prepare tempRoot id |> Fixtures.ok
+
+                        let files = Path.Combine(tempRoot, name)
+                        let cache = Path.Combine(files, ".galatea-cache")
+                        let output = Path.Combine(files, "output")
+
+                        let paths =
+                            [
+                                Path.Combine(cache, "modules"), 0o555
+                                Path.Combine(cache, "objects"), 0o500
+                                Path.Combine(cache, "index"), 0o400
+                                output, 0o555
+                            ]
+
+                        let seed () =
+                            prepare () |> ignore
+
+                            for path, mode in paths do
+                                Directory.CreateDirectory path |> ignore
+                                File.WriteAllText(Path.Combine(path, "stale"), "old")
+                                File.SetUnixFileMode(path, enum mode)
+
+                        let config = Config.parse "{}" |> Fixtures.ok
+                        let model = FakeModel()
+                        let services = fakeServices config [] (fun _ _ -> model.Adapter)
+
+                        try
+                            seed ()
+
+                            return!
+                                withService data config services (fun store service ->
+                                    task {
+                                        let create () =
+                                            service.Host.CreateSession(store, settings, id = id, selector = selector)
+                                            |> Fixtures.ok
+                                            |> ignore
+
+                                        Expect.isFalse (Directory.Exists files) "startup swept abandoned scratch"
+                                        create ()
+                                        seed ()
+                                        store.Append(id, user "build", at) |> ignore
+                                        store.Append(id, turn "done" [], at) |> ignore
+                                        model.Reply("summary", [])
+                                        service.Host.Compact id |> Fixtures.ok
+                                        let! settled = service.Host.WhenIdle within
+                                        Expect.isTrue settled "compaction settled"
+                                        Expect.isFalse (Directory.Exists cache) "compaction removed the cache"
+
+                                        Expect.equal
+                                            (File.ReadAllText(Path.Combine(output, "stale")))
+                                            "old"
+                                            "scratch kept"
+
+                                        service.Host.Close id
+                                        let! settled = service.Host.WhenIdle within
+                                        Expect.isTrue settled "close settled"
+                                        Expect.isFalse (Directory.Exists files) "close removed scratch"
+
+                                        seed ()
+                                        let! deleted = service.Host.Delete(id, false)
+                                        Expect.equal deleted (Ok [ id ]) "delete succeeded"
+                                        Expect.isFalse (Directory.Exists files) "delete removed scratch"
+                                        create ()
+                                        let fresh = prepare ()
+
+                                        Expect.isEmpty
+                                            (Directory.GetFiles(fresh, "*", SearchOption.AllDirectories))
+                                            "no stale files"
+                                    })
+                        finally
+                            for path, _ in paths do
+                                if Directory.Exists path then
+                                    File.SetUnixFileMode(path, enum 0o700)
+                    })
+
             testCaseTask "status reports live facts and deletion cleans up closed and running subtrees"
             <| fun () ->
                 Fixtures.withDirectory "host-status" (fun directory ->
@@ -6827,7 +7021,7 @@ let private asyncDeletionTests =
 
                         let services = fakeServices config [ slow ] (fun _ _ -> model.Adapter)
 
-                        withService directory config services (fun store service ->
+                        withService (Path.Combine(directory, "data")) config services (fun store service ->
                             task {
                                 let create () =
                                     service.Host.CreateSession(
@@ -8964,9 +9158,87 @@ let private extraDirectoryTests =
     let openInAskMode primary extras =
         opening primary extras (Some SessionPermissionMode.Ask) false
 
+    let denyPaths (service: AgentService) (send: Request -> Task<ServerFrame>) session (paths: string list) check =
+        task {
+            for path in paths do
+                let question () =
+                    (service.ReadDetail(SessionId session)).Value.question
+                    |> Option.filter (fun question -> question.text.Contains(path, StringComparison.Ordinal))
+
+                do! Fixtures.eventually 5. ("approval for " + path) (fun () -> (question ()).IsSome)
+                let prompt = (question ()).Value
+                check prompt.options
+                let! reply = send (Request.Answer("deny-" + prompt.id, session, prompt.id, "Deny"))
+                acceptedOf reply |> ignore
+
+            let! settled = service.Host.WhenIdle within
+            Expect.isTrue settled "all requests settled"
+        }
+
     testList
         "extra directories/integration"
         [
+            testCaseTask "broad workspaces allow system and owned reads but require one-time approval for private data"
+            <| fun () ->
+                let model = FakeModel()
+                let probe = tool "probe" ToolKind.Read Target.Path
+
+                withExtraDirectoryTools [ probe ] model (fun root data _ _ store service send ->
+                    task {
+                        let id = SessionId(SessionTarget.ofSelector "extra-directories")
+                        let tempRoot = SessionTemp.root data |> Result.defaultWith failtest
+                        let config = Config.configurationPath data
+                        let other = Path.Combine(tempRoot, "another", "scratch")
+
+                        let automatic =
+                            [
+                                call "system" "probe" "/usr/bin"
+                                call "memory" "probe" (ProjectMemory.path data root)
+                                call "owned" "probe" (Path.Combine(store.SessionDirectory id, "files", "saved"))
+                            ]
+
+                        model.Reply("Inspect available files", automatic)
+                        model.Reply("Inspect configuration", [ call "data" "probe" config ])
+                        model.Reply("Inspect scratch files", [ call "temp" "probe" other ])
+                        model.Reply("Done", [])
+
+                        let! opened = send (openInAskMode root [])
+                        let session, _, _ = acceptedOf opened
+
+                        do!
+                            denyPaths service send session [ config; other ] (fun options ->
+                                Expect.equal options [ "Deny"; "Approve once" ] "no persistent authorization")
+
+                        for expected in automatic do
+                            let task = store.Tasks id |> List.find (fun record -> record.callId = expected.id)
+
+                            Expect.equal
+                                task.state
+                                (TaskState.Done(toolText ("probe " + expected.arguments)))
+                                "auto-allowed"
+                    })
+
+            testCaseTask "Git config on the primary and a writable extra needs approval even before it exists"
+            <| fun () ->
+                let model = FakeModel()
+                let edit = tool "edit_fixture" ToolKind.Edit Target.Path
+
+                withExtraDirectoryTools [ edit ] model (fun _ _ primary extra _ service send ->
+                    task {
+                        let existing = Path.Combine(primary, ".git", "config")
+                        Directory.CreateDirectory(Path.Combine(primary, ".git", "hooks")) |> ignore
+                        File.WriteAllText(existing, "")
+                        let absent = Path.Combine(extra, ".git", "config")
+                        model.Reply("primary", [ call "primary" edit.spec.name existing ])
+                        model.Reply("extra", [ call "extra" edit.spec.name absent ])
+                        model.Reply("Done", [])
+
+                        let! opened = send (openInAskMode primary [ mount SnapshotAccess.ReadWrite extra ])
+                        let session, _, _ = acceptedOf opened
+
+                        do! denyPaths service send session [ existing; absent ] ignore
+                    })
+
             testCaseTask "first messages reject invalid grants and project a canonical directory alias"
             <| fun () ->
                 withExtraDirectories (fun root data primary extra store service send ->
@@ -8980,6 +9252,11 @@ let private extraDirectoryTests =
                         let mounted = WorktreeHost.root data |> Result.defaultWith failtest
                         let active = createDirectory mounted "example"
                         let dataChild = createDirectory data "private"
+                        let temporary = SessionTemp.root data |> Result.defaultWith failtest
+
+                        let scratch =
+                            SessionTemp.prepare temporary (SessionId "other") |> Result.defaultWith failtest
+
                         let regularFile = Path.Combine(extra, "reference.txt")
                         File.WriteAllText(regularFile, "reference")
 
@@ -8993,15 +9270,22 @@ let private extraDirectoryTests =
                                 [ ro regularFile ]
                                 [ ro (Path.Combine(root, "missing")) ]
                                 [ ro dataChild ]
+                                [ ro temporary ]
+                                [ ro scratch ]
                                 [ ro root ]
                                 [ ro active ]
                                 List.replicate 17 (ro extra)
-                                for path in Sandbox.reservedMountPaths do
+                                for path in PathPolicy.reservedMountPaths do
                                     [ ro path ]
                             ] do
                             let! refused = send (create primary invalid)
                             Expect.isNotEmpty (problemOf refused) "invalid authority is refused"
                             Expect.isEmpty (store.Sessions()) "no Session was admitted"
+
+                        for path in [ data; dataChild; temporary; scratch ] do
+                            let! refused = send (create path [])
+                            Expect.stringContains (problemOf refused) "protected" "refused primary workspace"
+                            Expect.isEmpty (store.Sessions()) "refusal leaves the selector free"
 
                         let! created = send (create primary [ ro extraAlias ])
                         let id, _, _ = acceptedOf created
@@ -9011,6 +9295,24 @@ let private extraDirectoryTests =
                             (service.ReadDetail(SessionId id)).Value.extra_dirs
                             [ ro actual ]
                             "canonical persisted path and configured access"
+
+                        store.AttachQueued(SessionId id) |> ignore
+
+                        let! rebound =
+                            send (
+                                Request.Control(
+                                    "rebind",
+                                    ControlRequest.Bind(
+                                        id,
+                                        { BindingRequest.empty with
+                                            workdir = Some(AbsolutePath.create data)
+                                        }
+                                    )
+                                )
+                            )
+
+                        Expect.stringContains (problemOf rebound) "protected" "rebinding rechecks the workdir"
+                        Expect.equal (store.RequireSession(SessionId id)).settings.directory (Some primary) "unchanged"
                     })
 
             testCaseTask "extra bindings replace grants only on open idle roots, including require-idle admission"
@@ -9271,12 +9573,13 @@ let private extraDirectoryTests =
 let private batchStorageTests =
     let withBatchService name run =
         Fixtures.withDirectory name (fun directory ->
-            File.WriteAllText(Path.Combine(directory, "config.json"), "{}")
+            let data = Directory.CreateDirectory(Path.Combine(directory, "data")).FullName
+            File.WriteAllText(Path.Combine(data, "config.json"), "{}")
             let config = Config.parse "{}" |> Result.defaultWith failtest
             let model = FakeModel()
             let services = fakeServices config [] (fun _ _ -> model.Adapter)
 
-            withService directory config services (fun store service ->
+            withService data config services (fun store service ->
                 let send request =
                     ClientHandlers.respond (AgentRequests.handle service) request CancellationToken.None
 

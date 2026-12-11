@@ -194,7 +194,7 @@ module ShellTool =
 
         launched
 
-    let private start sandbox launch keepEnvironment directory worktrees extraDirs command =
+    let private startUnsandboxed excluded directory command =
         let temp = Directory.CreateTempSubdirectory "gt-"
 
         let removeTemp () =
@@ -204,7 +204,7 @@ module ShellTool =
         let mutable launched = false
 
         try
-            ExecutionEnvironment.plan sandbox launch keepEnvironment directory temp.FullName worktrees extraDirs command
+            ExecutionEnvironment.unsandboxed excluded directory temp.FullName command
             |> Result.map (fun plan ->
                 let child = fromPlan plan
                 launched <- true
@@ -325,15 +325,21 @@ module ShellTool =
 
                                 cancellation.ThrowIfCancellationRequested()
 
-                                return!
-                                    start
-                                        backend
-                                        request.launch
-                                        keepEnvironment
-                                        workdir
-                                        (root, allowed)
-                                        context.settings.effectiveExtraDirs
-                                        request.command
+                                match request.launch with
+                                | ShellLaunch.Unsandboxed ->
+                                    return! startUnsandboxed (fst keepEnvironment) workdir request.command
+                                | ShellLaunch.Sandboxed access ->
+                                    return!
+                                        ExecutionEnvironment.sandboxed
+                                            backend
+                                            access
+                                            keepEnvironment
+                                            workdir
+                                            context.session
+                                            (root, allowed)
+                                            context.settings.effectiveExtraDirs
+                                            request.command
+                                        |> Result.map fromPlan
                             }
                 }
 

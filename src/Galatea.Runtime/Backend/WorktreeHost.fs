@@ -6,7 +6,6 @@ open System.ComponentModel
 open System.Diagnostics
 open System.Globalization
 open System.IO
-open System.Security.Cryptography
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -14,34 +13,10 @@ open Galatea.Protocol
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
+open Galatea.App.Tools
 
 module internal WorktreeHost =
-    let root data =
-        result {
-            let! data = HostFilePath.resolveRealPath data
-            let data = Path.TrimEndingDirectorySeparator data
-            let parent = Directory.GetParent data
-
-            let path =
-                match Option.ofObj parent with
-                | Some directory when not (isNull directory.Parent) ->
-                    Path.Combine(directory.FullName, Path.GetFileName data + "-worktrees")
-                | _ ->
-                    let hash =
-                        Encoding.UTF8.GetBytes data |> SHA256.HashData |> Convert.ToHexStringLower
-
-                    Path.Combine(Path.GetTempPath(), "galatea-worktrees-" + hash)
-
-            let! actual = HostFilePath.resolveRealPath path
-
-            do!
-                check
-                    (HostFilePath.samePath actual path
-                     && not (HostFilePath.within data actual || HostFilePath.within actual data))
-                    "The managed worktree root must be separate from Galatea data and free of links."
-
-            return actual
-        }
+    let root data = PathPolicy.siblingRoot "worktrees" data
 
     let private capture (reader: StreamReader) ct =
         task {

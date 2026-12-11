@@ -31,16 +31,17 @@ module internal AgentRequests =
     let private usable (session: Session) =
         check (not session.closed) "The Session is closed."
 
-    let private existingDirectory (workdir: AbsolutePath) =
+    let private existingDirectory (service: AgentService) (workdir: AbsolutePath) =
         result {
             do! check (Directory.Exists workdir.value) "workdir must be an existing absolute directory."
-
-            return! HostFilePath.resolveRealPath workdir.value
+            let! path = HostFilePath.resolveRealPath workdir.value
+            do! service.ValidateWorkdir path
+            return path
         }
 
     let private prepareSession (service: AgentService) (setup: SessionSetup) =
         result {
-            let! full = traverseOption existingDirectory setup.workdir
+            let! full = traverseOption (existingDirectory service) setup.workdir
             let! extraDirs = service.NormalizeExtraDirs(defaultArg setup.extra_dirs [])
 
             let workspace =
@@ -332,7 +333,7 @@ module internal AgentRequests =
                     (change.extra_dirs.IsNone || session.parent.IsNone)
                     "Only root Sessions can change extra directories."
 
-            let! directory = change.workdir |> traverseOption existingDirectory
+            let! directory = change.workdir |> traverseOption (existingDirectory service)
             let! extraDirs = change.extra_dirs |> traverseOption service.NormalizeExtraDirs
 
             let! applyBinding =
@@ -636,9 +637,12 @@ module internal AgentRequests =
                                 |> Result.defaultValue Workspace.None
                             extraDirs = []
                         }
-                | Workspace.Dir _ ->
-                    service.ValidateExtraDirs source.settings.extraDirs
-                    |> Result.map (fun () -> source.settings)
+                | Workspace.Dir(path, _) ->
+                    result {
+                        do! service.ValidateWorkdir path
+                        do! service.ValidateExtraDirs source.settings.extraDirs
+                        return source.settings
+                    }
                 | Workspace.None -> Ok source.settings
 
             let! created =
@@ -949,7 +953,7 @@ module internal AgentRequests =
                     ))
         | Request.ContinueSession(id, workdir) ->
             runSync (fun () ->
-                existingDirectory workdir
+                existingDirectory service workdir
                 |> Result.bind (fun directory -> service.ContinueDetail(directory, cancellation))
                 |> Result.map (fun detail -> ServerFrame.Reply(id, HostReply.SessionDetail(detail))))
         | Request.Sessions(id, query) -> runSync (fun () -> Ok(sessions service id query))

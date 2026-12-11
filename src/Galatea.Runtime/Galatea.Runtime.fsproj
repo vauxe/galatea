@@ -25,6 +25,7 @@
     <Compile Include="Providers/ChatDialect.fs" />
     <Compile Include="Providers/ProviderTransport.fs" />
     <Compile Include="Providers/ProviderScope.fs" />
+    <Compile Include="Tools/PathPolicy.fs" />
     <Compile Include="Tools/Sandbox.fs" />
     <Compile Include="Tools/ExecutionEnvironment.fs" />
     <Compile Include="Tools/ShellProcess.fs" />

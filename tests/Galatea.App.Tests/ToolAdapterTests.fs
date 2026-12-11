@@ -675,6 +675,35 @@ let private targetTests =
             }
     ]
 
+let private sandboxFixture access workdir data : SandboxPolicy =
+    {
+        workdir = workdir
+        tempRoot = "/fixture-temp-root"
+        tempDirectory =
+            match access with
+            | ShellAccess.Workspace _
+            | ShellAccess.ChildWorkspace -> Some "/fixture-temp-root/session"
+            | ShellAccess.ReadOnly
+            | ShellAccess.ReviewWorktree -> None
+        credentials =
+            {
+                deniedPaths = [ data ]
+                masks = [ CredentialMask.Directory data ]
+            }
+        readablePaths = []
+        worktreeRoot = None
+        allowedReadWorktrees = []
+        extraReadOnlyDirs = []
+        extraReadWriteDirs = []
+        readOnlyPaths = []
+        readOnlyAliases = []
+        access = access
+    }
+
+let private linkNullCredentials (h: Harness) =
+    for name in [ ".npmrc"; ".netrc" ] do
+        File.CreateSymbolicLink(Path.Combine(h.directory, name), "/dev/null") |> ignore
+
 let private sandboxTests =
     [
         fileCase "symlink resolution spends one budget across parents and targets"
@@ -697,20 +726,380 @@ let private sandboxTests =
                 Expect.isLessThan timer.Elapsed (TimeSpan.FromSeconds 3.) "bounded lookup"
             }
 
+        fileCase "the Session temp emptiness check stops after the first real entry"
+        <| fun h ->
+            task {
+                for name in [ "first"; "second" ] do
+                    File.WriteAllText(Path.Combine(h.directory, name), "")
+
+                Galatea.UnixFileStatus.withSyncDirectory h.directory (fun fd ->
+                    let seen = ResizeArray<string>()
+
+                    let found =
+                        Galatea.UnixFileStatus.existsName fd h.directory (fun name ->
+                            seen.Add name
+                            true)
+
+                    Expect.isTrue found "nonempty"
+                    Expect.hasLength seen 1 "short circuit"
+                    Expect.contains [ "first"; "second" ] seen[0] "dot entries were skipped")
+            }
+
+        fileCase "Session temp rejects unsafe names, links and shared directories"
+        <| fun h ->
+            task {
+                let root = SessionTemp.root h.sessionDirectory |> ok
+                Expect.equal root (h.sessionDirectory + "-tmp") "private sibling of data"
+
+                Expect.equal
+                    (WorktreeHost.root h.sessionDirectory |> ok)
+                    (h.sessionDirectory + "-worktrees")
+                    "worktree sibling"
+
+                let prepare name =
+                    SessionTemp.prepare root (SessionId name)
+
+                for id in [ ""; "."; ".."; "nested/path"; "../escape"; h.directory ] do
+                    Expect.isError (prepare id) "Session ID must be one safe segment"
+
+                Expect.isFalse (Directory.Exists root) "validation does not create temp"
+
+                Directory.CreateSymbolicLink(root, h.directory) |> ignore
+                Expect.isError (SessionTemp.root h.sessionDirectory) "refuse symlinked root"
+                Expect.isError (prepare "session") "reject a root replaced after resolution"
+                Directory.Delete root
+
+                let privateMode =
+                    UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+
+                Directory.CreateDirectory(root, privateMode) |> ignore
+                let prior = Path.Combine(root, "unrelated")
+                File.WriteAllText(prior, "keep")
+                Expect.isError (prepare "session") "do not adopt an unrelated sibling"
+                Expect.equal (File.ReadAllText prior) "keep" "preserve existing content"
+                File.Delete prior
+                let path = prepare "session" |> ok
+
+                for dir in [ root; path ] do
+                    Expect.equal (File.GetUnixFileMode dir) privateMode "owner-only directories"
+                    File.SetUnixFileMode(dir, privateMode ||| UnixFileMode.GroupRead)
+                    Expect.isError (prepare "session") "refuse shared directory"
+                    File.SetUnixFileMode(dir, privateMode)
+
+                Directory.CreateSymbolicLink(Path.Combine(root, "peer"), h.directory) |> ignore
+                Expect.isError (prepare "peer") "refuse a link in place of the Session"
+                let cache = Path.Combine(path, ".galatea-cache", "pip")
+                Directory.Delete cache
+                Directory.CreateSymbolicLink(cache, h.directory) |> ignore
+                Expect.isError (prepare "session") "refuse a redirected cache"
+                Expect.isEmpty (Directory.GetFileSystemEntries h.directory) "links never receive scratch contents"
+            }
+
+        fileCase "credential links to /dev/null require read approval without masking the device"
+        <| fun h ->
+            task {
+                linkNullCredentials h
+                let credentials = PathPolicy.credentials h.directory h.sessionDirectory |> ok
+                let root = SessionTemp.root h.sessionDirectory |> ok
+                PathPolicy.validateWorkdir credentials.deniedPaths root h.directory |> ok
+                SessionTemp.prepare root h.context.session |> ok |> ignore
+                Expect.isFalse (List.contains "/dev/null" credentials.deniedPaths) "only the links are denied"
+                Expect.equal credentials.masks [ CredentialMask.Directory h.sessionDirectory ] "only data is masked"
+
+                let permissions =
+                    {
+                        worktreeRoot = None
+                        directory = Some h.directory
+                        sessionDirectory = h.sessionDirectory
+                        readablePaths = []
+                        home = h.directory
+                        extraDirs = []
+                        readOnlyExtraPaths = []
+                        deniedPaths = credentials.deniedPaths
+                        projectMemory = None
+                        protectedPaths = credentials.deniedPaths
+                    }
+
+                for name in [ ".npmrc"; ".netrc" ] do
+                    let path = Path.Combine(h.directory, name)
+                    Expect.contains credentials.deniedPaths path "literal credential path"
+                    let arguments = args (TestJson.objectValue [ "path", box path ])
+                    let target = Composition.readFile.target (scope h) arguments |> ok
+                    Expect.equal target (Target.Path "/dev/null") "resolved read target"
+
+                    let subject =
+                        {
+                            tool = "read"
+                            kind = ToolKind.Read
+                            target = target
+                        }
+
+                    Expect.equal
+                        (Permissions.decide PermissionMode.Auto Permissions.empty permissions subject)
+                        Decision.Ask
+                        "protected reads skip the classifier"
+
+                let pipe = Path.Combine(h.directory, "pipe")
+                Expect.equal (Fifo.create (pipe, 0o600u)) 0 "FIFO created"
+                File.CreateSymbolicLink(Path.Combine(h.directory, ".pypirc"), pipe) |> ignore
+
+                Expect.equal
+                    (PathPolicy.credentials h.directory h.sessionDirectory)
+                    (Error $"Unsupported protected path type: {pipe}")
+                    "other special files are still refused"
+            }
+
+        fileCase "credential aliases stay denied under a writable home and only existing targets are mounted"
+        <| fun h ->
+            task {
+                let home name = Path.Combine(h.directory, name)
+                let ssh = Directory.CreateDirectory(home "keys").FullName
+                let child = Directory.CreateDirectory(Path.Combine(ssh, "sub")).FullName
+                let netrc = home "login"
+                File.WriteAllText(netrc, "fixture")
+                Directory.CreateSymbolicLink(home ".ssh", "keys") |> ignore
+                File.CreateSymbolicLink(home ".netrc", "login") |> ignore
+
+                for path in [ ".docker"; ".config" ] do
+                    Directory.CreateDirectory(home path) |> ignore
+
+                let credentials = PathPolicy.credentials h.directory h.sessionDirectory |> ok
+
+                let denied =
+                    [
+                        h.sessionDirectory
+                        ssh
+                        netrc
+                        for path in
+                            [
+                                ".ssh"
+                                ".aws"
+                                ".gnupg"
+                                ".kube"
+                                ".docker/config.json"
+                                ".netrc"
+                                ".npmrc"
+                                ".pypirc"
+                                ".config/gh"
+                            ] do
+                            home path
+                    ]
+
+                Expect.equal (set credentials.deniedPaths) (set denied) "literal, missing, and canonical paths"
+
+                Expect.equal
+                    (set credentials.masks)
+                    (set
+                        [
+                            CredentialMask.Directory h.sessionDirectory
+                            CredentialMask.Directory ssh
+                            CredentialMask.File netrc
+                        ])
+                    "only existing targets"
+
+                for invalid in [ ""; "relative-home" ] do
+                    Expect.equal
+                        (PathPolicy.credentials invalid h.sessionDirectory |> ok).deniedPaths
+                        [ h.sessionDirectory ]
+                        "no relative HOME entries"
+
+                let policy workdir extras =
+                    Sandbox.policy
+                        h.directory
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+                        h.sessionDirectory
+                        workdir
+                        h.context.session
+                        (None, [])
+                        extras
+
+                for path in [ h.sessionDirectory; home ".ssh"; ssh; child ] do
+                    Expect.isError (policy path []) "workdir may not enter a denied path"
+
+                    for access in [ WorkspaceAccess.ReadOnly; WorkspaceAccess.ReadWrite ] do
+                        Expect.isError
+                            (policy h.directory [ { path = path; access = access } ])
+                            "deny even a read-only extra"
+
+                let accepted = policy h.directory [] |> requireOk "home is a legal workspace"
+                let rules = (Sandbox.seatbeltProfile accepted).Split('\n')
+
+                for path in denied do
+                    Expect.contains rules $"(deny file-read* file-write* (subpath \"%s{path}\"))" "no credential access"
+
+                    Expect.contains
+                        rules
+                        $"(deny network-outbound (remote unix-socket (subpath \"%s{path}\")))"
+                        "no credential socket"
+
+                let args = Sandbox.bubblewrapArguments accepted []
+                let mounts = List.windowed 3 args
+
+                Expect.contains
+                    (List.windowed 4 args)
+                    [ "--tmpfs"; ssh; "--remount-ro"; ssh ]
+                    "hide credential directory"
+
+                Expect.contains mounts [ "--ro-bind"; "/dev/null"; netrc ] "replace credential file"
+
+                for path in [ home ".docker"; home ".config" ] do
+                    Expect.contains mounts [ "--bind"; path; path ] "preserve the parent"
+
+                    Expect.contains
+                        rules
+                        $"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal \"%s{path}\")))"
+                        "cannot move the parent"
+
+                let nested = Path.Combine(ssh, "token")
+                File.WriteAllText(nested, "fixture")
+                File.CreateSymbolicLink(home ".npmrc", nested) |> ignore
+                let updated = PathPolicy.credentials h.directory h.sessionDirectory |> ok
+                Expect.contains updated.deniedPaths nested "nested credential remains denied"
+                Expect.equal updated.masks credentials.masks "no file bind inside a masked directory"
+            }
+
+        fileCase "readable package roots are canonical, existing and disjoint from credentials"
+        <| fun h ->
+            task {
+                let home path = Path.Combine(h.directory, path)
+                let packages = [ ".nuget/packages"; ".cargo/registry/src"; ".rustup"; ".dotnet" ]
+
+                let system =
+                    [ "/usr"; "/opt" ]
+                    |> List.filter Directory.Exists
+                    |> List.map (HostFilePath.resolveRealPath >> ok)
+
+                let readable denied =
+                    PathPolicy.readablePaths h.directory denied |> set
+
+                Expect.equal (readable []) (set system) "nonexistent sources never widen the scope"
+
+                for name in packages do
+                    Directory.CreateDirectory(home name) |> ignore
+
+                Expect.equal (readable []) (set (system @ List.map home packages)) "system and source trees"
+                Directory.Delete(home ".dotnet")
+                Directory.CreateSymbolicLink(home ".dotnet", ".ssh") |> ignore
+                Directory.CreateDirectory(home ".ssh") |> ignore
+                File.CreateSymbolicLink(home ".netrc", ".rustup/account") |> ignore
+
+                let denied =
+                    (PathPolicy.credentials h.directory h.sessionDirectory |> ok).deniedPaths
+
+                Expect.equal
+                    (readable denied)
+                    (set (system @ [ home ".nuget/packages"; home ".cargo/registry/src" ]))
+                    "exclude both aliases and ancestors of secrets"
+
+                if OperatingSystem.IsLinux() then
+                    for name, target in [ ".nuget/packages", "/tmp"; ".cargo/registry/src", "/run"; ".rustup", "/" ] do
+                        Directory.Delete(home name)
+                        Directory.CreateSymbolicLink(home name, target) |> ignore
+
+                    Expect.equal (readable denied) (set system) "a package link cannot reopen a private mount"
+            }
+
+        fileCase "Bubblewrap masks exposed host roots and leaves unrelated paths out of private tmp"
+        <| fun h ->
+            task {
+                let worktrees =
+                    Directory.CreateDirectory(Path.Combine(h.directory, "trees")).FullName
+
+                let data = Directory.CreateDirectory(Path.Combine(h.directory, "data")).FullName
+                let temp = SessionTemp.root data |> ok
+
+                let policy work =
+                    Sandbox.policy
+                        ""
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+                        data
+                        work
+                        h.context.session
+                        (Some worktrees, [])
+                        []
+                    |> ok
+
+                let exposed = policy h.directory
+                let masks = Sandbox.bubblewrapArguments exposed [] |> List.windowed 4
+
+                for path in [ worktrees; data; temp ] do
+                    Expect.contains masks [ "--tmpfs"; path; "--remount-ro"; path ] "exposed host root is hidden"
+
+                if HostFilePath.within "/tmp" h.directory then
+                    let hidden = Sandbox.bubblewrapArguments (policy h.sessionDirectory) []
+
+                    for path in [ worktrees; data; temp ] do
+                        Expect.isFalse (List.contains path hidden) "already hidden by private /tmp"
+            }
+
+        fileCase "a literal /tmp workspace keeps its grant and uses the Session host path for scratch"
+        <| fun h ->
+            task {
+                if OperatingSystem.IsLinux() then
+                    let sandbox = Sandbox.requireLinux Some "" h.sessionDirectory |> ok
+
+                    let plan =
+                        ExecutionEnvironment.sandboxed
+                            sandbox
+                            (ShellAccess.Workspace NetworkAccess.Offline)
+                            (Set.empty, Set.empty)
+                            "/tmp"
+                            h.context.session
+                            (None, [])
+                            []
+                            "true"
+                        |> ok
+
+                    let root = SessionTemp.root h.sessionDirectory |> ok
+                    let scratch = Path.Combine(root, "session")
+
+                    for name in [ "TMPDIR"; "TMP"; "TEMP" ] do
+                        Expect.contains plan.additionalEnvironment (name, scratch) "host path fallback"
+
+                    let extra =
+                        { sandboxFixture (ShellAccess.Workspace NetworkAccess.Offline) "/project" "/data" with
+                            tempDirectory = Some scratch
+                            tempRoot = root
+                            extraReadWriteDirs = [ "/tmp" ]
+                        }
+
+                    for args in [ plan.arguments; Sandbox.bubblewrapArguments extra [] ] do
+                        Expect.contains
+                            (List.windowed 3 args)
+                            [ "--bind"; "/tmp"; "/tmp" ]
+                            "writable grant stays visible"
+
+                        Expect.contains
+                            (List.windowed 7 args)
+                            [ "--tmpfs"; root; "--bind"; scratch; scratch; "--remount-ro"; root ]
+                            "mask peer directories and reopen only caller"
+            }
+
+        testCase "Bubblewrap binds private tmp before reopening read-only grants and seals it last"
+        <| fun () ->
+            for access in [ ShellAccess.ReadOnly; ShellAccess.ReviewWorktree ] do
+                let policy =
+                    { sandboxFixture access "/tmp/work" "/tmp/data" with
+                        extraReadOnlyDirs = [ "/tmp/extra" ]
+                    }
+
+                let args = Sandbox.bubblewrapArguments policy []
+
+                let index entries =
+                    args |> List.windowed (List.length entries) |> List.findIndex ((=) entries)
+
+                for grant in [ "/tmp/work"; "/tmp/extra" ] do
+                    let bind = index [ "--ro-bind"; grant; grant ]
+                    Expect.isLessThan (index [ "--tmpfs"; "/tmp" ]) bind "private /tmp precedes grants"
+                    Expect.isLessThan bind (index [ "--remount-ro"; "/tmp" ]) "seal after grants"
+
+                Expect.isFalse (List.contains "/tmp/data" args) "no redundant mask"
+
         testCase "bubblewrap mounts writable paths before nested read-only paths"
         <| fun () ->
             let policy =
-                {
-                    workdir = "/project space"
-                    tempDirectory = "/scratch"
-                    dataDirectory = "/project space/state"
-                    worktreeRoot = None
-                    allowedReadWorktrees = []
-                    extraReadOnlyDirs = []
-                    extraReadWriteDirs = []
+                { sandboxFixture (ShellAccess.Workspace NetworkAccess.Offline) "/project space" "/project space/state" with
                     readOnlyPaths = [ "/project space/.git/hooks" ]
-                    readOnlyAliases = []
-                    access = ShellAccess.Workspace NetworkAccess.Offline
                 }
 
             Expect.equal
@@ -720,8 +1109,10 @@ let private sandboxTests =
                     "/"
                     "/"
                     "--bind"
-                    "/scratch"
-                    "/scratch"
+                    "/fixture-temp-root/session"
+                    "/tmp"
+                    "--tmpfs"
+                    "/run"
                     "--bind"
                     "/project space"
                     "/project space"
@@ -743,8 +1134,6 @@ let private sandboxTests =
                     "/project space/state"
                     "--remount-ro"
                     "/project space/state"
-                    "--tmpfs"
-                    "/run"
                     "--remount-ro"
                     "/run"
                     "--chdir"
@@ -762,17 +1151,13 @@ let private sandboxTests =
         testCase "Seatbelt escapes paths and denies writes to nested protected paths"
         <| fun () ->
             let policy =
-                {
-                    workdir = "/project with \"quotes\" and \\slash"
-                    tempDirectory = "/private/var/temp"
-                    dataDirectory = "/project with \"quotes\" and \\slash/state"
-                    worktreeRoot = None
-                    allowedReadWorktrees = []
-                    extraReadOnlyDirs = []
-                    extraReadWriteDirs = []
+                { sandboxFixture
+                      (ShellAccess.Workspace NetworkAccess.Offline)
+                      "/project with \"quotes\" and \\slash"
+                      "/project with \"quotes\" and \\slash/state" with
+                    tempRoot = "/private/var/temp"
+                    tempDirectory = Some "/private/var/temp/session"
                     readOnlyPaths = [ "/project/.git/hooks" ]
-                    readOnlyAliases = []
-                    access = ShellAccess.Workspace NetworkAccess.Offline
                 }
 
             let expected =
@@ -785,10 +1170,14 @@ let private sandboxTests =
                     """(allow network-inbound (local ip "localhost:*"))"""
                     """(allow network-outbound (remote ip "localhost:*"))"""
                     "(allow system-socket (socket-domain AF_UNIX))"
-                    """(allow network-bind (local unix-socket (subpath "/private/var/temp")))"""
-                    """(allow network-outbound (remote unix-socket (subpath "/private/var/temp")))"""
-                    """(allow file-write* (subpath "/project with \"quotes\" and \\slash") (subpath "/private/var/temp") (literal "/dev/null"))"""
+                    """(allow network-bind (local unix-socket (subpath "/private/var/temp/session")))"""
+                    """(allow network-outbound (remote unix-socket (subpath "/private/var/temp/session")))"""
+                    """(allow file-write* (subpath "/project with \"quotes\" and \\slash") (literal "/dev/null"))"""
+                    """(deny file-read* file-write* (subpath "/private/var/temp"))"""
+                    """(allow file-read-metadata (literal "/private/var/temp"))"""
+                    """(allow file-read* file-write* (subpath "/private/var/temp/session"))"""
                     """(deny file-write* (subpath "/project/.git/hooks"))"""
+                    """(deny file-write-unlink (literal "/project/.git/hooks"))"""
                     """(deny file-read* file-write* (subpath "/project with \"quotes\" and \\slash/state"))"""
                     """(deny network-outbound (remote unix-socket (subpath "/project with \"quotes\" and \\slash/state")))"""
                 ]
@@ -798,19 +1187,7 @@ let private sandboxTests =
 
         testCase "read-only Seatbelt permits writes only to the null device"
         <| fun () ->
-            let policy =
-                {
-                    workdir = "/project"
-                    tempDirectory = "/scratch"
-                    dataDirectory = "/project/state"
-                    worktreeRoot = None
-                    allowedReadWorktrees = []
-                    extraReadOnlyDirs = []
-                    extraReadWriteDirs = []
-                    readOnlyPaths = []
-                    readOnlyAliases = []
-                    access = ShellAccess.ReadOnly
-                }
+            let policy = sandboxFixture ShellAccess.ReadOnly "/project" "/project/state"
 
             let rules = (Sandbox.seatbeltProfile policy).Split('\n')
             let writes = rules |> Array.filter (fun rule -> rule.Contains "file-write")
@@ -820,6 +1197,7 @@ let private sandboxTests =
                 [
                     "(deny file-write*)"
                     """(allow file-write-data (literal "/dev/null"))"""
+                    """(deny file-read* file-write* (subpath "/fixture-temp-root"))"""
                     """(deny file-read* file-write* (subpath "/project/state"))"""
                 ]
                 "write exceptions follow the blanket deny and leave nested data protected"
@@ -831,17 +1209,8 @@ let private sandboxTests =
                 Expect.isFalse (Directory.Exists root) "root has not been acquired"
 
                 let policy =
-                    {
-                        workdir = h.directory
-                        tempDirectory = "/scratch"
-                        dataDirectory = h.sessionDirectory
+                    { sandboxFixture (ShellAccess.Workspace NetworkAccess.Offline) h.directory h.sessionDirectory with
                         worktreeRoot = Some root
-                        allowedReadWorktrees = []
-                        extraReadOnlyDirs = []
-                        extraReadWriteDirs = []
-                        readOnlyPaths = []
-                        readOnlyAliases = []
-                        access = ShellAccess.Workspace NetworkAccess.Offline
                     }
 
                 let rules = (Sandbox.seatbeltProfile policy).Split('\n')
@@ -874,17 +1243,9 @@ let private sandboxTests =
                 let data = Path.Combine(own, "state")
 
                 let policy =
-                    {
-                        workdir = own
-                        tempDirectory = "/scratch"
-                        dataDirectory = data
+                    { sandboxFixture ShellAccess.ReviewWorktree own data with
                         worktreeRoot = Some root
                         allowedReadWorktrees = [ own; peer ]
-                        extraReadOnlyDirs = []
-                        extraReadWriteDirs = []
-                        readOnlyPaths = []
-                        readOnlyAliases = []
-                        access = ShellAccess.ReviewWorktree
                     }
 
                 let read path =
@@ -901,7 +1262,7 @@ let private sandboxTests =
                     |> Array.filter (fun rule -> rule.Contains "file-read" || rule.Contains "file-write")
 
                 let mask = rules |> Array.findIndex ((=) (deny root))
-                let maskData = rules |> Array.findIndex ((=) (deny data))
+                let maskTemp = rules |> Array.findIndex ((=) (deny policy.tempRoot))
 
                 Expect.sequenceEqual
                     rules[..mask]
@@ -934,11 +1295,14 @@ let private sandboxTests =
                     ]
 
                 Expect.equal
-                    (set rules[mask + 1 .. maskData - 1])
+                    (set rules[mask + 1 .. maskTemp - 1])
                     (set grants)
                     "only ancestor metadata and authorized checkout reads"
 
-                Expect.sequenceEqual rules[maskData..] [ deny data ] "nested data stays hidden"
+                Expect.sequenceEqual
+                    rules[maskTemp..]
+                    [ deny policy.tempRoot; deny data ]
+                    "temp and nested data stay hidden"
             }
 
         fileCase "shell sandboxes hide the managed root and reopen just the owned and authorized worktrees"
@@ -952,17 +1316,10 @@ let private sandboxTests =
                 let git = Path.Combine(own, ".git")
 
                 let policy =
-                    {
-                        workdir = own
+                    { sandboxFixture ShellAccess.ChildWorkspace own h.sessionDirectory with
                         worktreeRoot = Some root
                         allowedReadWorktrees = [ peer; own ]
-                        access = ShellAccess.ChildWorkspace
-                        extraReadOnlyDirs = []
-                        extraReadWriteDirs = []
                         readOnlyPaths = [ git ]
-                        readOnlyAliases = []
-                        dataDirectory = h.sessionDirectory
-                        tempDirectory = "/scratch"
                     }
 
                 let args = Sandbox.bubblewrapArguments policy []
@@ -1011,7 +1368,7 @@ let private sandboxTests =
                 tried.Add path
                 None
 
-            let activation = Sandbox.requireLinux missing "/state"
+            let activation = Sandbox.requireLinux missing "" "/state"
             Expect.sequenceEqual tried [ "/usr/bin/bwrap"; "/bin/bwrap" ] "only trusted system locations"
 
             Expect.equal
@@ -1020,7 +1377,7 @@ let private sandboxTests =
                     "bubblewrap (bwrap) is required on Linux and WSL2. Install it (for example: sudo apt install bubblewrap) and restart Galatea.")
                 "activation requires an install"
 
-        fileCase "the sandbox resolves links to the workspace, temp, and data directories"
+        fileCase "the sandbox resolves workspace and data links before deriving the private temp directory"
         <| fun h ->
             task {
                 let root = (Directory.GetParent h.directory |> nonNull).FullName
@@ -1029,36 +1386,37 @@ let private sandboxTests =
                     Directory.CreateDirectory(Path.Combine(h.directory, ".git", "hooks")).FullName
 
                 let workLink = Path.Combine(root, "work-link")
-                let tempLink = Path.Combine(root, "temp-link")
                 let dataLink = Path.Combine(h.directory, "data-link")
                 let state = Directory.CreateDirectory(Path.Combine(root, "state")).FullName
+                let config = Path.Combine(h.directory, ".git", "config")
+                File.WriteAllText(config, "[core]")
 
                 Directory.CreateSymbolicLink(workLink, "work") |> ignore
-                Directory.CreateSymbolicLink(tempLink, "session") |> ignore
                 Directory.CreateSymbolicLink(dataLink, "../state") |> ignore
 
-                Expect.equal
-                    (Sandbox.policy
+                let policy =
+                    Sandbox.policy
+                        ""
                         (ShellAccess.Workspace NetworkAccess.Offline)
                         dataLink
                         workLink
-                        tempLink
+                        h.context.session
                         (None, [])
-                        [])
-                    (Ok
-                        {
-                            workdir = h.directory
-                            tempDirectory = h.sessionDirectory
-                            dataDirectory = state
-                            worktreeRoot = None
-                            allowedReadWorktrees = []
-                            extraReadOnlyDirs = []
-                            extraReadWriteDirs = []
-                            readOnlyPaths = [ actualHooks ]
-                            readOnlyAliases = []
-                            access = ShellAccess.Workspace NetworkAccess.Offline
-                        })
-                    "links resolve before mounting writable or protected paths"
+                        []
+                    |> requireOk "sandbox for symlinked paths"
+
+                Expect.equal policy.workdir h.directory "canonical workspace"
+                Expect.equal policy.tempRoot (state + "-tmp") "temp follows canonical data"
+                Expect.equal policy.tempDirectory (Some(Path.Combine(state + "-tmp", "session"))) "Session owns temp"
+                Expect.equal (set policy.credentials.deniedPaths) (set [ state; dataLink ]) "both data spellings"
+                Expect.equal policy.credentials.masks [ CredentialMask.Directory state ] "only canonical mount"
+                Expect.equal (set policy.readOnlyPaths) (set [ actualHooks; config ]) "both Git entries"
+                Expect.isEmpty policy.readOnlyAliases "no Git aliases"
+                Expect.equal policy.worktreeRoot None "no managed root"
+                Expect.isEmpty policy.allowedReadWorktrees "no peer grants"
+                Expect.isEmpty policy.extraReadOnlyDirs "no extra read grants"
+                Expect.isEmpty policy.extraReadWriteDirs "no extra write grants"
+                Expect.equal policy.access (ShellAccess.Workspace NetworkAccess.Offline) "offline"
             }
 
         fileCase "writable sandbox roots refuse literal Git symlinks including dangling links"
@@ -1068,7 +1426,7 @@ let private sandboxTests =
                 let target = Directory.CreateDirectory(Path.Combine(root, "target")).FullName
 
                 for asExtra in [ false; true ] do
-                    for relative in [ ".git"; Path.Combine(".git", "hooks") ] do
+                    for relative in [ ".git"; Path.Combine(".git", "hooks"); Path.Combine(".git", "config") ] do
                         for destination in [ target; Path.Combine(target, "missing") ] do
                             let workspace = Directory.CreateTempSubdirectory("gt-git-links-")
 
@@ -1095,10 +1453,11 @@ let private sandboxTests =
 
                                 let policy =
                                     Sandbox.policy
+                                        ""
                                         (ShellAccess.Workspace NetworkAccess.Offline)
                                         h.sessionDirectory
                                         workdir
-                                        root
+                                        h.context.session
                                         (None, [])
                                         extras
 
@@ -1111,7 +1470,7 @@ let private sandboxTests =
                                 workspace.Delete true
             }
 
-        fileCase "Git policy protects hookless metadata and preserves ordinary non-Git roots"
+        fileCase "Git policy protects incomplete metadata and preserves ordinary non-Git roots"
         <| fun h ->
             task {
                 let root = (Directory.GetParent h.directory |> nonNull).FullName
@@ -1121,10 +1480,11 @@ let private sandboxTests =
 
                 let policy () =
                     Sandbox.policy
+                        ""
                         (ShellAccess.Workspace NetworkAccess.Offline)
                         h.sessionDirectory
                         h.directory
-                        extra
+                        h.context.session
                         (None, [])
                         [
                             {
@@ -1140,15 +1500,23 @@ let private sandboxTests =
                 let absentRules = (Sandbox.seatbeltProfile absent).Split('\n')
                 let absentArguments = Sandbox.bubblewrapArguments absent []
 
-                for git in [ mainGit; extraGit ] do
-                    let hooks = Path.Combine(git, "hooks")
+                let entries =
+                    [
+                        for git in [ mainGit; extraGit ] do
+                            Path.Combine(git, "hooks")
+                            Path.Combine(git, "config")
+                    ]
 
+                Expect.equal (set absent.readOnlyAliases) (set entries) "missing entries stay protected"
+
+                for path in entries do
                     Expect.contains
                         absentRules
-                        $"(deny file-write* (subpath \"%s{hooks}\"))"
-                        "Seatbelt denies the literal hooks path"
+                        $"(deny file-write* (subpath \"%s{path}\"))"
+                        "Seatbelt denies the literal Git path"
 
-                    Expect.isFalse (List.contains hooks absentArguments) "Bubblewrap omits missing source paths"
+                    Expect.contains absentRules $"(deny file-write-unlink (literal \"%s{path}\"))" "no replacement"
+                    Expect.isFalse (List.contains path absentArguments) "Bubblewrap omits missing source paths"
 
                 Expect.isFalse (Directory.Exists mainGit || Directory.Exists extraGit) "policy leaves the disk as-is"
 
@@ -1164,6 +1532,34 @@ let private sandboxTests =
                 for git in actual.readOnlyPaths do
                     Expect.contains mounts [ "--ro-bind"; git; git ] "Bubblewrap protects the existing parent"
                     Expect.contains rules $"(deny file-write* (subpath \"%s{git}\"))" "Seatbelt protects the parent"
+
+                Directory.CreateDirectory(Path.Combine(mainGit, "hooks")) |> ignore
+                File.WriteAllText(Path.Combine(extraGit, "config"), "")
+
+                Expect.equal
+                    (policy ()).readOnlyPaths
+                    [ mainGit; extraGit ]
+                    "either missing entry protects all metadata"
+
+                File.WriteAllText(Path.Combine(mainGit, "config"), "")
+                Directory.CreateDirectory(Path.Combine(extraGit, "hooks")) |> ignore
+                let complete = policy ()
+                Expect.equal (set complete.readOnlyPaths) (set entries) "only hooks and config are read-only"
+                let mounts = Sandbox.bubblewrapArguments complete [] |> List.windowed 3
+                let rules = (Sandbox.seatbeltProfile complete).Split('\n')
+
+                for path in entries do
+                    Expect.contains mounts [ "--ro-bind"; path; path ] "Git entry is read-only"
+                    Expect.contains rules $"(deny file-write* (subpath \"%s{path}\"))" "no direct writes"
+                    Expect.contains rules $"(deny file-write-unlink (literal \"%s{path}\"))" "no atomic rename"
+
+                for git in [ mainGit; extraGit ] do
+                    Expect.contains mounts [ "--bind"; git; git ] "metadata remains writable and cannot move"
+
+                    Expect.contains
+                        rules
+                        $"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal \"%s{git}\")))"
+                        "Git parent cannot move"
             }
 
         fileCase "Git policy rejects overlaps on either side of a protected mount"
@@ -1189,7 +1585,14 @@ let private sandboxTests =
                 Directory.CreateSymbolicLink(alternateHooks, realHooks) |> ignore
 
                 let policy data worktrees extras =
-                    Sandbox.policy (ShellAccess.Workspace NetworkAccess.Offline) data h.directory root worktrees extras
+                    Sandbox.policy
+                        ""
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+                        data
+                        h.directory
+                        h.context.session
+                        worktrees
+                        extras
 
                 let extras =
                     [
@@ -1236,7 +1639,7 @@ let private sandboxTests =
                     [ grant WorkspaceAccess.ReadOnly extra; grant WorkspaceAccess.ReadWrite nested ]
 
                 let policy access workdir extras =
-                    Sandbox.policy access h.sessionDirectory workdir root (None, []) extras
+                    Sandbox.policy "" access h.sessionDirectory workdir h.context.session (None, []) extras
                     |> requireOk "read-only Git link"
 
                 let policy = policy (ShellAccess.Workspace NetworkAccess.Offline) h.directory extras
@@ -1251,12 +1654,48 @@ let private sandboxTests =
                         "Seatbelt protects both spellings"
 
                 let review =
-                    Sandbox.policy ShellAccess.ReviewWorktree h.sessionDirectory nested root (None, []) []
+                    Sandbox.policy
+                        ""
+                        ShellAccess.ReviewWorktree
+                        h.sessionDirectory
+                        nested
+                        h.context.session
+                        (None, [])
+                        []
                     |> requireOk "read-only review worktree"
 
                 Expect.isFalse
                     (Sandbox.bubblewrapArguments review [] |> List.contains actual)
                     "worktree reviews keep external metadata out of their read view"
+
+                let git = Directory.CreateDirectory(Path.Combine(extra, ".git")).FullName
+                let config = Path.Combine(git, "config")
+                let hooks = Path.Combine(git, "hooks")
+                let target = Path.Combine(h.directory, "external-config")
+                let dangling = Path.Combine(h.directory, "external-hooks")
+                File.WriteAllText(target, "")
+                File.CreateSymbolicLink(config, target) |> ignore
+                Directory.CreateSymbolicLink(hooks, dangling) |> ignore
+
+                let current =
+                    Sandbox.policy
+                        ""
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+                        h.sessionDirectory
+                        h.directory
+                        h.context.session
+                        (None, [])
+                        extras
+                    |> ok
+
+                let args = Sandbox.bubblewrapArguments current []
+                Expect.contains (List.windowed 3 args) [ "--ro-bind"; target; target ] "protect read-only config target"
+                Expect.isFalse (List.contains dangling args) "do not reopen missing targets"
+                let rules = (Sandbox.seatbeltProfile current).Split('\n')
+
+                for path in [ config; target; hooks; dangling ] do
+                    Expect.contains rules $"(deny file-write* (subpath \"%s{path}\"))" "read-only target and spelling"
+                    Expect.contains rules $"(deny file-write-unlink (literal \"%s{path}\"))" "no atomic replacement"
             }
 
         fileCase "extra directory bindings reject relocated paths and protected roots"
@@ -1274,10 +1713,11 @@ let private sandboxTests =
 
                 let policy path =
                     Sandbox.policy
+                        ""
                         (ShellAccess.Workspace NetworkAccess.Offline)
                         h.sessionDirectory
                         h.directory
-                        extra
+                        h.context.session
                         (Some managed, [])
                         [
                             {
@@ -1286,7 +1726,12 @@ let private sandboxTests =
                             }
                         ]
 
-                for path in [ alias; root; managed; h.sessionDirectory ] @ Sandbox.reservedMountPaths do
+                let tempRoot = SessionTemp.root h.sessionDirectory |> ok
+                let scratch = SessionTemp.prepare tempRoot (SessionId "other") |> ok
+
+                for path in
+                    [ alias; root; managed; h.sessionDirectory; tempRoot; scratch ]
+                    @ PathPolicy.reservedMountPaths do
                     Expect.isError (policy path) $"refuse unsafe binding %s{path}"
 
                 let valid = policy extra |> requireOk "unchanged bound directory"
@@ -1299,55 +1744,36 @@ let private sandboxTests =
             let hidden = "/run/galatea-fixture/hidden"
 
             let policy =
-                {
-                    workdir = "/project"
-                    tempDirectory = "/scratch"
-                    dataDirectory = "/state"
-                    worktreeRoot = None
-                    allowedReadWorktrees = []
-                    extraReadOnlyDirs = []
+                { sandboxFixture (ShellAccess.Workspace NetworkAccess.Offline) "/project" "/state" with
                     extraReadWriteDirs = [ extra ]
                     readOnlyPaths = [ hidden ]
-                    readOnlyAliases = []
-                    access = ShellAccess.Workspace NetworkAccess.Offline
                 }
 
             let arguments = Sandbox.bubblewrapArguments policy []
 
-            Expect.contains
-                (arguments |> List.windowed 3)
-                [ "--tmpfs"; "/run"; "--bind" ]
-                "the extra bind follows the run mask"
+            let index args =
+                arguments |> List.windowed (List.length args) |> List.findIndex ((=) args)
 
-            Expect.contains
-                (arguments |> List.windowed 3)
-                [ extra; "--remount-ro"; "/run" ]
-                "run is sealed after reopening the grant"
+            let grant = index [ "--bind"; extra; extra ]
+            Expect.isLessThan (index [ "--tmpfs"; "/run" ]) grant "the extra bind follows the run mask"
+            Expect.isLessThan grant (index [ "--remount-ro"; "/run" ]) "run is sealed after reopening the grant"
 
             Expect.isFalse (List.contains hidden arguments) "no other paths under run are reopened"
 
         testCase "Seatbelt applies nested read-only extra grants after writable grants"
         <| fun () ->
             let policy =
-                {
-                    workdir = "/project"
-                    tempDirectory = "/scratch"
-                    dataDirectory = "/state"
-                    worktreeRoot = None
-                    allowedReadWorktrees = []
+                { sandboxFixture (ShellAccess.Workspace NetworkAccess.Offline) "/project" "/state" with
                     extraReadOnlyDirs = [ "/extra/nested/readonly" ]
                     extraReadWriteDirs = [ "/extra" ]
                     readOnlyPaths = [ "/extra/.git/hooks" ]
-                    readOnlyAliases = []
-                    access = ShellAccess.Workspace NetworkAccess.Offline
                 }
 
             let rules = (Sandbox.seatbeltProfile policy).Split('\n')
             let index text = rules |> Array.findIndex ((=) text)
 
             let write =
-                index
-                    """(allow file-write* (subpath "/project") (subpath "/scratch") (subpath "/extra") (literal "/dev/null"))"""
+                index """(allow file-write* (subpath "/project") (subpath "/extra") (literal "/dev/null"))"""
 
             for path in [ "/extra/nested/readonly"; "/extra/.git/hooks" ] do
                 Expect.isLessThan write (index $"(deny file-write* (subpath \"%s{path}\"))") "read-only override"
@@ -1360,17 +1786,8 @@ let private sandboxTests =
         testCase "Bubblewrap preserves the outer parent of nested read-only mounts"
         <| fun () ->
             let policy =
-                {
-                    workdir = "/project"
-                    tempDirectory = "/scratch"
-                    dataDirectory = "/state"
-                    worktreeRoot = None
-                    allowedReadWorktrees = []
+                { sandboxFixture (ShellAccess.Workspace NetworkAccess.Offline) "/project" "/state" with
                     extraReadOnlyDirs = [ "/project/docs/readonly"; "/project/docs/readonly/deeper/leaf" ]
-                    extraReadWriteDirs = []
-                    readOnlyPaths = []
-                    readOnlyAliases = []
-                    access = ShellAccess.Workspace NetworkAccess.Offline
                 }
 
             let mounts = Sandbox.bubblewrapArguments policy [] |> List.windowed 3
@@ -1458,7 +1875,9 @@ let private pathPermissionTests =
                         home = root
                         extraDirs = []
                         readOnlyExtraPaths = []
-                        protectedPaths = Sandbox.protectedPaths data h.directory |> requireOk "protected paths"
+                        deniedPaths = [ data ]
+                        projectMemory = None
+                        protectedPaths = [ data ]
                     }
 
                 let check mode (adapter: ToolAdapter) arguments path decision =
@@ -1754,7 +2173,7 @@ let private mountPolicyTests =
         <| fun h ->
             task {
                 let sandbox =
-                    Sandbox.requireLinux Some h.sessionDirectory |> requireOk "workspace sandbox"
+                    Sandbox.requireLinux Some "" h.sessionDirectory |> requireOk "workspace sandbox"
 
                 let invalid =
                     {
@@ -1870,7 +2289,7 @@ let private optionalToolTests =
         <| fun h ->
             task {
                 let sandbox =
-                    Sandbox.requireLinux Some h.sessionDirectory |> requireOk "workspace sandbox"
+                    Sandbox.requireLinux Some "" h.sessionDirectory |> requireOk "workspace sandbox"
 
                 let options =
                     {
@@ -1971,8 +2390,29 @@ let private shellPassEnvironment =
             let allowed = "GALATEA_SHELL_TEST_ALLOWED"
             let hidden = "GALATEA_SHELL_TEST_HIDDEN"
 
+            let caches =
+                [
+                    "XDG_CACHE_HOME"
+                    "XDG_STATE_HOME"
+                    "DOTNET_CLI_HOME"
+                    "NUGET_SCRATCH"
+                    "NUGET_HTTP_CACHE_PATH"
+                    "NPM_CONFIG_CACHE"
+                    "PIP_CACHE_DIR"
+                    "UV_CACHE_DIR"
+                    "GOCACHE"
+                ]
+
+            let sources =
+                [ "NUGET_PACKAGES"; "CARGO_HOME"; "RUSTUP_HOME"; "GOMODCACHE"; "DOTNET_ROOT" ]
+
+            let inherited name =
+                Path.Combine(h.directory, "host " + name)
+
             let previous =
-                Environment.GetEnvironmentVariable allowed, Environment.GetEnvironmentVariable hidden
+                [
+                    for name in allowed :: hidden :: caches @ sources -> name, Environment.GetEnvironmentVariable name
+                ]
 
             let value = "fixture value with quotes ' \" and newline\nlast"
             let prefix = """test -z "${GALATEA_SHELL_TEST_HIDDEN+x}" && """
@@ -1981,8 +2421,42 @@ let private shellPassEnvironment =
             try
                 Environment.SetEnvironmentVariable(allowed, value)
                 Environment.SetEnvironmentVariable(hidden, "filtered")
-                let! before = run shell h (TestJson.objectValue [ "command", box (absent) ])
-                Expect.stringContains (returnedText before) "Exit code: 0" "credentials are stripped by default"
+
+                for name in caches @ sources do
+                    Environment.SetEnvironmentVariable(name, inherited name)
+
+                let inspect =
+                    [
+                        "set -e"
+                        absent + " || exit 91"
+                        """test "$TMPDIR" = "$TMP" && test "$TMP" = "$TEMP" || exit 92"""
+                        for name in sources do
+                            $"test \"$%s{name}\" = %s{quote (inherited name)}"
+                        for name in caches do
+                            $"test -d \"$%s{name}\""
+                            $"printf ok > \"$%s{name}/probe\""
+                            $"printf '%%s\\n' \"$%s{name}\""
+                    ]
+                    |> String.concat "\n"
+
+                let! before = run shell h (TestJson.objectValue [ "command", box inspect ])
+                let output = (returnedText before).Split('\n')
+                Expect.equal (Array.last output) "Exit code: 0" "strip credentials and preserve source paths"
+                let directories = output[.. output.Length - 2]
+                Expect.equal (set directories).Count caches.Length "separate writable caches"
+                let scratch = Path.Combine(SessionTemp.root data |> ok, "session")
+                let visible = if OperatingSystem.IsLinux() then "/tmp" else scratch
+
+                for directory in directories do
+                    Expect.equal
+                        (Path.GetDirectoryName directory)
+                        (Path.Combine(visible, ".galatea-cache"))
+                        "sandbox cache directory"
+
+                    Expect.equal
+                        (File.ReadAllText(Path.Combine(scratch, ".galatea-cache", Path.GetFileName directory, "probe")))
+                        "ok"
+                        "cache write reaches Session storage"
 
                 let initial =
                     configuration.Get(None, services.tools.loadedMcp ()) |> requireOk "settings"
@@ -1990,7 +2464,12 @@ let private shellPassEnvironment =
                 configuration.Update(
                     initial.version,
                     [
-                        Galatea.Protocol.ConfigurationSection.Shell(Some { pass_env = Some [ allowed ] })
+                        Galatea.Protocol.ConfigurationSection.Shell(
+                            Some
+                                {
+                                    pass_env = Some [ allowed; "XDG_CACHE_HOME" ]
+                                }
+                        )
                     ],
                     services.tools.loadedMcp ()
                 )
@@ -2002,11 +2481,14 @@ let private shellPassEnvironment =
                         shell
                         h
                         (TestJson.objectValue
-                            [ "command", box (prefix + """printf '%s\n' "$GALATEA_SHELL_TEST_ALLOWED" """) ])
+                            [
+                                "command",
+                                box (prefix + """printf '%s\n' "$XDG_CACHE_HOME" "$GALATEA_SHELL_TEST_ALLOWED" """)
+                            ])
 
                 Expect.equal
                     (returnedText after)
-                    (value + "\nExit code: 0")
+                    (inherited "XDG_CACHE_HOME" + "\n" + value + "\nExit code: 0")
                     "same adapter passes the exact opted-in value"
 
                 let! direct =
@@ -2053,8 +2535,8 @@ let private shellPassEnvironment =
                 let! outcome = run shell h (TestJson.objectValue [ "command", box ("true") ])
                 Expect.equal outcome (Outcome.Denied "live hook refused") "same adapter evaluates the new hook"
             finally
-                Environment.SetEnvironmentVariable(allowed, fst previous)
-                Environment.SetEnvironmentVariable(hidden, snd previous)
+                for name, value in previous do
+                    Environment.SetEnvironmentVariable(name, value)
         })
 
 let private shellBoundary =
@@ -2182,6 +2664,216 @@ let private shellBoundary =
 
 let private shellTests =
     [
+        fileCase "Bubblewrap keeps tmp across calls, isolates Sessions and starts read-only shells with empty tmp"
+        <| fun h ->
+            task {
+                if not (OperatingSystem.IsLinux()) then
+                    skiptest "This integration test requires bubblewrap on Linux."
+
+                let root = SessionTemp.root h.sessionDirectory |> ok
+
+                let home =
+                    Path.Combine((Directory.GetParent h.directory |> nonNull).FullName, "home")
+
+                let packages =
+                    Directory.CreateDirectory(Path.Combine(home, ".nuget", "packages")).FullName
+
+                let package = Path.Combine(packages, "reference")
+                File.WriteAllText(package, "source")
+                let sandbox = Sandbox.requireWithHome home h.sessionDirectory |> ok
+
+                let invoke access id command =
+                    let shell =
+                        ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (fun () -> false) access
+
+                    shell.run
+                        { h.context with
+                            session = SessionId id
+                        }
+                        (args (TestJson.objectValue [ "command", box command ]))
+                        CancellationToken.None
+                    |> outcomeOf
+
+                let writable = ShellAccess.Workspace NetworkAccess.Offline
+
+                let readOnly =
+                    """set -e
+export LC_ALL=C
+test "$TMPDIR:$TMP:$TEMP" = /tmp:/tmp:/tmp
+test "$(cat reference)" = workspace
+test ! -e /tmp/note
+test ! -e /tmp/.galatea-cache
+if touch /tmp/blocked; then exit 91; fi"""
+
+                File.WriteAllText(Path.Combine(h.directory, "reference"), "workspace")
+                Expect.isFalse (Directory.Exists root) "activation is lazy"
+
+                for access in [ ShellAccess.ReadOnly; ShellAccess.ReviewWorktree ] do
+                    let source =
+                        if access = ShellAccess.ReviewWorktree then
+                            $"test ! -e %s{quote package}"
+                        else
+                            $"test \"$(cat %s{quote package})\" = source"
+
+                    let! result = invoke access "first" (readOnly + "\n" + source)
+                    let output = returnedText result
+                    Expect.stringEnds output "Exit code: 0" "read-only workspace is reopened"
+                    Expect.stringContains output "Read-only file system" "private tmp is sealed"
+                    Expect.isFalse (Directory.Exists root) "no persistent tmp allocated"
+
+                let! write =
+                    invoke
+                        writable
+                        "first"
+                        ($"test \"$(cat %s{quote package})\" = source || exit 93\nif touch %s{quote package}; then exit 94; fi\n"
+                         + """test "$TMPDIR:$TMP:$TEMP" = /tmp:/tmp:/tmp && printf first > /tmp/note""")
+
+                Expect.stringEnds (returnedText write) "Exit code: 0" "write Session scratch"
+                let! read = invoke writable "first" """cat "$TMPDIR/note" """
+                Expect.equal (returnedText read) "first\nExit code: 0" "next command reads the prior file"
+                let! plan = invoke ShellAccess.ReadOnly "first" readOnly
+                Expect.stringEnds (returnedText plan) "Exit code: 0" "Plan never reopens writable scratch"
+                let own = Path.Combine(root, "first", "note")
+
+                let! other =
+                    invoke
+                        ShellAccess.ChildWorkspace
+                        "second"
+                        $"test ! -e /tmp/note && test ! -e %s{quote own} && printf second > /tmp/note"
+
+                Expect.stringEnds (returnedText other) "Exit code: 0" "peer has fresh scratch and cannot see host alias"
+                Expect.equal (File.ReadAllText own) "first" "owner's file stays unchanged"
+                Expect.equal (File.ReadAllText(Path.Combine(root, "second", "note"))) "second" "separate storage"
+            }
+
+        fileCase "Bubblewrap leaves /dev/null usable with disabled npm and netrc credentials"
+        <| fun h ->
+            task {
+                if not (OperatingSystem.IsLinux()) then
+                    skiptest "This integration test requires bubblewrap on Linux."
+
+                linkNullCredentials h
+
+                let shell =
+                    ShellTool.create
+                        (Sandbox.requireWithHome h.directory h.sessionDirectory |> ok)
+                        (fun _ -> Set.empty, Set.empty)
+                        (fun () -> false)
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+
+                let command =
+                    """set -e
+test -c .npmrc
+test -c .netrc
+test -c /dev/null
+printf discard > /dev/null
+cat < /dev/null
+printf ready"""
+
+                let! result = run shell h (TestJson.objectValue [ "command", box command ])
+                Expect.stringEnds (returnedText result) "Exit code: 0" "the null device accepts writes and returns EOF"
+            }
+
+        fileCase "Bubblewrap hides home credentials and their symlink targets inside the writable workspace"
+        <| fun h ->
+            task {
+                if not (OperatingSystem.IsLinux()) then
+                    skiptest "This integration test requires bubblewrap on Linux."
+
+                let home name = Path.Combine(h.directory, name)
+                let sandbox = Sandbox.requireWithHome h.directory h.sessionDirectory |> ok
+
+                let shell =
+                    ShellTool.create
+                        sandbox
+                        (fun _ -> Set.empty, Set.empty)
+                        (fun () -> false)
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+
+                Directory.CreateDirectory(home ".ssh") |> ignore
+                File.WriteAllText(home ".ssh/key", "key")
+                File.WriteAllText(home ".netrc", "account")
+
+                for linked in [ false; true ] do
+                    if linked then
+                        Directory.Move(home ".ssh", home "keys")
+                        File.Move(home ".netrc", home "login")
+                        Directory.CreateSymbolicLink(home ".ssh", "keys") |> ignore
+                        File.CreateSymbolicLink(home ".netrc", "login") |> ignore
+
+                    let command =
+                        [
+                            "set -e"
+                            "printf control > ordinary"
+                            for dir, file in
+                                [
+                                    ".ssh", ".netrc"
+                                    if linked then
+                                        "keys", "login"
+                                ] do
+                                $"test ! -e %s{dir}/key"
+                                $"if touch %s{dir}/changed; then exit 91; fi"
+                                $"test -c %s{file}"
+                                $"test -z \"$(cat %s{file})\""
+
+                                if not linked || file = "login" then
+                                    $"if mv -f %s{file} moved; then exit 92; fi"
+                        ]
+                        |> String.concat "\n"
+
+                    let! result = run shell h (TestJson.objectValue [ "command", box command ])
+                    Expect.stringEnds (returnedText result) "Exit code: 0" "credential mounts resist replacement"
+                    Expect.equal (File.ReadAllText(home ".ssh/key")) "key" "ssh key unchanged"
+                    Expect.equal (File.ReadAllText(home ".netrc")) "account" "netrc unchanged"
+                    Expect.equal (File.ReadAllText(home "ordinary")) "control" "home remains writable"
+            }
+
+        fileCase "Bubblewrap protects Git config and hooks while ordinary Git operations remain usable"
+        <| fun h ->
+            task {
+                if not (OperatingSystem.IsLinux()) then
+                    skiptest "This integration test requires bubblewrap on Linux."
+
+                Galatea.GitFixture.run h.directory [ "init"; "-q" ]
+                Directory.CreateDirectory(Path.Combine(h.directory, ".git", "hooks")) |> ignore
+                let config = Path.Combine(h.directory, ".git", "config")
+                let original = File.ReadAllText config
+
+                let command =
+                    """set -e
+export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git status --porcelain
+printf first > tracked
+git add tracked
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm first
+git checkout -qb fixture-branch
+printf second >> tracked
+git diff -- tracked
+git -c user.name=Fixture -c user.email=fixture@example.invalid stash push -q
+test "$(cat tracked)" = first
+if printf changed >> .git/config; then exit 91; fi
+printf changed > .git/config.lock
+if mv -f .git/config.lock .git/config; then exit 92; fi
+test -f .git/config.lock
+if touch .git/hooks/pre-commit; then exit 93; fi
+if mv .git moved; then exit 94; fi
+git status --porcelain"""
+
+                let! result =
+                    shellRun h (TestJson.objectValue [ "command", box command ]) CancellationToken.None
+
+                let output = returnedText result.outcome
+                Expect.stringEnds output "Exit code: 0" "repository commands succeed and direct replacements fail"
+                Expect.stringContains output "Read-only file system" "read-only mount"
+                Expect.stringContains output "Device or resource busy" "mountpoint replacement refused"
+                Expect.equal (File.ReadAllText config) original "Git configuration preserved"
+
+                Expect.equal
+                    (File.ReadAllText(Path.Combine(h.directory, ".git", "config.lock")))
+                    "changed"
+                    "sibling lock creation permitted"
+            }
+
         fileCase "Bubblewrap refuses Git links and protects hookless Git directories in main and extra roots"
         <| fun h ->
             task {
@@ -2255,6 +2947,15 @@ let private shellTests =
                     Directory.CreateDirectory git |> ignore
                     do! refuse hooks target
                     do! refuse hooks (Path.Combine(target, "absent"))
+                    do! refuse (Path.Combine(git, "config")) (Path.Combine(target, "absent"))
+
+                let! incomplete = run $"if mkdir %s{quote extraHooks}; then exit 91; fi"
+                Expect.stringEnds (returnedText incomplete) "Exit code: 0" "extra metadata without either entry"
+                Expect.isFalse (Directory.Exists extraHooks) "creation of extra hooks refused"
+
+                File.WriteAllText(Path.Combine(mainGit, "config"), "")
+                Directory.CreateDirectory(extraHooks) |> ignore
+                let missingConfig = Path.Combine(extraGit, "config")
 
                 let! outcome =
                     run (
@@ -2263,8 +2964,8 @@ let private shellTests =
                             [
                                 "set -e"
                                 yield! writeControls "ordinary"
-                                for path in [ mainHooks; extraHooks ] do
-                                    $"if mkdir %s{quote path}; then exit 91; fi"
+                                $"if mkdir %s{quote mainHooks}; then exit 91; fi"
+                                $"if touch %s{quote missingConfig}; then exit 92; fi"
                             ]
                     )
 
@@ -2276,8 +2977,8 @@ let private shellTests =
                 for path in controls do
                     Expect.equal (File.ReadAllText path) "ordinary" "ordinary workspace files remain writable"
 
-                for path in [ mainHooks; extraHooks ] do
-                    Expect.isFalse (Directory.Exists path) "protected directory stays absent"
+                Expect.isFalse (Directory.Exists mainHooks) "protected directory stays absent"
+                Expect.isFalse (File.Exists missingConfig) "protected file stays absent"
             }
 
         fileCase "bubblewrap enforces extra directory access, nested read-only mounts, and Plan attenuation"
@@ -2533,7 +3234,11 @@ let private shellTests =
                             Environment.SetEnvironmentVariable("PATH", h.directory)
                             let actual = Sandbox.require h.sessionDirectory
 
-                            let trusted = Sandbox.requireLinux Sandbox.trustedLinuxExecutable h.sessionDirectory
+                            let trusted =
+                                Sandbox.requireLinux
+                                    Sandbox.trustedLinuxExecutable
+                                    (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
+                                    h.sessionDirectory
 
                             Expect.equal actual trusted "only system candidates considered"
                         finally
@@ -2933,7 +3638,8 @@ let private shellTests =
                         skiptest "This integration test requires bubblewrap on Linux."
 
                     let root = (Directory.GetParent h.directory |> nonNull).FullName
-                    let outside = Path.Combine(root, "outside.txt")
+                    let readOnly = Directory.CreateDirectory(Path.Combine(root, "read-only")).FullName
+                    let outside = Path.Combine(readOnly, "outside.txt")
 
                     let hooks =
                         Directory.CreateDirectory(Path.Combine(h.directory, ".git", "hooks")).FullName
@@ -2953,6 +3659,7 @@ let private shellTests =
                     Directory.CreateSymbolicLink(alias, h.directory) |> ignore
                     File.WriteAllText(outside, "outside")
                     File.WriteAllText(hook, "hook")
+                    File.WriteAllText(Path.Combine(h.directory, ".git", "config"), "")
                     File.WriteAllText(config, "config")
                     let scratch = Directory.CreateTempSubdirectory("bwrap-")
                     let temp = scratch.FullName
@@ -2992,6 +3699,16 @@ let private shellTests =
                             shell.run
                                 { h.context with
                                     directory = Some alias
+                                    settings =
+                                        { h.context.settings with
+                                            extraDirs =
+                                                [
+                                                    {
+                                                        path = readOnly
+                                                        access = WorkspaceAccess.ReadOnly
+                                                    }
+                                                ]
+                                        }
                                 }
                                 (args (TestJson.objectValue [ "command", box (command); "timeout_ms", box (10000) ]))
                                 CancellationToken.None
@@ -3013,9 +3730,10 @@ let private shellTests =
                             output.Split('\n')
                             |> Array.find (fun line -> line.StartsWith("temp:", StringComparison.Ordinal))
 
-                        Expect.isFalse
-                            (Directory.Exists(tempPath.Substring 5))
-                            "the private temporary directory is released"
+                        Expect.equal tempPath "temp:/tmp" "sandbox exposes private /tmp"
+                        let hostTemp = Path.Combine(SessionTemp.root data |> ok, "session", "temp.txt")
+                        Expect.equal (File.ReadAllText hostTemp) "temp" "Session scratch persists on the host"
+                        Expect.isEmpty (scratch.GetFileSystemInfos()) "host TMPDIR receives no per-command directory"
 
                         Expect.equal (File.ReadAllText outside) "outside" "host file stays intact"
                         Expect.equal (File.ReadAllText hook) "hook" "hooks stay intact"
@@ -3213,7 +3931,8 @@ let private propertyTests =
 
         testCase "Plan and child shells reject root fields even when explicitly false"
         <| fun () ->
-            let sandbox = Sandbox.requireLinux Some (Path.GetTempPath()) |> requireOk "sandbox"
+            let sandbox =
+                Sandbox.requireLinux Some "" (Path.GetTempPath()) |> requireOk "sandbox"
 
             for access in [ ShellAccess.ReadOnly; ShellAccess.ChildWorkspace ] do
                 let shell =
@@ -3234,7 +3953,8 @@ let private propertyTests =
         <| fun () ->
             let access = ShellAccess.Workspace NetworkAccess.Offline
 
-            let sandbox = Sandbox.requireLinux Some (Path.GetTempPath()) |> requireOk "fixture"
+            let sandbox =
+                Sandbox.requireLinux Some "" (Path.GetTempPath()) |> requireOk "fixture"
 
             let input =
                 """{"command":"pwd","unsandboxed":true,"background":true,"description":"inspect host"}"""
@@ -3344,7 +4064,7 @@ let private propertyTests =
         testCase "shell background is an optional boolean and controls the inline wait"
         <| fun () ->
             let sandbox =
-                Sandbox.requireLinux Some (Path.GetTempPath()) |> requireOk "fixture sandbox"
+                Sandbox.requireLinux Some "" (Path.GetTempPath()) |> requireOk "fixture sandbox"
 
             let adapter =
                 ShellTool.create
@@ -3870,6 +4590,8 @@ let private webTests =
                         extraDirs = []
                         readOnlyExtraPaths = []
                         protectedPaths = []
+                        deniedPaths = []
+                        projectMemory = None
                         home = h.directory
                     }
 

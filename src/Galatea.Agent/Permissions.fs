@@ -61,8 +61,11 @@ type Scope =
     {
         directory: string option
         sessionDirectory: string
+        projectMemory: string option
         worktreeRoot: string option
         readablePaths: string list
+        /// Outside Bypass, reads require one-time root approval. Children cannot read these paths.
+        deniedPaths: string list
         extraDirs: ExtraDir list
         /// Read-only bindings remain restrictive when unavailable as grants.
         readOnlyExtraPaths: string list
@@ -522,6 +525,25 @@ module Permissions =
     /// Whether a path lies within a directory, after normalization.
     let within directory path = Galatea.HostPaths.within directory path
 
+    let internal requiresReadApproval
+        (deniedPaths: string list)
+        (sessionDirectory: string)
+        (projectMemory: string option)
+        (path: string)
+        : bool =
+        let path = Path.GetFullPath path
+
+        deniedPaths
+        |> List.exists (fun denied ->
+            // An owned directory can reopen a subtree of a denied ancestor, never a denied entry inside it.
+            let owns directory =
+                within directory path
+                && within denied directory
+                && not (within directory denied)
+
+            (ExtraDir.containsPath denied path || Galatea.HostPaths.protects denied path)
+            && not (owns sessionDirectory || Option.exists owns projectMemory))
+
     let private matches restrictive (scope: Scope) opaque parts (subject: Subject) (rule: Rule) =
         toolMatches rule subject
         && match rule.pattern, subject.target with
@@ -553,6 +575,7 @@ module Permissions =
         let readable =
             (Option.exists (under within) scope.directory)
             || under within scope.sessionDirectory
+            || Option.exists (under within) scope.projectMemory
             || List.exists (under within) scope.readablePaths
             || List.exists (fun (extra: ExtraDir) -> under within extra.path) scope.extraDirs
 
@@ -653,6 +676,10 @@ module Permissions =
             Decision.Deny "This extra directory is read-only."
         | PermissionMode.Bypass, _, _ when subject.tool <> BuiltInTool.Todo && subject.tool <> BuiltInTool.ToolSearch ->
             Decision.Allow
+        | _, ToolKind.Read, Target.Path path when
+            requiresReadApproval scope.deniedPaths scope.sessionDirectory scope.projectMemory path
+            ->
+            Decision.Ask
         | _ when subject.tool <> BuiltInTool.AskUser && any true rules.ask -> Decision.Ask
         | _ when allowed rules.allow -> Decision.Allow
         | _ -> modeDefault mode scope subject

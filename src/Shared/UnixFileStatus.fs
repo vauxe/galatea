@@ -370,6 +370,87 @@ module internal UnixFileStatus =
             | 2 -> None
             | error -> raise (IOException($"Cannot open '{relative}': {(Win32Exception error).Message}"))
 
+    [<DllImport("libc", SetLastError = true)>]
+    extern nativeint private fdopendir(int fd)
+
+    [<DllImport("libc", EntryPoint = "fdopendir$INODE64", SetLastError = true)>]
+    extern nativeint private darwinFdOpenDir64(int fd)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private closedir(nativeint dir)
+
+    [<DllImport("libc", EntryPoint = "readdir64", SetLastError = true)>]
+    extern nativeint private linuxReadDir(nativeint dir)
+
+    [<DllImport("libc", EntryPoint = "readdir", SetLastError = true)>]
+    extern nativeint private darwinReadDir(nativeint dir)
+
+    [<DllImport("libc", EntryPoint = "readdir$INODE64", SetLastError = true)>]
+    extern nativeint private darwinReadDir64(nativeint dir)
+
+    let existsName parent relative predicate =
+        let failure (code: int) =
+            IOException($"Cannot enumerate '%s{relative}': %s{(Win32Exception code).Message}")
+
+        use handle =
+            tryOpenAt parent "." relative
+            |> Option.defaultWith (fun () -> raise (failure 2))
+
+        let openDirectory =
+            if
+                OperatingSystem.IsMacOS()
+                && RuntimeInformation.ProcessArchitecture = Architecture.X64
+            then
+                darwinFdOpenDir64
+            else
+                fdopendir
+
+        let dir = withDescriptor handle openDirectory
+
+        if dir = 0n then
+            raise (failure (Marshal.GetLastPInvokeError()))
+
+        handle.SetHandleAsInvalid()
+
+        try
+            // The d_name offset in Linux dirent64 is 19 and in Darwin dirent64 it is 21.
+            let next, offset =
+                if OperatingSystem.IsLinux() then
+                    linuxReadDir, 19
+                elif RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
+                    darwinReadDir, 21
+                else
+                    darwinReadDir64, 21
+
+            let mutable reading = true
+            let mutable found = false
+
+            while reading && not found do
+                let row = next dir
+
+                if row = 0n then
+                    let code = Marshal.GetLastPInvokeError()
+
+                    if code <> 0 then
+                        raise (failure code)
+
+                    reading <- false
+                else
+                    let name = Marshal.PtrToStringUTF8(row + nativeint offset) |> nonNull
+
+                    if name <> "." && name <> ".." then
+                        found <- predicate name
+
+            found
+        finally
+            closedir dir |> ignore
+
+    let eachName parent relative action =
+        existsName parent relative (fun name ->
+            action name
+            false)
+        |> ignore
+
     let failIo operation (code: int) =
         let error = Win32Exception code
         let message = $"Cannot {operation}: {error.Message}"
@@ -384,6 +465,13 @@ module internal UnixFileStatus =
             failIo "open file" (Marshal.GetLastPInvokeError())
 
         fd
+
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private fchmod(int fd, uint32 mode)
+
+    let restoreOwnerPermissions fd =
+        if fchmod (fd, 0o700u) <> 0 then
+            failIo "restore directory owner permissions" (Marshal.GetLastPInvokeError())
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private fsync(int fd)

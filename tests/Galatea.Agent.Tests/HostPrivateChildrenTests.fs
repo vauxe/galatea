@@ -291,6 +291,7 @@ let privateChildTests =
             <| fun () ->
                 task {
                     let parentRequests = ConcurrentQueue<ModelRequest>()
+                    let ended = ConcurrentQueue<SessionId>()
                     let worker = FakeModel()
                     let parentModel = commandModel parentRequests.Enqueue
 
@@ -298,6 +299,7 @@ let privateChildTests =
                         fixture (fun c ->
                             { c with
                                 model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
+                                onSessionEnded = ended.Enqueue
                             })
 
                     let parent = createdIn f (settings PermissionMode.Bypass)
@@ -404,6 +406,7 @@ let privateChildTests =
 
                         Expect.equal reports [ "first report"; "second report" ] "both reports delivered once"
                         Expect.equal (f.store.Session child.id).Value.closed (not keepOpen) "close after draining queue"
+                        Expect.equal (List.ofSeq ended) (if keepOpen then [] else [ child.id ]) "auto-close cleanup"
                     finally
                         first.TrySetResult() |> ignore
                         second.TrySetResult() |> ignore

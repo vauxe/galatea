@@ -56,6 +56,22 @@ type Host
     let now () = config.clock ()
     let publish event = config.publish event
 
+    let runSessionHook hook id =
+        try
+            hook id
+        // boundary: A failed hook cannot undo the committed Session transition.
+        with failure ->
+            publish (Event.SessionFault(id, $"Session lifecycle hook failed: {failure.Message}"))
+
+    let trackSessionEnd id =
+        // Snapshot under the admission gate before tracking this continuation, so it cannot wait for itself.
+        let drained = Task.WhenAll(runtime.PendingWorkSnapshot [ id ])
+
+        let ended =
+            drained.ContinueWith((fun _ -> runSessionHook config.onSessionEnded id), TaskScheduler.Default)
+
+        runtime.Track(id, ended)
+
     let append id body =
         runtime.Run(fun () ->
             if store.IsOpen id then
@@ -925,7 +941,7 @@ type Host
 
                     return false
                 | Ok summary ->
-                    let appended =
+                    let appended, noUnfinishedTasks =
                         runtime.Run(fun () ->
                             if store.IsOpen current.id then
                                 cancellation.ThrowIfCancellationRequested()
@@ -936,9 +952,12 @@ type Host
                                 if not appended.IsEmpty then
                                     runtime.ClearContext current.id
 
-                                appended
+                                appended, store.UnfinishedTasks current.id |> List.isEmpty
                             else
-                                [])
+                                [], false)
+
+                    if not appended.IsEmpty && noUnfinishedTasks then
+                        runSessionHook config.onSessionCompacted current.id
 
                     for message in appended do
                         publish (Event.MessageAppended message)
@@ -2067,6 +2086,7 @@ type Host
 
                             if not closed.IsEmpty then
                                 store.CloseSessions(closed, now ())
+                                List.iter trackSessionEnd closed
 
                             let seal = defaultArg seal (this.SealStopped true)
                             let seals = active |> List.map (fun s -> s.id, seal s.id)
@@ -2168,7 +2188,11 @@ type Host
                                         runtime.ClearClosed deleted
                                         deleted)
 
-                                if Result.isOk committed then
+                                match committed with
+                                | Error _ -> ()
+                                | Ok deleted ->
+                                    List.iter (runSessionHook config.onSessionEnded) deleted
+
                                     try
                                         store.ReclaimDeletedDirectories()
                                     // boundary: Deletion is committed and startup can retry directory reclamation.
@@ -2242,6 +2266,7 @@ type Host
                                 runtime.BeginLifecycle(id :: closed, SessionLifecycle.Rewinding finished.Task)
 
                                 for session in closed do
+                                    attempt (fun () -> trackSessionEnd session)
                                     attempt (fun () -> (this.SealStopped true) session |> ignore)
 
                                 attempt (fun () -> runtime.ClearSessionProgress id)

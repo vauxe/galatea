@@ -171,10 +171,12 @@ module internal Composition =
                                             directory = binding.directory
                                             sessionDirectory = ""
                                             worktreeRoot = None
+                                            projectMemory = None
                                             readablePaths = []
                                             extraDirs = []
                                             readOnlyExtraPaths = []
                                             protectedPaths = []
+                                            deniedPaths = []
                                             home = ""
                                         }
 

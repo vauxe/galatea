@@ -294,6 +294,9 @@ type HostConfig =
         worktrees: WorktreeHooks
         instructions: InstructionKey -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
+        /// Runs after close drains the Session's workers and again after deletion. Must be idempotent.
+        onSessionEnded: SessionId -> unit
+        onSessionCompacted: SessionId -> unit
         permissionScope: Session -> Scope -> CancellationToken -> Task<Result<Scope, string>>
         allowUnsandboxed: unit -> bool
         rules: unit -> Rules
@@ -383,6 +386,8 @@ module HostConfig =
                 }
             instructions = fun _ -> ""
             stop = fun _ _ _ -> Task.FromResult(Ok())
+            onSessionEnded = ignore
+            onSessionCompacted = ignore
             permissionScope = fun _ scope _ -> Task.FromResult(Ok scope)
             resolveBindModel =
                 fun s request ->
