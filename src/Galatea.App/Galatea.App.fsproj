@@ -9,6 +9,7 @@
     <StripSymbols>true</StripSymbols>
     <InvariantGlobalization>false</InvariantGlobalization>
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <OptimizationPreference>Size</OptimizationPreference>
     <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
     <EventSourceSupport>false</EventSourceSupport>
     <DebuggerSupport>false</DebuggerSupport>
