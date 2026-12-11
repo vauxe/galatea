@@ -16,6 +16,14 @@ open Galatea.Tui.SetupWizard
 
 let private initial = SettingsFixtures.unconfigured
 
+let private withConfig change (snapshot: SettingsSnapshot) =
+    { snapshot with
+        config = change snapshot.config
+    }
+
+let private withProviders providers =
+    withConfig (fun config -> { config with providers = providers })
+
 let private choose preset =
     Msg.SelectProvider(ProviderChoice.Preset preset)
 
@@ -97,6 +105,13 @@ let private attachWizard (wizard: WizardScenario) (snapshot: ClientSnapshot) =
     }
     |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
+let private setupClient preferences (wizard: WizardScenario) =
+    { ClientState.create "" "setup" with
+        preferences = preferences
+        companionPacks = wizard.packs
+    }
+    |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
+
 let private stepIndex (wizard: WizardScenario) = SetupWizard.stepNumber wizard.model
 
 let private focusTransition message (previous: WizardScenario option) (next: WizardScenario) =
@@ -155,18 +170,16 @@ let private step message wizard =
     let next, _, _ = advanceWizard message wizard
     next
 
+let private withCompanion options (preferences: ClientPreferences) =
+    { preferences with companion = options }
+
+let private companionSaved id preferences options =
+    Msg.CompanionSaved(id, Ok(withCompanion options preferences))
+
 let private skipCharacter wizard =
     match advanceWizard Msg.SkipCharacter wizard with
     | saving, [ Effect.SaveCompanion(id, _, options) ], Continue ->
-        step
-            (Msg.CompanionSaved(
-                id,
-                Ok
-                    { wizard.preferences with
-                        companion = options
-                    }
-            ))
-            saving
+        step (companionSaved id wizard.preferences options) saving
     | _ -> failtest "Expected a text-only preference save"
 
 let private enter baseline =
@@ -233,15 +246,7 @@ let private send message =
 let private skipInClient state =
     match update (ClientEvent.Setup Msg.SkipCharacter) state with
     | saving, [ ClientEffect.Setup(Effect.SaveCompanion(id, _, options)) ] ->
-        send
-            (Msg.CompanionSaved(
-                id,
-                Ok
-                    { state.preferences with
-                        companion = options
-                    }
-            ))
-            saving
+        send (companionSaved id state.preferences options) saving
     | _ -> failtest "Expected a text-only preference save"
 
 let private modelSaved state =
@@ -287,31 +292,42 @@ let private fixtureServices baseline : Services =
         companionPacks = fun () -> [], []
         install = fun _ _ _ -> failtest "Unexpected download"
         save = fun _ _ _ -> Task.FromResult(Ok SettingsFixtures.defaults)
-        saveCompanion =
-            fun _ options ->
-                Task.FromResult(
-                    Ok
-                        { ClientPreferences.defaults with
-                            companion = options
-                        }
-                )
+        saveCompanion = fun _ options -> Task.FromResult(Ok(withCompanion options ClientPreferences.defaults))
     }
 
 let private unexpectedCopy _ _ = failtest "Unexpected copy"
 
-let private immediateWorker services copy track lifetime =
-    let writer = new ClientPreferences.Writer()
+let private unexpectedTerminalCopy _ = unexpectedCopy
 
-    SetupWizardRunner.Worker(
-        services,
-        (fun action _ -> task { action () }),
-        (fun _ -> false),
-        copy,
-        track,
-        lifetime,
-        writer
-    ),
-    writer
+let private tcs () =
+    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+let private resultTcs<'T> () =
+    TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+let private runWorker services post tryPost copy track lifetime =
+    let writer = new ClientPreferences.Writer()
+    SetupWizardRunner.Worker(services, post, tryPost, copy, track, lifetime, writer), writer
+
+let private postImmediately action _ = task { action () }
+
+let private immediateWorker services copy track lifetime =
+    runWorker services postImmediately (fun _ -> false) copy track lifetime
+
+let private runEffects services effects =
+    task {
+        let replies = ResizeArray<Msg>()
+        let tasks = ResizeArray<Task>()
+
+        let worker, _ =
+            immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
+
+        for effect in effects do
+            worker.Run(effect, replies.Add)
+
+        do! Task.WhenAll tasks
+        return Seq.exactlyOne replies
+    }
 
 let private waitFor (device: TestTerminalDevice) text (cancellation: CancellationToken) =
     task {
@@ -323,6 +339,56 @@ let private waitFor (device: TestTerminalDevice) text (cancellation: Cancellatio
 
             do! Task.Delay(15, cancellation)
     }
+
+let private pushWait (device: TestTerminalDevice) wait input expected =
+    device.Push input
+    wait expected
+
+let private enterProviderStep device wait expected =
+    task {
+        do! wait "Download 8 companions"
+        return! pushWait device wait "\t\r" expected
+    }
+
+let private clickLabel (device: TestTerminalDevice) (label: string) =
+    let lines = device.Text.Split '\n'
+    let y = lines |> Array.findIndex (fun line -> line.Contains label)
+    let x = lines[y].IndexOf(label, StringComparison.Ordinal) + 2
+    sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x (y + 1) x (y + 1)
+
+let private startTerminalClient
+    (terminal: TerminalTestFixture.TestPresentation)
+    copy
+    path
+    (peer: ClientConnectionFixture)
+    token
+    services
+    launch
+    =
+    let owner =
+        ClientRuntime.ClientRun(
+            terminal.Device,
+            copy,
+            path,
+            "",
+            "draft",
+            peer.Connection,
+            token,
+            AvatarView.create,
+            setupServices = services,
+            ?setupLaunch = launch,
+            frameCommitted = terminal.CommitFrame
+        )
+
+    owner, owner.Run(terminal.Attach, Seq.empty)
+
+let private runTerminalJourney (stop: CancellationTokenSource) (running: Task) beforeStop exercise =
+    Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
+        task {
+            beforeStop ()
+            stop.Cancel()
+            do! running
+        })
 
 /// Runs a terminal journey in the attached client with setup forced open, as `galatea setup` launches it.
 /// The fixture host answers the launch settings read from `services.settings`.
@@ -344,25 +410,11 @@ let private interactWith
             use peer = new ClientConnectionFixture()
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
 
-            let owner =
-                ClientRuntime.ClientRun(
-                    terminal.Device,
-                    (fun ui ->
-                        ClientClipboard.copyText
-                            (TerminalCapabilities.environment terminal.Device None)
-                            ui.ClipboardWriter),
-                    Some path,
-                    "",
-                    "draft",
-                    peer.Connection,
-                    stop.Token,
-                    AvatarView.create,
-                    setupServices = services,
-                    setupLaunch = SetupLaunch.Always,
-                    frameCommitted = terminal.CommitFrame
-                )
+            let copy (ui: UiApp) =
+                ClientClipboard.copyText (TerminalCapabilities.environment terminal.Device None) ui.ClipboardWriter
 
-            let running = owner.Run(terminal.Attach, Seq.empty)
+            let owner, running =
+                startTerminalClient terminal copy (Some path) peer stop.Token services (Some SetupLaunch.Always)
 
             let exercise () =
                 task {
@@ -385,12 +437,7 @@ let private interactWith
                         failtestf "The wizard stayed open after the journey. Screen:\n%s" device.Text
                 }
 
-            do!
-                Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
-                    task {
-                        stop.Cancel()
-                        do! running
-                    })
+            do! runTerminalJourney stop running ignore exercise
 
             return owner.State.director.setupCompletedAt.IsSome
         })
@@ -441,16 +488,12 @@ let private runOpenAiStep4Terminal models selected journey =
         let! _ =
             interactWith device terminal services ClientPreferences.defaults (fun device token ->
                 task {
-                    do! terminal.WaitFor("Download 8 companions", token)
-                    device.Push "\t\r"
-                    do! terminal.WaitFor("❯ Anthropic", token)
+                    let wait text = terminal.WaitFor(text, token)
+                    do! enterProviderStep device wait "❯ Anthropic"
                     let openAiIndex = List.findIndex ((=) ProviderPresets.openAi) ProviderPresets.all
-                    device.Push(String.replicate openAiIndex "\u001b[B")
-                    do! terminal.WaitFor("❯ OpenAI", token)
-                    device.Push "\r"
-                    do! terminal.WaitFor("Paste API key", token)
-                    device.Push "fixture\r"
-                    do! terminal.WaitFor("❯ " + selected, token)
+                    do! pushWait device wait (String.replicate openAiIndex "\u001b[B") "❯ OpenAI"
+                    do! pushWait device wait "\r" "Paste API key"
+                    do! pushWait device wait "fixture\r" ("❯ " + selected)
                     let! _ = waitFocus terminal token "setup:ModelId"
                     return! journey device terminal token
                 })
@@ -546,16 +589,7 @@ let private pickCompanion (pack: CompanionPack) snapshot message =
     let wall = step (Msg.PacksDiscovered(start.packScan.Value, packs, [])) start
 
     match advanceWizard message wall with
-    | pending, [ Effect.SaveCompanion(id, _, options) ], _ ->
-        step
-            (Msg.CompanionSaved(
-                id,
-                Ok
-                    { start.preferences with
-                        companion = options
-                    }
-            ))
-            pending
+    | pending, [ Effect.SaveCompanion(id, _, options) ], _ -> step (companionSaved id start.preferences options) pending
     | _ -> failtest "expected a saved character selection"
 
 /// Reaches the provider step with automatic companion matching, as after a saved text-only choice.
@@ -762,11 +796,7 @@ let private unitTests =
                     None
 
             let snapshot =
-                { initial with
-                    config =
-                        { initial.config with
-                            providers = Some(Map.ofList [ "openai", existing ])
-                        }
+                { (initial |> withProviders (Some(Map.ofList [ "openai", existing ]))) with
                     provider_readiness =
                         Map.ofList
                             [
@@ -864,11 +894,7 @@ let private unitTests =
                         SettingsFixtures.changeProvider original None None (Some env) (Some file) None
 
                     let baseline =
-                        { initial with
-                            config =
-                                { initial.config with
-                                    providers = Some(Map.ofList [ "openai", dto ])
-                                }
+                        { (initial |> withProviders (Some(Map.ofList [ "openai", dto ]))) with
                             provider_readiness =
                                 Map.ofList
                                     [
@@ -1002,13 +1028,7 @@ let private unitTests =
                     (Some(Some path))
                     None
 
-            let referenced =
-                { latest with
-                    config =
-                        { latest.config with
-                            providers = Some(Map.ofList [ "other", provider ])
-                        }
-                }
+            let referenced = latest |> withProviders (Some(Map.ofList [ "other", provider ]))
 
             Expect.isFalse
                 (discardPendingKey path (SaveFailure.Conflict(Ok referenced)))
@@ -1071,12 +1091,10 @@ let private unitTests =
                     None
                 ] do
                 let latest =
-                    { original with
+                    let providers = replacement |> Option.map (fun dto -> Map.ofList [ "openai", dto ])
+
+                    { (original |> withProviders providers) with
                         version = "changed"
-                        config =
-                            { original.config with
-                                providers = replacement |> Option.map (fun dto -> Map.ofList [ "openai", dto ])
-                            }
                     }
 
                 let reviewed =
@@ -1214,13 +1232,7 @@ let private unitTests =
 
             let provider = ProviderDto.ChatGpt(Some path)
 
-            let baseline =
-                { initial with
-                    config =
-                        { initial.config with
-                            providers = Some(Map.ofList [ "team", provider ])
-                        }
-                }
+            let baseline = initial |> withProviders (Some(Map.ofList [ "team", provider ]))
 
             let custom =
                 enter baseline |> step (Msg.SelectProvider(ProviderChoice.Existing "team"))
@@ -1264,13 +1276,7 @@ let private unitTests =
                 |> Map.add "shared" dto
                 |> Map.add "implicit" (ProviderDto.ChatGpt None)
 
-            let baseline =
-                { SettingsFixtures.defaults with
-                    config =
-                        { SettingsFixtures.defaults.config with
-                            providers = Some providers
-                        }
-                }
+            let baseline = SettingsFixtures.defaults |> withProviders (Some providers)
 
             let session = ClientTestFixture.Panel.initial ()
 
@@ -1333,12 +1339,8 @@ let private unitTests =
                     Expect.equal updated["chatgpt"] dto "custom registration persisted"
 
                     id,
-                    { baseline with
+                    { (baseline |> withProviders (Some updated)) with
                         version = "accepted"
-                        config =
-                            { baseline.config with
-                                providers = Some updated
-                            }
                     }
                 | other -> failtestf "Expected only a provider update, got %O" other
 
@@ -1669,12 +1671,7 @@ let private unitTests =
                     | [ Effect.SaveCompanion(id, _, options) ] -> id, options
                     | _ -> failtest "Expected preference save"
 
-                let prefs =
-                    { ClientPreferences.defaults with
-                        companion = options
-                    }
-
-                let next = step (Msg.CompanionSaved(id, Ok prefs)) selected
+                let next = step (companionSaved id ClientPreferences.defaults options) selected
                 let id = release |> Option.map _.Id
 
                 let expected =
@@ -2178,12 +2175,7 @@ let private unitTests =
                     None
 
             let settings =
-                { initial with
-                    config =
-                        { initial.config with
-                            providers = Some(Map.ofList [ "work", dto; "my-qwen", dto ])
-                        }
-                }
+                initial |> withProviders (Some(Map.ofList [ "work", dto; "my-qwen", dto ]))
 
             let mutable wizard = pickCharacter (fixture.Load()) settings 6
 
@@ -2262,12 +2254,7 @@ let private unitTests =
             let back = step Msg.Back credential
 
             for current in [ credential; model; back ] do
-                let client =
-                    { ClientState.create "" "setup" with
-                        companionPacks = current.data.packs
-                        preferences = grok.preferences
-                    }
-                    |> PanelRouter.openPanel (PanelPage.Setup current.model)
+                let client = setupClient grok.preferences current
 
                 let applied, _ = update (ClientEvent.Setup saved) client
                 Expect.equal applied.preferences confirmed "confirmed preferences reach the workspace"
@@ -2276,12 +2263,7 @@ let private unitTests =
 
             let saving, id, _ = save model
 
-            let launching =
-                { ClientState.create "" "setup" with
-                    companionPacks = saving.data.packs
-                    preferences = grok.preferences
-                }
-                |> PanelRouter.openPanel (PanelPage.Setup saving.model)
+            let launching = setupClient grok.preferences saving
 
             let launched, _ =
                 update (ClientEvent.Setup(Msg.Saved(id, Ok SettingsFixtures.defaults, None))) launching
@@ -2371,13 +2353,7 @@ let private unitTests =
                             None
                     ]
 
-            let settings =
-                { initial with
-                    config =
-                        { initial.config with
-                            providers = Some saved
-                        }
-                }
+            let settings = initial |> withProviders (Some saved)
 
             let auto = pickCharacter (fixture.Load()) settings 4
 
@@ -3419,11 +3395,7 @@ let private unitTests =
                 }
 
             let baseline =
-                { config with
-                    config =
-                        { config.config with
-                            model = Some model
-                        }
+                { (config |> withConfig (fun config -> { config with model = Some model })) with
                     provider_models = Map.ofList [ model.provider, [ model.model ] ]
                 }
 
@@ -3445,13 +3417,7 @@ let private unitTests =
                 let provider =
                     SettingsFixtures.provider ProviderKind.Anthropic (Some url) keyEnv keyFile None
 
-                let baseline =
-                    { initial with
-                        config =
-                            { initial.config with
-                                providers = Some(Map.ofList [ "team", provider ])
-                            }
-                    }
+                let baseline = initial |> withProviders (Some(Map.ofList [ "team", provider ]))
 
                 let wizard =
                     startScenario ClientPreferences.defaults (Some baseline)
@@ -3470,13 +3436,7 @@ let private unitTests =
             let provider =
                 SettingsFixtures.provider ProviderKind.Anthropic None None (Some "/private/old.key") None
 
-            let baseline =
-                { initial with
-                    config =
-                        { initial.config with
-                            providers = Some(Map.ofList [ "anthropic", provider ])
-                        }
-                }
+            let baseline = initial |> withProviders (Some(Map.ofList [ "anthropic", provider ]))
 
             let old = SettingsFixtures.availableModel "private" "Old" (Some [ "old" ]) None
 
@@ -3532,12 +3492,7 @@ let private unitTests =
                     None
 
             let saved =
-                { baseline with
-                    config =
-                        { baseline.config with
-                            providers = Some(Map.ofList [ "anthropic", savedProvider ])
-                        }
-                }
+                baseline |> withProviders (Some(Map.ofList [ "anthropic", savedProvider ]))
 
             let committed, effects =
                 attachWizard saving loaded
@@ -3555,17 +3510,7 @@ let private unitTests =
                 let refreshed, _ =
                     update
                         (ClientEvent.Received(
-                            ServerFrame.Reply(
-                                projectReadId,
-                                HostReply.Settings(
-                                    { saved with
-                                        config =
-                                            { saved.config with
-                                                providers = providers
-                                            }
-                                    }
-                                )
-                            )
+                            ServerFrame.Reply(projectReadId, HostReply.Settings(saved |> withProviders providers))
                         ))
                         committed
 
@@ -3690,13 +3635,7 @@ let private unitTests =
                         (Some None)
                         None
 
-                let settings =
-                    { initial with
-                        config =
-                            { initial.config with
-                                providers = Some(Map.ofList [ providerName, dto ])
-                            }
-                    }
+                let settings = initial |> withProviders (Some(Map.ofList [ providerName, dto ]))
 
                 let wizard = pickCharacter pack settings index
 
@@ -3733,13 +3672,7 @@ let private unitTests =
 
                 let name = "team-gemini"
 
-                let settings =
-                    { initial with
-                        config =
-                            { initial.config with
-                                providers = Some(Map.ofList [ name, dto ])
-                            }
-                    }
+                let settings = initial |> withProviders (Some(Map.ofList [ name, dto ]))
 
                 let wizard = pickCharacter pack settings 2
                 Expect.equal wizard.providers.choice (ProviderChoice.Existing name) "tile reuses the proxy"
@@ -3956,11 +3889,7 @@ let private unitTests =
                 | Companion { activity = Downloading job } -> job
                 | _ -> failtest "Expected transfer"
 
-            let state =
-                { ClientState.create "" "setup" with
-                    companionPacks = wizard.data.packs
-                }
-                |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
+            let state = setupClient ClientPreferences.defaults wizard
 
             let id, (spec, _) = Map.minKeyValue job.active
             let pack = { fixture.Load() with Id = spec.Id }
@@ -4189,14 +4118,9 @@ let private unitTests =
                         browserOpened = false
                     }
 
-                let pending =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                let capacity =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                let delivered =
-                    TaskCompletionSource<Msg>(TaskCreationOptions.RunContinuationsAsynchronously)
+                let pending = tcs ()
+                let capacity = tcs ()
+                let delivered = resultTcs<Msg>()
 
                 let tasks = Collections.Concurrent.ConcurrentBag<Task>()
 
@@ -4219,18 +4143,8 @@ let private unitTests =
                         action ()
                     }
 
-                let preferenceWriter = new ClientPreferences.Writer()
-
-                let worker =
-                    SetupWizardRunner.Worker(
-                        services,
-                        post,
-                        (fun _ -> false),
-                        (fun _ _ -> failtest "Unexpected copy"),
-                        tasks.Add,
-                        timeout.Token,
-                        preferenceWriter
-                    )
+                let worker, _ =
+                    runWorker services post (fun _ -> false) unexpectedCopy tasks.Add timeout.Token
 
                 let id = Guid.NewGuid()
                 worker.Run(Effect.Login(id, None, false, []), (fun msg -> delivered.TrySetResult(msg) |> ignore))
@@ -4291,12 +4205,6 @@ let private unitTests =
                                     chatGptLogin = fun _ _ -> SetupCommand.loginWith login ignore directory config
                                 }
 
-                            let replies = ResizeArray<Msg>()
-                            let tasks = ResizeArray<Task>()
-
-                            let worker, _ =
-                                immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
-
                             let checking =
                                 enter initial |> step (choose ProviderPresets.chatGpt) |> step Msg.Advance
 
@@ -4307,9 +4215,8 @@ let private unitTests =
                                 | _ -> failtest "Expected registration check"
 
                             let signing, work, _ = advanceWizard Msg.Advance credential
-                            List.iter (fun effect -> worker.Run(effect, replies.Add)) work
-                            do! Task.WhenAll tasks
-                            let settled = step (Seq.exactlyOne replies) (step Msg.CancelLogin signing)
+                            let! reply = runEffects services work
+                            let settled = step reply (step Msg.CancelLogin signing)
 
                             Expect.equal settled.error (Some expectedError) "sidecar error reaches Step 3"
 
@@ -4329,15 +4236,8 @@ let private unitTests =
                         discardKey = fun _ -> Error "Permission denied."
                     }
 
-                let replies = ResizeArray<Msg>()
-                let tasks = ResizeArray<Task>()
-
-                let worker, _ =
-                    immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
-
-                worker.Run(Effect.Save(id, version, sections, Some path), replies.Add)
-                do! Task.WhenAll tasks
-                let settled = step (Seq.exactlyOne replies) pending
+                let! reply = runEffects services [ Effect.Save(id, version, sections, Some path) ]
+                let settled = step reply pending
 
                 for part in [ path; "Refused."; "Permission denied." ] do
                     Expect.stringContains settled.error.Value part "refusal and cleanup details reach the card"
@@ -4421,14 +4321,9 @@ let private unitTests =
                     use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                     use lifetime = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token)
 
-                    let firstStarted =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let releaseFirst =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let secondStarted =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                    let firstStarted = tcs ()
+                    let releaseFirst = tcs ()
+                    let secondStarted = tcs ()
 
                     let writes = Collections.Concurrent.ConcurrentQueue<string>()
                     let tasks = ResizeArray<Task>()
@@ -4515,11 +4410,7 @@ let private unitTests =
                 withError.feedback
                 "active problem"
 
-            let client =
-                { ClientState.create "" "setup" with
-                    companionPacks = original.data.packs
-                }
-                |> PanelRouter.openPanel (PanelPage.Setup original.model)
+            let client = setupClient ClientPreferences.defaults original
 
             let copying, effects =
                 update (ClientEvent.Setup(Msg.CopyFrameText "selected")) client
@@ -4569,11 +4460,8 @@ let private unitTests =
                             Mode = CompanionMode.Character "qwen"
                         }
 
-                    let started =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let release =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                    let started = tcs ()
+                    let release = tcs ()
 
                     let services =
                         { services with
@@ -4613,11 +4501,8 @@ let private unitTests =
             task {
                 use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
 
-                let started =
-                    TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                let resume =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                let started = resultTcs<CancellationToken>()
+                let resume = tcs ()
 
                 let first = List.head CompanionReleaseCatalog.all
 
@@ -4652,20 +4537,18 @@ let private unitTests =
                 let replies = Collections.Concurrent.ConcurrentQueue<Msg>()
                 let mutable attempts = 0
 
-                let preferenceWriter = new ClientPreferences.Writer()
+                let rejectProgress _ =
+                    Interlocked.Increment(&attempts) |> ignore
+                    false
 
-                let worker =
-                    SetupWizardRunner.Worker(
-                        services,
-                        (fun action _ -> task { action () }),
-                        (fun _ ->
-                            Interlocked.Increment(&attempts) |> ignore
-                            false),
-                        (fun _ _ -> failtest "unexpected copy"),
-                        tasks.Add,
-                        timeout.Token,
-                        preferenceWriter
-                    )
+                let worker, _ =
+                    runWorker
+                        services
+                        postImmediately
+                        rejectProgress
+                        (fun _ _ -> failtest "unexpected copy")
+                        tasks.Add
+                        timeout.Token
 
                 let id = Guid.NewGuid()
                 worker.Run(Effect.Download(id, first), replies.Enqueue)
@@ -4717,15 +4600,8 @@ let private unitTests =
                             companionPacks = fun () -> packs, [ issue ]
                         }
 
-                    let tasks = ResizeArray<Task>()
-                    let replies = ResizeArray<Msg>()
-
-                    let worker, _ =
-                        immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
-
-                    worker.Run(Effect.DiscoverPacks start.packScan.Value, replies.Add)
-                    do! Task.WhenAll tasks
-                    let next = step (Seq.exactlyOne replies) start
+                    let! reply = runEffects services [ Effect.DiscoverPacks start.packScan.Value ]
+                    let next = step reply start
                     Expect.equal next.packDiagnostics [ issue ] "scan details survive discovery"
                     Expect.stringContains (wizardScreen 120 36 next) issue "both Step 1 layouts show the warning"
             }
@@ -4883,16 +4759,7 @@ let private unitTests =
 
                 match advanceWizard (Msg.DownloadFinished(id, Ok { pack with Id = "gpt" })) downloading with
                 | saving, [ Effect.SaveCompanion(id, _, options) ], _ ->
-                    let provider =
-                        step
-                            (Msg.CompanionSaved(
-                                id,
-                                Ok
-                                    { start.preferences with
-                                        companion = options
-                                    }
-                            ))
-                            saving
+                    let provider = step (companionSaved id start.preferences options) saving
 
                     Expect.equal
                         provider.providers.choice
@@ -5474,7 +5341,7 @@ let private terminalTests =
                 use peer = new ClientConnectionFixture()
                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                 let terminal = TerminalTestFixture.TestPresentation(120, 36)
-                let scan = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                let scan = tcs ()
 
                 let services =
                     { fixtureServices initial with
@@ -5484,22 +5351,15 @@ let private terminalTests =
                                 [ pack ], []
                     }
 
-                let owner =
-                    ClientRuntime.ClientRun(
-                        terminal.Device,
-                        (fun _ _ _ -> failtest "Unexpected copy"),
-                        None,
-                        "",
-                        "draft",
-                        peer.Connection,
-                        stop.Token,
-                        AvatarView.create,
-                        setupServices = services,
-                        setupLaunch = SetupLaunch.WhenUnconfigured,
-                        frameCommitted = terminal.CommitFrame
-                    )
-
-                let running = owner.Run(terminal.Attach, Seq.empty)
+                let owner, running =
+                    startTerminalClient
+                        terminal
+                        unexpectedTerminalCopy
+                        None
+                        peer
+                        stop.Token
+                        services
+                        (Some SetupLaunch.WhenUnconfigured)
 
                 let! settings = peer.ReadRequest(stop.Token)
 
@@ -5557,12 +5417,7 @@ let private terminalTests =
                         do! terminal.WaitForNoBounds(display, stop.Token)
                     }
 
-                do!
-                    Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
-                        task {
-                            stop.Cancel()
-                            do! running
-                        })
+                do! runTerminalJourney stop running ignore exercise
             }
 
         testCaseTask "Attached /setup drag and double-click copies follow an in-flight main-client copy"
@@ -5574,47 +5429,32 @@ let private terminalTests =
 
                 let copied = Collections.Concurrent.ConcurrentQueue<string>()
 
-                let mainStarted =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                let mainStarted = tcs ()
+                let releaseMain = tcs ()
+                let wizardStarted = tcs ()
 
-                let releaseMain =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                let copy _ text (token: CancellationToken) =
+                    task {
+                        if text = "main" then
+                            mainStarted.SetResult()
+                            do! releaseMain.Task.WaitAsync(token)
+                        else
+                            wizardStarted.TrySetResult() |> ignore
 
-                let wizardStarted =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                        copied.Enqueue text
 
-                let owner =
-                    ClientRuntime.ClientRun(
-                        terminal.Device,
-                        (fun _ text token ->
-                            task {
-                                if text = "main" then
-                                    mainStarted.SetResult()
-                                    do! releaseMain.Task.WaitAsync(token)
+                        return
+                            Ok(
+                                if text = "Art" then
+                                    ClipboardDelivery.Terminal
                                 else
-                                    wizardStarted.TrySetResult() |> ignore
+                                    ClipboardDelivery.Native
+                            )
+                    }
 
-                                copied.Enqueue text
+                let owner, running =
+                    startTerminalClient terminal copy None peer stop.Token (fixtureServices initial) None
 
-                                return
-                                    Ok(
-                                        if text = "Art" then
-                                            ClipboardDelivery.Terminal
-                                        else
-                                            ClipboardDelivery.Native
-                                    )
-                            }),
-                        None,
-                        "",
-                        "draft",
-                        peer.Connection,
-                        stop.Token,
-                        AvatarView.create,
-                        setupServices = fixtureServices initial,
-                        frameCommitted = terminal.CommitFrame
-                    )
-
-                let running = owner.Run(terminal.Attach, Seq.empty)
                 terminal.App.Value.Post(fun () -> owner.Act(ClientAction.Copy "main"))
 
                 let exercise () =
@@ -5670,12 +5510,7 @@ let private terminalTests =
                             "the receipt appears in the wizard"
                     }
 
-                do!
-                    Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
-                        task {
-                            stop.Cancel()
-                            do! running
-                        })
+                do! runTerminalJourney stop running ignore exercise
             }
 
         testCaseTask "Closing setup during a pin save preserves the next workspace display edit"
@@ -5685,11 +5520,8 @@ let private terminalTests =
                 use peer = new ClientConnectionFixture()
                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
 
-                let release =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                let started =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                let release = tcs ()
+                let started = tcs ()
 
                 let path = Path.Combine(fixture.Root, "tui.json")
                 let terminal = TerminalTestFixture.TestPresentation(120, 36)
@@ -5710,21 +5542,9 @@ let private terminalTests =
                                 }
                     }
 
-                let owner =
-                    ClientRuntime.ClientRun(
-                        terminal.Device,
-                        (fun _ _ _ -> failtest "Unexpected copy"),
-                        Some path,
-                        "",
-                        "draft",
-                        peer.Connection,
-                        stop.Token,
-                        AvatarView.create,
-                        setupServices = services,
-                        frameCommitted = terminal.CommitFrame
-                    )
+                let owner, running =
+                    startTerminalClient terminal unexpectedTerminalCopy (Some path) peer stop.Token services None
 
-                let running = owner.Run(terminal.Attach, Seq.empty)
                 let ui = terminal.App.Value
                 ui.Post(fun () -> owner.Act ClientAction.OpenSetup)
 
@@ -5773,13 +5593,7 @@ let private terminalTests =
                         Expect.equal owner.State.preferences disk "workspace commits the merged result"
                     }
 
-                do!
-                    Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
-                        task {
-                            release.TrySetResult() |> ignore
-                            stop.Cancel()
-                            do! running
-                        })
+                do! runTerminalJourney stop running (fun () -> release.TrySetResult() |> ignore) exercise
             }
 
         testCaseAsync "Clicking custom options focuses the framed name editor for immediate typing"
@@ -5803,17 +5617,11 @@ let private terminalTests =
             let! _ =
                 interact 100 30 (fixtureServices initial) ClientPreferences.defaults (fun device token ->
                     task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
                         let label = "[Custom provider name]"
-                        do! waitFor device label token
-                        let lines = device.Text.Split '\n'
-                        let y = lines |> Array.findIndex (fun line -> line.Contains label)
-                        let x = lines[y].IndexOf(label, StringComparison.Ordinal) + 2
-                        device.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x (y + 1) x (y + 1))
-                        do! waitFor device "Provider name" token
-                        device.Push "-custom"
-                        do! waitFor device "anthropic-custom" token
+                        let wait text = waitFor device text token
+                        do! enterProviderStep device wait label
+                        do! pushWait device wait (clickLabel device label) "Provider name"
+                        do! pushWait device wait "-custom" "anthropic-custom"
                         device.Push "\u0003"
                     })
 
@@ -5831,9 +5639,7 @@ let private terminalTests =
                 let! _ =
                     interact 120 36 (fixtureServices initial) ClientPreferences.defaults (fun device token ->
                         task {
-                            do! waitFor device "Download 8 companions" token
-                            device.Push "\t\r"
-                            do! waitFor device "❯ Anthropic" token
+                            do! enterProviderStep device (fun text -> waitFor device text token) "❯ Anthropic"
                             device.Push(String.replicate (List.findIndex ((=) preset) ProviderPresets.all) "\u001b[B")
                             let domestic = preset.baseUrl.Value
 
@@ -5844,21 +5650,20 @@ let private terminalTests =
                                 }
 
                             do! expect "China" domestic
-                            let lines = device.Text.Split '\n'
-                            let y = Array.findIndex (fun (line: string) -> line.Contains "[Region") lines
-                            let x = lines[y].IndexOf("[Region", StringComparison.Ordinal) + 2
-                            let click = sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x (y + 1) x (y + 1)
+                            let click = clickLabel device "[Region"
 
                             for input in [ click; "\r"; " "; "\u001b[D"; "\u001b[C" ] do
-                                device.Push input
-                                do! expect "International" international
-                                device.Push input
-                                do! expect "China" domestic
+                                do! pushWait device (expect "International") input international
+                                do! pushWait device (expect "China") input domestic
 
-                            device.Push "\u001b[Z\u0015https://proxy.test/v1"
-                            do! expect "Custom" "https://proxy.test/v1"
-                            device.Push "\t "
-                            do! expect "International" international
+                            do!
+                                pushWait
+                                    device
+                                    (expect "Custom")
+                                    "\u001b[Z\u0015https://proxy.test/v1"
+                                    "https://proxy.test/v1"
+
+                            do! pushWait device (expect "International") "\t " international
                             device.Push "\u0003"
                         })
 
@@ -5873,25 +5678,16 @@ let private terminalTests =
             let! result =
                 interactWith device terminal (fixtureServices initial) ClientPreferences.defaults (fun device token ->
                     task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "❯ Anthropic" token
-                        device.Push "\talpha beta"
-                        do! waitFor device "❯ alpha beta" token
-                        device.Push "\u0001X\u0005Y"
-                        do! waitFor device "❯ Xalpha betaY" token
-                        device.Push "\u0017Z"
-                        do! waitFor device "❯ Xalpha Z" token
-                        device.Push "\u001b[1;3D\u000bQ"
-                        do! waitFor device "❯ Xalpha Q" token
-                        device.Push "\u0015abc"
-                        do! waitFor device "❯ abc" token
-                        device.Push "\u0001\u0004\u001b[3~"
-                        do! waitFor device "❯ c " token
-                        device.Push "\u001f"
-                        do! waitFor device "❯ bc " token
-                        device.Push "\u001b[A\u001b[B"
-                        do! waitFor device "❯ ChatGPT" token
+                        let wait text = waitFor device text token
+                        do! enterProviderStep device wait "❯ Anthropic"
+                        do! pushWait device wait "\talpha beta" "❯ alpha beta"
+                        do! pushWait device wait "\u0001X\u0005Y" "❯ Xalpha betaY"
+                        do! pushWait device wait "\u0017Z" "❯ Xalpha Z"
+                        do! pushWait device wait "\u001b[1;3D\u000bQ" "❯ Xalpha Q"
+                        do! pushWait device wait "\u0015abc" "❯ abc"
+                        do! pushWait device wait "\u0001\u0004\u001b[3~" "❯ c "
+                        do! pushWait device wait "\u001f" "❯ bc "
+                        do! pushWait device wait "\u001b[A\u001b[B" "❯ ChatGPT"
                         let chatGptIndex = List.findIndex ((=) ProviderPresets.chatGpt) ProviderPresets.all
                         device.Push(String.replicate (ProviderPresets.all.Length - chatGptIndex - 1) "\u001b[B")
                         do! terminal.WaitFor("❯ OpenAI-Compatible", token)
@@ -5901,8 +5697,7 @@ let private terminalTests =
                         device.Push "\t\t"
                         let! _ = waitFocus terminal token "setup:advance"
                         Expect.isTrue (terminal.ScreenContains "❯ OpenAI-Compatible") "Continue keeps the provider"
-                        device.Push "\u001b[1;3D"
-                        do! waitFor device "Download 8 companions" token
+                        do! pushWait device wait "\u001b[1;3D" "Download 8 companions"
                         device.Push "\u0003"
                     })
 
@@ -5926,18 +5721,16 @@ let private terminalTests =
             let! saved =
                 runOpenAiStep4Terminal models "Alpha Pro" (fun device terminal token ->
                     task {
+                        let wait text = terminal.WaitFor(text, token)
+                        let focus = waitFocus terminal token
                         // Empty query Left/Right cycles Reasoning effort.
-                        do! terminal.WaitFor("Reasoning ‹ medium ›", token)
-                        device.Push "\u001b[C"
-                        do! terminal.WaitFor("Reasoning ‹ high ›", token)
-                        device.Push "\u001b[D"
-                        do! terminal.WaitFor("Reasoning ‹ medium ›", token)
+                        do! wait "Reasoning ‹ medium ›"
+                        do! pushWait device wait "\u001b[C" "Reasoning ‹ high ›"
+                        do! pushWait device wait "\u001b[D" "Reasoning ‹ medium ›"
 
                         // Repeated Down clamps at the last model without escaping to Reasoning or Save.
-                        device.Push(String.replicate 10 "\u001b[B")
-                        do! terminal.WaitFor("❯ gpt-6.2-astra", token)
-                        device.Push "\u001b[B\u001b[B\u001b[A"
-                        do! terminal.WaitFor("❯ Gamma Lite", token)
+                        do! pushWait device wait (String.replicate 10 "\u001b[B") "❯ gpt-6.2-astra"
+                        do! pushWait device wait "\u001b[B\u001b[B\u001b[A" "❯ Gamma Lite"
 
                         Expect.equal
                             (terminal.FocusedNode |> Option.map (_.MetricName >> unscoped))
@@ -5945,59 +5738,44 @@ let private terminalTests =
                             "Down never escapes setup:ModelId"
 
                         // Move back up to Beta Mini and verify Tab order skips model list and preserves selection.
-                        device.Push "\u001b[A"
-                        do! terminal.WaitFor("❯ Beta Mini", token)
-                        do! terminal.WaitFor("Reasoning ‹ low ›", token)
-                        device.Push "\t"
-                        let! _ = waitFocus terminal token "setup:reasoning"
+                        do! pushWait device wait "\u001b[A" "❯ Beta Mini"
+                        do! wait "Reasoning ‹ low ›"
+                        let! _ = pushWait device focus "\t" "setup:reasoning"
                         Expect.isTrue (terminal.ScreenContains "❯ Beta Mini") "Tab preserves selected model"
 
-                        device.Push "\t"
-                        let! _ = waitFocus terminal token "setup:advance"
+                        let! _ = pushWait device focus "\t" "setup:advance"
                         Expect.isTrue (terminal.ScreenContains "❯ Beta Mini") "Tab preserves selected model"
 
-                        device.Push "\t"
-                        let! _ = waitFocus terminal token "setup:back"
-
-                        device.Push "\t"
-                        let! _ = waitFocus terminal token "setup:ModelId"
+                        let! _ = pushWait device focus "\t" "setup:back"
+                        let! _ = pushWait device focus "\t" "setup:ModelId"
 
                         // Non-empty query on a reasoning-capable model: Left/Right moves cursor instead of cycling effort.
-                        device.Push "be"
-                        do! terminal.WaitFor("❯ be", token)
+                        do! pushWait device wait "be" "❯ be"
 
                         Expect.isTrue
                             (terminal.ScreenContains "Reasoning ‹ low ›")
                             "matching query keeps reasoning support active"
 
-                        device.Push "\u001b[D\u001b[Ct"
-                        do! terminal.WaitFor("❯ bet", token)
+                        do! pushWait device wait "\u001b[D\u001b[Ct" "❯ bet"
 
                         Expect.isTrue
                             (terminal.ScreenContains "Reasoning ‹ low ›")
                             "Left and Right on non-empty query move caret without cycling effort"
 
-                        device.Push "\u001b[DX"
-                        do! terminal.WaitFor("❯ beXt", token)
+                        do! pushWait device wait "\u001b[DX" "❯ beXt"
 
                         // First Esc clears filter and keeps catalog models; second Esc returns to Step 3.
-                        device.Push "\u001b"
-                        do! terminal.WaitFor("❯ Alpha Pro", token)
-                        device.Push "\u001b"
-                        do! terminal.WaitFor("Paste API key", token)
+                        do! pushWait device wait "\u001b" "❯ Alpha Pro"
+                        do! pushWait device wait "\u001b" "Paste API key"
 
                         // Re-enter Step 4, filter for Beta, pick Reasoning high via empty Right, and save via Ctrl+S.
-                        device.Push "\r"
-                        do! terminal.WaitFor("❯ Alpha Pro", token)
-                        device.Push "beta"
-                        do! terminal.WaitFor("❯ Beta Mini", token)
-                        device.Push "\u001b"
-                        do! terminal.WaitFor("Alpha Pro", token)
+                        do! pushWait device wait "\r" "❯ Alpha Pro"
+                        do! pushWait device wait "beta" "❯ Beta Mini"
+                        do! pushWait device wait "\u001b" "Alpha Pro"
 
                         Expect.isTrue (terminal.ScreenContains "❯ Beta Mini") "Esc preserves selected catalog model"
 
-                        device.Push "\u001b[C"
-                        do! terminal.WaitFor("Reasoning ‹ high ›", token)
+                        do! pushWait device wait "\u001b[C" "Reasoning ‹ high ›"
                         device.Push "\t\u0013"
                     })
 
@@ -6029,12 +5807,13 @@ let private terminalTests =
             let! saved =
                 runOpenAiStep4Terminal models "Alpha One" (fun device terminal token ->
                     task {
+                        let wait text = terminal.WaitFor(text, token)
                         // Tab away to Save & launch, then click Beta Two in the non-focusable model list.
                         device.Push "\t"
                         let! _ = waitFocus terminal token "setup:advance"
 
                         do! terminal.ClickText("Beta Two", token)
-                        do! terminal.WaitFor("❯ Beta Two", token)
+                        do! wait "❯ Beta Two"
                         let! _ = waitFocus terminal token "setup:ModelId"
 
                         // Wheel down over the model list advances selection.
@@ -6047,12 +5826,11 @@ let private terminalTests =
                                 token
                             )
 
-                        device.Push wheelDown
-                        do! terminal.WaitFor("❯ gpt-6.2-astra", token)
+                        do! pushWait device wait wheelDown "❯ gpt-6.2-astra"
 
                         // Click Gamma Three while already focused on setup:ModelId, then Enter saves it.
                         do! terminal.ClickText("Gamma Three", token)
-                        do! terminal.WaitFor("❯ Gamma Three", token)
+                        do! wait "❯ Gamma Three"
 
                         Expect.equal
                             (terminal.FocusedNode |> Option.map (_.MetricName >> unscoped))
@@ -6070,8 +5848,7 @@ let private terminalTests =
             use fixture = new CompanionPackFixture.PackFixture()
             let whale = fixture.Load()
 
-            let captured =
-                TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let captured = resultTcs<string>()
 
             let preferences =
                 { ClientPreferences.defaults with
@@ -6100,20 +5877,17 @@ let private terminalTests =
                     preferences
                     (fun device token ->
                         task {
-                            do! waitFor device "Other / Custom" token
-                            device.Push "\u001b[A\r"
-                            do! waitFor device "STARTER PRESETS" token
-                            device.Push "\r"
-                            do! waitFor device "Paste API key" token
-                            device.Push "ab SECRET\u0017\u0005\u007f\u001f\u0007\u001b[D"
-                            do! waitFor device "••" token
+                            let wait text = waitFor device text token
+                            do! wait "Other / Custom"
+                            do! pushWait device wait "\u001b[A\r" "STARTER PRESETS"
+                            do! pushWait device wait "\r" "Paste API key"
+                            do! pushWait device wait "ab SECRET\u0017\u0005\u007f\u001f\u0007\u001b[D" "••"
 
                             for columns, rows in [ 80, 24; 60, 42; 50, 18; 14, 6; 120, 36 ] do
                                 device.Resize(columns, rows)
-                                do! waitFor device (if columns < 20 then "Resize" else "◆ 3 Key") token
+                                do! wait (if columns < 20 then "Resize" else "◆ 3 Key")
 
-                            device.Push "X\r"
-                            do! waitFor device "deepseek-flash" token
+                            do! pushWait device wait "X\r" "deepseek-flash"
                             device.Push "\r"
                         })
 
@@ -6133,17 +5907,13 @@ let private terminalTests =
                     ClientPreferences.defaults
                     (fun device token ->
                         task {
-                            do! waitFor device "Download 8 companions" token
-                            device.Push "\t\r"
-                            do! waitFor device "SAVED PROVIDERS" token
-                            do! waitFor device "STARTER PRESETS" token
-                            do! waitFor device "❯ openai" token
-                            device.Push "\u001b[B"
-                            do! waitFor device "❯ Anthropic" token
-                            device.Push "\u001b[A"
-                            do! waitFor device "❯ openai" token
-                            device.Push "\r"
-                            do! waitFor device "Environment · OPENAI_API_KEY" token
+                            let wait text = waitFor device text token
+                            do! enterProviderStep device wait "SAVED PROVIDERS"
+                            do! wait "STARTER PRESETS"
+                            do! wait "❯ openai"
+                            do! pushWait device wait "\u001b[B" "❯ Anthropic"
+                            do! pushWait device wait "\u001b[A" "❯ openai"
+                            do! pushWait device wait "\r" "Environment · OPENAI_API_KEY"
                             device.Push "\u0003"
                         })
 
@@ -6164,15 +5934,9 @@ let private terminalTests =
                         Display = CellDisplay.Braille
                     }
 
-                let wizard =
-                    skipCharacter partial
-                    |> updatePreferences (fun preferences -> { preferences with companion = options })
+                let wizard = skipCharacter partial |> updatePreferences (withCompanion options)
 
-                let snapshot =
-                    { ClientState.create "" "setup" with
-                        companionPacks = wizard.data.packs
-                    }
-                    |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
+                let snapshot = setupClient ClientPreferences.defaults wizard
 
                 use companion = new CompanionView(ignore)
                 let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
@@ -6328,13 +6092,7 @@ let private terminalTests =
                                     None
                                     None
 
-                            let settings =
-                                { initial with
-                                    config =
-                                        { initial.config with
-                                            providers = Some(Map.ofList [ "work", provider ])
-                                        }
-                                }
+                            let settings = initial |> withProviders (Some(Map.ofList [ "work", provider ]))
 
                             let model =
                                 pickCharacter fixturePack settings 4
@@ -6357,17 +6115,9 @@ let private terminalTests =
                             Display = CellDisplay.Braille
                         }
 
-                    let wizard =
-                        model
-                        |> withPacks packs
-                        |> updatePreferences (fun preferences -> { preferences with companion = options })
+                    let wizard = model |> withPacks packs |> updatePreferences (withCompanion options)
 
-                    let snapshot =
-                        { ClientState.create "" "setup" with
-                            companionPacks = wizard.data.packs
-                            preferences = wizard.preferences
-                        }
-                        |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
+                    let snapshot = setupClient wizard.preferences wizard
 
                     use gate = new ManualResetEventSlim(false)
                     let mutable launched = false
@@ -6649,11 +6399,7 @@ let private terminalTests =
 
                 let wizard = pickAuto pack
 
-                let snapshot =
-                    { ClientState.create "" "setup" with
-                        companionPacks = wizard.data.packs
-                    }
-                    |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
+                let snapshot = setupClient ClientPreferences.defaults wizard
 
                 let palette = TerminalTheme.createForBackground None
                 let key = SetupControls.key "providers"
@@ -6710,12 +6456,7 @@ let private terminalTests =
                         (Some(Some old))
                         None
 
-                { initial with
-                    config =
-                        { initial.config with
-                            providers = Some(Map.ofList [ "anthropic", current ])
-                        }
-                }
+                initial |> withProviders (Some(Map.ofList [ "anthropic", current ]))
 
             let services =
                 { services with
@@ -6731,15 +6472,11 @@ let private terminalTests =
             let! _ =
                 interact 100 30 services ClientPreferences.defaults (fun device token ->
                     task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "OpenAI-Compatible" token
-                        device.Push "\r"
-                        do! waitFor device "Paste API key" token
-                        device.Push "replacement\r"
-                        do! waitFor device "Save & launch" token
-                        device.Push "\r"
-                        do! waitFor device "Configuration changed" token
+                        let wait text = waitFor device text token
+                        do! enterProviderStep device wait "OpenAI-Compatible"
+                        do! pushWait device wait "\r" "Paste API key"
+                        do! pushWait device wait "replacement\r" "Save & launch"
+                        do! pushWait device wait "\r" "Configuration changed"
                         device.Push "\u0003"
                     })
 
@@ -6771,16 +6508,12 @@ let private terminalTests =
             let! _ =
                 interact 100 30 services ClientPreferences.defaults (fun device token ->
                     task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "OpenAI-Compatible" token
-                        device.Push "\r"
-                        do! waitFor device "Paste API key" token
-                        device.Push "possibly-committed\r"
-                        do! waitFor device "Save & launch" token
-                        device.Push "\r"
-                        do! waitFor device "Save outcome unknown" token
-                        do! waitFor device "Continue" token
+                        let wait text = waitFor device text token
+                        do! enterProviderStep device wait "OpenAI-Compatible"
+                        do! pushWait device wait "\r" "Paste API key"
+                        do! pushWait device wait "possibly-committed\r" "Save & launch"
+                        do! pushWait device wait "\r" "Save outcome unknown"
+                        do! wait "Continue"
                         device.Push "\u0003"
                     })
 
@@ -6863,11 +6596,8 @@ let private terminalTests =
                                     do! waitForText "✓ Sent to terminal clipboard."
                                 }
 
-                            do! waitForText "Download 8 companions"
-                            device.Push "\t\r"
-                            do! waitForText "ChatGPT"
-                            device.Push "\u001b[B\r"
-                            do! waitForText "[Sign in with ChatGPT]"
+                            do! enterProviderStep device waitForText "ChatGPT"
+                            do! pushWait device waitForText "\u001b[B\r" "[Sign in with ChatGPT]"
                             device.Push "\r"
 
                             do!
@@ -6889,15 +6619,11 @@ let private terminalTests =
                             elif rows = 14 then
                                 do! waitForText "2. Sign-in link"
                                 Expect.isFalse (terminal.ScreenContains "http://") "the URL starts below the viewport"
-                                device.Push "\t\u001b[B"
-                                do! waitForText "http://"
-                                device.Push "\u001b[A"
-                                do! waitForText "Forward the port"
-                                device.Push "\u001b[6~"
-                                do! waitForText "final"
+                                do! pushWait device waitForText "\t\u001b[B" "http://"
+                                do! pushWait device waitForText "\u001b[A" "Forward the port"
+                                do! pushWait device waitForText "\u001b[6~" "final"
                                 do! waitForText "Expires in 5 minutes."
-                                device.Push "\u001b[5~"
-                                do! waitForText "Forward the port"
+                                do! pushWait device waitForText "\u001b[5~" "Forward the port"
                             elif remote then
                                 do! waitForText "Forward the port from your local machine"
                                 do! copied ssh (drag "ssh -N" "user@server")
@@ -6947,19 +6673,16 @@ let private terminalTests =
             let! _ =
                 interact 100 30 services ClientPreferences.defaults (fun device token ->
                     task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "ChatGPT" token
-                        device.Push "\u001b[B\r"
-                        do! waitFor device "Sign in with ChatGPT" token
-                        device.Push "\r"
-                        do! waitFor device "sign-in timed out" token
+                        let wait text = waitFor device text token
+                        do! enterProviderStep device wait "ChatGPT"
+                        do! pushWait device wait "\u001b[B\r" "Sign in with ChatGPT"
+                        do! pushWait device wait "\r" "sign-in timed out"
                         device.Push "\r"
 
                         while attempts < 2 do
                             do! Task.Delay(10, token)
 
-                        do! waitFor device "sign-in timed out" token
+                        do! wait "sign-in timed out"
                         device.Push "\u0003"
                     })
 
@@ -7006,22 +6729,17 @@ let private terminalTests =
             let! result =
                 interact 100 30 services ClientPreferences.defaults (fun device token ->
                     task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "ChatGPT" token
-                        device.Push "\u001b[B\r"
-                        do! waitFor device "Sign in with ChatGPT" token
-                        device.Push "\r"
-                        do! waitFor device "Allow plan access" token
-                        device.Push "\r"
-                        do! waitFor device "Account model" token
+                        let wait text = waitFor device text token
+                        do! enterProviderStep device wait "ChatGPT"
+                        do! pushWait device wait "\u001b[B\r" "Sign in with ChatGPT"
+                        do! pushWait device wait "\r" "Allow plan access"
+                        do! pushWait device wait "\r" "Account model"
 
                         let modelRow =
                             device.Text.Split('\n') |> Array.find (fun row -> row.Contains "Account model")
 
                         Expect.stringContains modelRow "account-slug" "model slug is visible beside its display name"
-                        device.Push "r"
-                        do! waitFor device "❯ r " token
+                        do! pushWait device wait "r" "❯ r "
                         Expect.equal discoveries 1 "typing r in the filter never refreshes"
                         device.Push "\u0012"
 
@@ -7029,8 +6747,7 @@ let private terminalTests =
                             Galatea.TestSupport.TestWait.Until((fun () -> discoveries = 2), TimeSpan.FromSeconds 3.)
 
                         Expect.isTrue refreshed "Ctrl+R refreshes from the model filter"
-                        device.Push "\u001b"
-                        do! waitFor device "Updated account model" token
+                        do! pushWait device wait "\u001b" "Updated account model"
                         device.Push "\tr"
 
                         let! refreshedOutside =
@@ -7051,8 +6768,7 @@ let private terminalTests =
             let root = Path.Combine(fixture.Root, "companions")
             let release = CompanionPackFixture.release archive
 
-            let allowFirst =
-                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let allowFirst = tcs ()
 
             let mutable attempts = 0
             let mutable inflight = 0
@@ -7107,45 +6823,37 @@ let private terminalTests =
                     saveCompanion =
                         fun _ options ->
                             savedOptions <- Some options
-                            Task.FromResult(Ok { preferences with companion = options })
+                            Task.FromResult(Ok(withCompanion options preferences))
                 }
 
             let! result =
                 interact 100 30 services preferences (fun device token ->
                     task {
-                        do! waitFor device "Art by ZipZipPipe" token
-                        do! waitFor device "Download 8 companions" token
+                        let wait text = waitFor device text token
+                        do! wait "Art by ZipZipPipe"
+                        do! wait "Download 8 companions"
                         Expect.equal attempts 0 "attribution precedes download"
-                        device.Push "\r"
-                        do! waitFor device "24%" token
+                        do! pushWait device wait "\r" "24%"
                         Expect.equal (Volatile.Read(&inflight)) 4 "four downloads progressed together"
                         allowFirst.SetResult()
-                        do! waitFor device "Waking 1 / 8" token
-                        do! waitFor device "↓ 50%" token
+                        do! wait "Waking 1 / 8"
+                        do! wait "↓ 50%"
 
                         while Volatile.Read(&attempts) < 5 do
                             do! Task.Delay(5, token)
 
-                        device.Push "\u001b"
-                        do! waitFor device "Other / Custom" token
-                        device.Push "m\u001b[A\u001b[D"
-                        do! waitFor device "Pairs with Anthropic" token
+                        do! pushWait device wait "\u001b" "Other / Custom"
+                        do! pushWait device wait "m\u001b[A\u001b[D" "Pairs with Anthropic"
                         device.Resize(60, 42)
-                        do! waitFor device "╭─ Claude ─────────╮" token
-                        do! waitFor device "◆ Claude" token
-                        device.Push "\u001b[<0;4;4M\u001b[<0;4;4m"
-                        do! waitFor device "Download companion" token
+                        do! wait "╭─ Claude ─────────╮"
+                        do! wait "◆ Claude"
+                        do! pushWait device wait "\u001b[<0;4;4M\u001b[<0;4;4m" "Download companion"
                         Expect.equal attempts 5 "clicking a missing pack waits for consent"
-                        device.Push "\u001b"
-                        do! waitFor device "◆ Claude" token
-                        device.Push "\u001b[<35;25;4M"
-                        do! waitFor device "◆ DeepSeek" token
-                        device.Push "\r"
-                        do! waitFor device "STARTER PRESETS" token
-                        device.Push "\r"
-                        do! waitFor device "Paste API key" token
-                        device.Push "fixture\r"
-                        do! waitFor device "Save & launch" token
+                        do! pushWait device wait "\u001b" "◆ Claude"
+                        do! pushWait device wait "\u001b[<35;25;4M" "◆ DeepSeek"
+                        do! pushWait device wait "\r" "STARTER PRESETS"
+                        do! pushWait device wait "\r" "Paste API key"
+                        do! pushWait device wait "fixture\r" "Save & launch"
                         device.Push "\r"
                     })
 

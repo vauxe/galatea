@@ -193,6 +193,113 @@ let private runStream step initial finish (events: string list) =
 
     finish state |> decoded, deltas |> List.map (fun delta -> delta.reasoning, delta.text)
 
+let private runChat model =
+    runStream (ChatDialect.step model) ChatDialect.initial (ChatDialect.finish model StreamEnd.Done)
+
+let private runMessages model =
+    runStream (MessagesDialect.step model) MessagesDialect.initial (MessagesDialect.finish model)
+
+let private runResponses model =
+    runStream (ResponsesDialect.step model) ResponsesDialect.initial ResponsesDialect.finish
+
+let private jsonObject fields =
+    TestJson.objectValue fields |> TestJson.text
+
+module private ChatEv =
+    let private delta payload =
+        sprintf """{"choices":[{"index":0,"delta":%s}]}""" payload
+
+    let text (value: string) = delta (jsonObject [ "content", value ])
+
+    let reasoning (value: string) =
+        delta (jsonObject [ "reasoning_content", value ])
+
+    let tool (index: int) (id: string) (name: string) (arguments: string) =
+        let call = TestJson.objectValue [ "name", name; "arguments", arguments ]
+        let tool = TestJson.objectValue [ "index", index; "id", id; "function", call ]
+        delta (jsonObject [ "tool_calls", [| tool |] ])
+
+    let finish (reason: string) =
+        sprintf """{"choices":[{"index":0,"finish_reason":%s}]}""" (TestJson.text reason)
+
+    let finishWithEmptyDelta (reason: string) =
+        sprintf """{"choices":[{"index":0,"finish_reason":%s,"delta":{}}]}""" (TestJson.text reason)
+
+module private AnthropicEv =
+    let start message =
+        sprintf """{"type":"message_start","message":%s}""" message
+
+    let blockStart index block =
+        sprintf """{"type":"content_block_start","index":%d,"content_block":%s}""" index block
+
+    let textBlock index (text: string) =
+        blockStart index (jsonObject [ "type", "text"; "text", text ])
+
+    let toolBlock index (id: string) (name: string) =
+        blockStart index (jsonObject [ "type", "tool_use"; "id", id; "name", name; "input", TestJson.emptyObject ])
+
+    let private blockDelta index (kind: string) field (piece: string) =
+        let delta = jsonObject [ "type", kind; field, piece ]
+        sprintf """{"type":"content_block_delta","index":%d,"delta":%s}""" index delta
+
+    let text index piece =
+        blockDelta index "text_delta" "text" piece
+
+    let thinking index piece =
+        blockDelta index "thinking_delta" "thinking" piece
+
+    let signature index piece =
+        blockDelta index "signature_delta" "signature" piece
+
+    let input index piece =
+        blockDelta index "input_json_delta" "partial_json" piece
+
+    let blockStop index =
+        sprintf """{"type":"content_block_stop","index":%d}""" index
+
+    let stop (reason: string) =
+        sprintf """{"type":"message_delta","delta":{"stop_reason":%s}}""" (TestJson.text reason)
+
+    let stopWithUsage (reason: string) output =
+        sprintf
+            """{"type":"message_delta","delta":{"stop_reason":%s},"usage":{"output_tokens":%d}}"""
+            (TestJson.text reason)
+            output
+
+    let messageStop = """{"type":"message_stop"}"""
+
+module private ResponsesEv =
+    let completed response =
+        sprintf """{"type":"response.completed","response":%s}""" response
+
+    let emptyCompletion = completed """{"status":"completed","output":[]}"""
+
+    let private delta (kind: string) (text: string) =
+        jsonObject [ "type", kind; "delta", text ]
+
+    let outputText text = delta "response.output_text.delta" text
+
+    let reasoningSummary text =
+        delta "response.reasoning_summary_text.delta" text
+
+    let outputItem index item =
+        sprintf """{"type":"response.output_item.done","output_index":%d,"item":%s}""" index item
+
+    let messageItem (id: string) (text: string) =
+        let content = TestJson.objectValue [ "type", "output_text"; "text", text ]
+        jsonObject [ "type", "message"; "id", id; "role", "assistant"; "content", [| content |] ]
+
+    let completedCallItem (id: string) (callId: string) (arguments: string) =
+        jsonObject
+            [
+                "type", "function_call"
+                "id", id
+                "call_id", callId
+                "name", "sum"
+                "arguments", arguments
+                "status", "completed"
+            ]
+
 let private responsesTurn =
     """{"status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"cipher","summary":[{"type":"summary_text","text":"brief"}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Checking"}]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sum","arguments":"{\"value\":1}","status":"completed"}],"usage":{"input_tokens":20,"output_tokens":8,"input_tokens_details":{"cached_tokens":10}}}"""
 
@@ -1203,14 +1310,12 @@ let private decodingTests =
                 let model = resolved ProviderKind.OpenAi "fixture-model"
 
                 let turn, deltas =
-                    runStream
-                        (ResponsesDialect.step model)
-                        ResponsesDialect.initial
-                        ResponsesDialect.finish
+                    runResponses
+                        model
                         [
-                            """{"type":"response.reasoning_summary_text.delta","delta":"bri"}"""
-                            """{"type":"response.output_text.delta","delta":"Check"}"""
-                            """{"type":"response.completed","response":""" + responsesTurn + "}"
+                            ResponsesEv.reasoningSummary "bri"
+                            ResponsesEv.outputText "Check"
+                            ResponsesEv.completed responsesTurn
                         ]
 
                 Expect.equal deltas [ true, "bri"; false, "Check" ] "deltas reach the callback"
@@ -1274,10 +1379,7 @@ let private decodingTests =
                 let model = resolved ProviderKind.OpenAi "fixture-model"
 
                 let state =
-                    ResponsesDialect.step
-                        model
-                        ResponsesDialect.initial
-                        (element """{"type":"response.output_text.delta","delta":"x"}""")
+                    ResponsesDialect.step model ResponsesDialect.initial (element (ResponsesEv.outputText "x"))
                     |> decoded
                     |> fst
 
@@ -1290,25 +1392,24 @@ let private decodingTests =
                 let model = resolved ProviderKind.Anthropic "fixture-model"
 
                 let turn, deltas =
-                    runStream
-                        (MessagesDialect.step model)
-                        MessagesDialect.initial
-                        (MessagesDialect.finish model)
+                    runMessages
+                        model
                         [
-                            """{"type":"message_start","message":{"id":"m","content":[],"stop_reason":null,"usage":{"input_tokens":5,"cache_read_input_tokens":10,"cache_creation_input_tokens":3,"output_tokens":1}}}"""
-                            """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"""
-                            """{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"""
-                            """{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"""
-                            """{"type":"content_block_stop","index":0}"""
-                            """{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"""
-                            """{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}}"""
-                            """{"type":"content_block_stop","index":1}"""
-                            """{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"sum","input":{}}}"""
+                            AnthropicEv.start
+                                """{"id":"m","content":[],"stop_reason":null,"usage":{"input_tokens":5,"cache_read_input_tokens":10,"cache_creation_input_tokens":3,"output_tokens":1}}"""
+                            AnthropicEv.blockStart 0 """{"type":"thinking","thinking":"","signature":""}"""
+                            AnthropicEv.thinking 0 "hm"
+                            AnthropicEv.signature 0 "sig"
+                            AnthropicEv.blockStop 0
+                            AnthropicEv.textBlock 1 ""
+                            AnthropicEv.text 1 "Hi"
+                            AnthropicEv.blockStop 1
+                            AnthropicEv.toolBlock 2 "t" "sum"
                             """{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"value\":"}}"""
-                            """{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"2}"}}"""
-                            """{"type":"content_block_stop","index":2}"""
-                            """{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"""
-                            """{"type":"message_stop"}"""
+                            AnthropicEv.input 2 "2}"
+                            AnthropicEv.blockStop 2
+                            AnthropicEv.stopWithUsage "tool_use" 9
+                            AnthropicEv.messageStop
                         ]
 
                 Expect.equal deltas [ true, "hm"; false, "Hi" ] "deltas"
@@ -1346,13 +1447,11 @@ let private decodingTests =
                 let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
                 let turn, deltas =
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
+                    runChat
+                        model
                         [
-                            """{"choices":[{"index":0,"delta":{"reasoning_content":"first "}}]}"""
-                            """{"choices":[{"index":0,"delta":{"reasoning_content":"thought"}}]}"""
+                            ChatEv.reasoning "first "
+                            ChatEv.reasoning "thought"
                             """{"choices":[{"index":0,"delta":{"content":"reply"},"finish_reason":"stop"}]}"""
                         ]
 
@@ -1378,18 +1477,16 @@ let private decodingTests =
                 let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
                 let turn, _ =
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
+                    runChat
+                        model
                         [
-                            """{"choices":[{"index":0,"delta":{"content":"Work"}}]}"""
+                            ChatEv.text "Work"
                             """{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"a","type":"function","function":{"name":"sum","arguments":"{\"va"}}]}}]}"""
                             """{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"a","type":"function","function":{"name":"sum","arguments":"lue\":1}"}}]}}]}"""
                             """{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"b","function":{"name":"sum","arguments":"{}"}}]}}]}"""
                             """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":5,"id":"c","function":{"name":"sum","arguments":"{}"}}]}}]}"""
                             """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":5,"id":"c","function":{"name":"other","arguments":""}}]}}]}"""
-                            """{"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]}"""
+                            ChatEv.finishWithEmptyDelta "tool_calls"
                             """{"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":12}}}"""
                         ]
 
@@ -1494,10 +1591,7 @@ let private failureTests =
                         "input is too long"
                         "too many tokens"
                     ] do
-                    let body =
-                        TestJson.text (
-                            TestJson.objectValue [ "error", box ((TestJson.objectValue [ "message", box (message) ])) ]
-                        )
+                    let body = jsonObject [ "error", TestJson.objectValue [ "message", message ] ]
 
                     let error = classify 400 [] body
                     Expect.equal error.kind ProviderErrorKind.ContextLimit message
@@ -1514,30 +1608,20 @@ let private failureTests =
                         "too many tokens allowed for output"
                         "context window must be a number"
                     ] do
-                    let body =
-                        TestJson.text (
-                            TestJson.objectValue [ "error", box ((TestJson.objectValue [ "message", box (message) ])) ]
-                        )
+                    let body = jsonObject [ "error", TestJson.objectValue [ "message", message ] ]
 
                     Expect.equal (classify 400 [] body).kind ProviderErrorKind.InvalidRequest message
 
                 for parameter in [ "max_tokens"; "max_output_tokens"; "max_completion_tokens" ] do
-                    let body =
-                        TestJson.text (
-                            TestJson.objectValue
-                                [
-                                    "error",
-                                    box (
-                                        (TestJson.objectValue
-                                            [
-                                                "code", box ("context_length_exceeded")
-                                                "param", box (parameter)
-                                                "message", box ("token count exceeds the maximum")
-                                            ])
-                                    )
-                                ]
-                        )
+                    let providerError =
+                        TestJson.objectValue
+                            [
+                                "code", "context_length_exceeded"
+                                "param", parameter
+                                "message", "token count exceeds the maximum"
+                            ]
 
+                    let body = jsonObject [ "error", providerError ]
                     Expect.equal (classify 400 [] body).kind ProviderErrorKind.InvalidRequest parameter
 
                 Expect.equal (classify 413 [] "").kind ProviderErrorKind.ContextLimit "request too large"
@@ -1751,8 +1835,7 @@ let private safeText =
 
 let private argumentsGen =
     Gen.map2
-        (fun (number: int) (label: string) ->
-            TestJson.text (TestJson.objectValue [ "value", box (number); "label", box (label) ]))
+        (fun (number: int) (label: string) -> jsonObject [ "value", number; "label", label ])
         (Gen.choose (-1000, 1000))
         safeText
 
@@ -1765,73 +1848,12 @@ let private propertyTests =
                 let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
                 let decode (content: string list) (arguments: string list) =
-                    let events =
-                        [
-                            for piece in content ->
-                                TestJson.text (
-                                    TestJson.objectValue
-                                        [
-                                            "choices",
-                                            box (
-                                                [|
-                                                    (TestJson.objectValue
-                                                        [
-                                                            "index", box (0)
-                                                            "delta",
-                                                            box ((TestJson.objectValue [ "content", box (piece) ]))
-                                                        ])
-                                                |]
-                                            )
-                                        ]
-                                )
-                            for piece in arguments ->
-                                TestJson.text (
-                                    TestJson.objectValue
-                                        [
-                                            "choices",
-                                            box (
-                                                [|
-                                                    (TestJson.objectValue
-                                                        [
-                                                            "index", box (0)
-                                                            "delta",
-                                                            box (
-                                                                (TestJson.objectValue
-                                                                    [
-                                                                        "tool_calls",
-                                                                        box (
-                                                                            [|
-                                                                                (TestJson.objectValue
-                                                                                    [
-                                                                                        "index", box (0)
-                                                                                        "id", box ("call")
-                                                                                        "function",
-                                                                                        box (
-                                                                                            (TestJson.objectValue
-                                                                                                [
-                                                                                                    "name", box ("sum")
-                                                                                                    "arguments",
-                                                                                                    box (piece)
-                                                                                                ])
-                                                                                        )
-                                                                                    ])
-                                                                            |]
-                                                                        )
-                                                                    ])
-                                                            )
-                                                        ])
-                                                |]
-                                            )
-                                        ]
-                                )
-                            yield """{"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]}"""
-                        ]
-
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
-                        events
+                    [
+                        yield! content |> List.map ChatEv.text
+                        yield! arguments |> List.map (ChatEv.tool 0 "call" "sum")
+                        ChatEv.finishWithEmptyDelta "tool_calls"
+                    ]
+                    |> runChat model
                     |> fst
 
                 Check.One(
@@ -1847,21 +1869,18 @@ let private propertyTests =
                 let model = resolved ProviderKind.Anthropic "fixture-model"
 
                 let decode (text: string list) (arguments: string list) =
-                    let delta index kind field (piece: string) =
-                        $"""{{"type":"content_block_delta","index":%d{index},"delta":{{"type":"%s{kind}","%s{field}":%s{TestJson.text piece}}}}}"""
-
                     [
-                        """{"type":"message_start","message":{"content":[],"stop_reason":null,"usage":{"input_tokens":1}}}"""
-                        """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
-                        yield! text |> List.map (delta 0 "text_delta" "text")
-                        """{"type":"content_block_stop","index":0}"""
-                        """{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"sum","input":{}}}"""
-                        yield! arguments |> List.map (delta 1 "input_json_delta" "partial_json")
-                        """{"type":"content_block_stop","index":1}"""
-                        """{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"""
-                        """{"type":"message_stop"}"""
+                        AnthropicEv.start """{"content":[],"stop_reason":null,"usage":{"input_tokens":1}}"""
+                        AnthropicEv.textBlock 0 ""
+                        yield! text |> List.map (AnthropicEv.text 0)
+                        AnthropicEv.blockStop 0
+                        AnthropicEv.toolBlock 1 "t" "sum"
+                        yield! arguments |> List.map (AnthropicEv.input 1)
+                        AnthropicEv.blockStop 1
+                        AnthropicEv.stopWithUsage "tool_use" 2
+                        AnthropicEv.messageStop
                     ]
-                    |> runStream (MessagesDialect.step model) MessagesDialect.initial (MessagesDialect.finish model)
+                    |> runMessages model
                     |> fst
 
                 Check.One(
@@ -1889,36 +1908,11 @@ let private propertyTests =
                         [
                             yield!
                                 texts
-                                |> List.mapi (fun index text ->
-                                    TestJson.text (
-                                        TestJson.objectValue
-                                            [
-                                                "type", box ("message")
-                                                "id", box ($"msg_%d{index}")
-                                                "role", box ("assistant")
-                                                "content",
-                                                box (
-                                                    [|
-                                                        (TestJson.objectValue
-                                                            [ "type", box ("output_text"); "text", box (text) ])
-                                                    |]
-                                                )
-                                            ]
-                                    ))
+                                |> List.mapi (fun index text -> ResponsesEv.messageItem $"msg_%d{index}" text)
                             yield!
                                 calls
                                 |> List.mapi (fun index arguments ->
-                                    TestJson.text (
-                                        TestJson.objectValue
-                                            [
-                                                "type", box ("function_call")
-                                                "id", box ($"fc_%d{index}")
-                                                "call_id", box ($"call_%d{index}")
-                                                "name", box ("sum")
-                                                "arguments", box (arguments)
-                                                "status", box ("completed")
-                                            ]
-                                    ))
+                                    ResponsesEv.completedCallItem $"fc_%d{index}" $"call_%d{index}" arguments)
                         ])
 
                 Check.One(
@@ -1957,25 +1951,16 @@ let private propertyTests =
                         (Gen.zip3 (Gen.choose (0, 100000)) (Gen.choose (0, 100000)) (Gen.choose (0, 100000))
                          |> Arb.fromGen)
                         (fun (fresh, read, written) ->
+                            let tokens =
+                                TestJson.objectValue
+                                    [
+                                        "input_tokens", fresh
+                                        "cache_read_input_tokens", read
+                                        "cache_creation_input_tokens", written
+                                    ]
+
                             let usage =
-                                MessagesDialect.usage (
-                                    element (
-                                        TestJson.text (
-                                            TestJson.objectValue
-                                                [
-                                                    "usage",
-                                                    box (
-                                                        (TestJson.objectValue
-                                                            [
-                                                                "input_tokens", box (fresh)
-                                                                "cache_read_input_tokens", box (read)
-                                                                "cache_creation_input_tokens", box (written)
-                                                            ])
-                                                    )
-                                                ]
-                                        )
-                                    )
-                                )
+                                Json.parse (jsonObject [ "usage", tokens ]) |> decoded |> MessagesDialect.usage
 
                             usage.input = int64 (fresh + read + written)
                             && usage.cacheRead + usage.cacheWrite <= usage.input)
@@ -1984,9 +1969,20 @@ let private propertyTests =
 
 // HTTP fixtures --------------------------------------------------------------------------------
 
-let private listen () =
-    let listener, endpoint = Fixtures.listenHttp ()
-    listener, endpoint.TrimEnd('/')
+let private modelEntries first last =
+    [| for i in first..last -> TestJson.objectValue [ "id", string<int> i ] |]
+
+let private withHttpServer (seconds: float) action =
+    task {
+        let listener, endpoint = Fixtures.listenHttp ()
+        use listener = listener
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds seconds)
+
+        let next () =
+            listener.GetContextAsync().WaitAsync deadline.Token
+
+        return! action (endpoint.TrimEnd('/')) deadline next
+    }
 
 let private respond (context: HttpListenerContext) status contentType (headers: (string * string) list) (body: string) =
     task {
@@ -2010,6 +2006,9 @@ let private readBody (context: HttpListenerContext) =
 
 let private sse (events: string list) =
     events |> List.map (fun event -> "data: " + event + "\n\n") |> String.concat ""
+
+let private respondSse context headers events =
+    respond context 200 "text/event-stream" headers (sse events)
 
 let private withKey (action: string -> Task<unit>) =
     task {
@@ -2085,97 +2084,69 @@ let private httpTests =
                 testCaseTask ("Setup discovery reads a large authenticated gateway catalog for " + kind.key)
                 <| fun () ->
                     Fixtures.withDirectory "galatea-discovery-" (fun directory ->
+                        withHttpServer 10. (fun endpoint timeout next ->
+                            task {
+                                let server =
+                                    task {
+                                        let! context = next ()
+                                        Expect.equal context.Request.HttpMethod "GET" "method"
+
+                                        Expect.equal
+                                            context.Request.RawUrl
+                                            "/api/v1/models"
+                                            "preserves gateway prefix"
+
+                                        Expect.equal
+                                            context.Request.Headers["Authorization"]
+                                            "Bearer fixture-key"
+                                            "credential"
+
+                                        let body = jsonObject [ "data", modelEntries 1 405 ]
+
+                                        do! respond context 200 "application/json" [] (String(' ', 1_100_000) + body)
+                                    }
+
+                                let services = SetupCommand.services directory
+
+                                let source =
+                                    Galatea.Tui.SetupWizard.LocalApiKey(
+                                        (ApiKeyDialect.tryOfKind kind |> Option.get),
+                                        endpoint + "/api/v1/",
+                                        Galatea.Tui.SetupWizard.ApiDiscoveryCredential.Pasted "fixture-key"
+                                    )
+
+                                let! result = services.models source timeout.Token
+                                do! server
+                                Expect.equal (result |> Result.map List.length) (Ok 405) "complete gateway list"
+                            }))
+            testCaseWithKey "Attached discovery resolves named endpoint and credential through the host"
+            <| fun variable ->
+                Fixtures.withDirectory "models-host-" (fun directory ->
+                    withHttpServer 20. (fun url deadline next ->
                         task {
-                            let listener, endpoint = listen ()
-                            use listener = listener
-                            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                            let server =
-                                task {
-                                    let! context = listener.GetContextAsync().WaitAsync timeout.Token
-                                    Expect.equal context.Request.HttpMethod "GET" "method"
-                                    Expect.equal context.Request.RawUrl "/api/v1/models" "preserves gateway prefix"
-
-                                    Expect.equal
-                                        context.Request.Headers["Authorization"]
-                                        "Bearer fixture-key"
-                                        "credential"
-
-                                    let body =
-                                        TestJson.text (
-                                            (TestJson.objectValue
-                                                [
-                                                    "data",
-                                                    box (
-                                                        [|
-                                                            for i in 1..405 ->
-                                                                (TestJson.objectValue [ "id", box (string<int> i) ])
-                                                        |]
-                                                    )
-                                                ])
-                                        )
-
-                                    do! respond context 200 "application/json" [] (String(' ', 1_100_000) + body)
-                                }
-
-                            let services = SetupCommand.services directory
-
-                            let source =
-                                Galatea.Tui.SetupWizard.LocalApiKey(
-                                    (ApiKeyDialect.tryOfKind kind |> Option.get),
-                                    endpoint + "/api/v1/",
-                                    Galatea.Tui.SetupWizard.ApiDiscoveryCredential.Pasted "fixture-key"
-                                )
-
-                            let! result = services.models source timeout.Token
-                            do! server
-                            Expect.equal (result |> Result.map List.length) (Ok 405) "complete gateway list"
-                        })
-            testCaseTask "Attached discovery resolves named endpoint and credential through the host"
-            <| fun () ->
-                withKey (fun variable ->
-                    Fixtures.withDirectory "models-host-" (fun directory ->
-                        task {
-                            let listener, url = listen ()
-                            use listener = listener
-                            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-
                             let keyPath =
                                 ApiKeyStore.write directory "router" "file-fixture"
                                 |> Result.defaultWith failtest
 
                             let responses =
-                                (TestJson.objectValue
+                                TestJson.objectValue
                                     [
-                                        "kind", box ("openai")
+                                        "kind", "openai"
                                         "base_url", box (url + "/responses/v1")
-                                        "key_env", box (variable)
-                                    ])
+                                        "key_env", variable
+                                    ]
 
                             let router =
-                                (TestJson.objectValue
+                                TestJson.objectValue
                                     [
-                                        "kind", box ("openai-compat")
+                                        "kind", "openai-compat"
                                         "base_url", box (url + "/router/v1")
-                                        "key_file", box (keyPath)
-                                    ])
+                                        "key_file", keyPath
+                                    ]
 
-                            let config =
-                                TestJson.text (
-                                    (TestJson.objectValue
-                                        [
-                                            "providers",
-                                            box (
-                                                (TestJson.objectValue
-                                                    [ "responses", box (responses); "router", box (router) ])
-                                            )
-                                            "model",
-                                            box (
-                                                (TestJson.objectValue
-                                                    [ "provider", box ("router"); "model", box ("tts-private") ])
-                                            )
-                                        ])
-                                )
+                            let providers = TestJson.objectValue [ "responses", responses; "router", router ]
+                            let model = TestJson.objectValue [ "provider", "router"; "model", "tts-private" ]
+                            let config = jsonObject [ "providers", providers; "model", model ]
 
                             File.WriteAllText(Config.configurationPath directory, config)
 
@@ -2202,7 +2173,7 @@ let private httpTests =
 
                                     for name, secret in [ "responses", "fixture-key"; "router", "file-fixture" ] do
                                         let pending = discover name
-                                        let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                        let! context = next ()
                                         Expect.equal context.Request.RawUrl ("/" + name + "/v1/models") name
 
                                         Expect.equal
@@ -2294,7 +2265,7 @@ let private httpTests =
                                     Expect.isOk effort "explicit same-provider and slug rebind after rotation"
 
                                     let shrinking = discover "router"
-                                    let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                    let! context = next ()
 
                                     do!
                                         respond
@@ -2357,41 +2328,35 @@ let private httpTests =
                                 (ContextWindow.Automatic 512000L)
                                 "discovered total survives account rotation and restart"
                         }))
-            testCaseTask "Messages adapter streams through HTTP with its API headers"
-            <| fun () ->
-                withKey (fun key ->
+            testCaseWithKey "Messages adapter streams through HTTP with its API headers"
+            <| fun key ->
+                withHttpServer 10. (fun endpoint deadline next ->
                     task {
-                        let listener, endpoint = listen ()
-                        use listener = listener
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
                         let config =
                             configuration ProviderKind.Anthropic endpoint
                             |> withApiKey (CredentialSource.Environment key)
 
                         let server =
                             task {
-                                let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                let! context = next ()
                                 Expect.equal context.Request.RawUrl "/messages" "endpoint"
                                 Expect.equal context.Request.Headers["x-api-key"] "fixture-key" "API key header"
                                 Expect.equal context.Request.Headers["anthropic-version"] "2026-10-21" "API version"
                                 let! body = readBody context
 
                                 do!
-                                    respond
+                                    respondSse
                                         context
-                                        200
-                                        "text/event-stream"
                                         []
-                                        (sse
-                                            [
-                                                """{"type":"message_start","message":{"content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}"""
-                                                """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
-                                                """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}"""
-                                                """{"type":"content_block_stop","index":0}"""
-                                                """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"""
-                                                """{"type":"message_stop"}"""
-                                            ])
+                                        [
+                                            AnthropicEv.start
+                                                """{"content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}"""
+                                            AnthropicEv.textBlock 0 ""
+                                            AnthropicEv.text 0 "pong"
+                                            AnthropicEv.blockStop 0
+                                            AnthropicEv.stopWithUsage "end_turn" 2
+                                            AnthropicEv.messageStop
+                                        ]
 
                                 return body
                             }
@@ -2413,14 +2378,10 @@ let private httpTests =
                         Expect.equal (str (at "model" (parse body))) "fixture-model" "settings model"
                     })
 
-            testCaseTask "Responses posts full local history through HTTP SSE"
-            <| fun () ->
-                withKey (fun key ->
+            testCaseWithKey "Responses posts full local history through HTTP SSE"
+            <| fun key ->
+                withHttpServer 10. (fun endpoint deadline next ->
                     task {
-                        let listener, endpoint = listen ()
-                        use listener = listener
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
                         let config =
                             configuration ProviderKind.OpenAi endpoint
                             |> withApiKey (CredentialSource.Environment key)
@@ -2428,7 +2389,7 @@ let private httpTests =
                         let server =
                             task {
                                 for expected in [ [ "first" ]; [ "first"; "second" ] ] do
-                                    let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                    let! context = next ()
                                     Expect.equal context.Request.HttpMethod "POST" "Responses starts with a POST"
                                     Expect.equal context.Request.RawUrl "/responses" "Responses endpoint"
                                     Expect.equal context.Request.Headers["Accept"] "text/event-stream" "SSE requested"
@@ -2460,16 +2421,7 @@ let private httpTests =
 
                                     Expect.equal userHistory expected "full user history is sent"
 
-                                    do!
-                                        respond
-                                            context
-                                            200
-                                            "text/event-stream"
-                                            []
-                                            (sse
-                                                [
-                                                    """{"type":"response.completed","response":{"status":"completed","output":[]}}"""
-                                                ])
+                                    do! respondSse context [] [ ResponsesEv.emptyCompletion ]
                             }
 
                         let scope = testScope config
@@ -2484,21 +2436,17 @@ let private httpTests =
                         do! server
                     })
 
-            testCaseTask "HTTP refusals and mid-stream errors carry started and retry-after"
-            <| fun () ->
-                withKey (fun key ->
+            testCaseWithKey "HTTP refusals and mid-stream errors carry started and retry-after"
+            <| fun key ->
+                withHttpServer 10. (fun endpoint deadline next ->
                     task {
-                        let listener, endpoint = listen ()
-                        use listener = listener
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
                         let config =
                             configuration ProviderKind.OpenAiCompat endpoint
                             |> withApiKey (CredentialSource.Environment key)
 
                         let server =
                             task {
-                                let! first = listener.GetContextAsync().WaitAsync deadline.Token
+                                let! first = next ()
                                 let! _ = readBody first
 
                                 do!
@@ -2509,34 +2457,25 @@ let private httpTests =
                                         [ "Retry-After", "3" ]
                                         """{"error":{"type":"rate_limit_error","message":"slow down"}}"""
 
-                                let! second = listener.GetContextAsync().WaitAsync deadline.Token
+                                let! second = next ()
                                 let! _ = readBody second
 
                                 do!
-                                    respond
+                                    respondSse
                                         second
-                                        200
-                                        "text/event-stream"
                                         [ "x-request-id", "stream_header" ]
-                                        (sse
-                                            [
-                                                """{"choices":[{"index":0,"delta":{"content":"par"}}]}"""
-                                                """{"error":{"type":"server_error","message":"boom"}}"""
-                                            ])
+                                        [ ChatEv.text "par"; """{"error":{"type":"server_error","message":"boom"}}""" ]
 
-                                let! third = listener.GetContextAsync().WaitAsync deadline.Token
+                                let! third = next ()
                                 let! _ = readBody third
 
                                 do!
-                                    respond
+                                    respondSse
                                         third
-                                        200
-                                        "text/event-stream"
                                         [ "x-request-id", "stream_header"; "retry-after-ms", "1250" ]
-                                        (sse
-                                            [
-                                                """{"request_id":"stream_event","error":{"type":"server_error","message":"busy"}}"""
-                                            ])
+                                        [
+                                            """{"request_id":"stream_event","error":{"type":"server_error","message":"busy"}}"""
+                                        ]
                             }
 
                         let scope = testScope config
@@ -2577,20 +2516,16 @@ let private httpTests =
                         do! server
                     })
 
-            testCaseTask "HTTP SSE distinguishes Chat generation progress and discards cancelled Responses calls"
-            <| fun () ->
-                withKey (fun key ->
+            testCaseWithKey "HTTP SSE distinguishes Chat generation progress and discards cancelled Responses calls"
+            <| fun key ->
+                withHttpServer 10. (fun endpoint deadline next ->
                     task {
-                        let listener, endpoint = listen ()
-                        use listener = listener
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
                         let server =
                             task {
                                 for _, events, _, _ in wireErrorCases do
-                                    let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                    let! context = next ()
                                     let! _ = readBody context
-                                    do! respond context 200 "text/event-stream" [] (sse events)
+                                    do! respondSse context [] events
                             }
 
                         for kind, _, errorKind, started in wireErrorCases do
@@ -2627,14 +2562,10 @@ let private httpTests =
                     Expect.stringContains error.message "GALATEA_ADAPTER_TEST_UNSET" "names the variable"
                 }
 
-            testCaseTask "Each SSE event is bounded while the total scales with output tokens"
-            <| fun () ->
-                withKey (fun key ->
+            testCaseWithKey "Each SSE event is bounded while the total scales with output tokens"
+            <| fun key ->
+                withHttpServer 10. (fun endpoint deadline next ->
                     task {
-                        let listener, endpoint = listen ()
-                        use listener = listener
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
                         let config =
                             configuration ProviderKind.OpenAiCompat endpoint
                             |> withApiKey (CredentialSource.Environment key)
@@ -2650,24 +2581,18 @@ let private httpTests =
                         let many =
                             [
                                 for _ in 1..60 do
-                                    """{"choices":[{"index":0,"delta":{"content":""" + "\"" + chunk + "\"}}]}"
-                                """{"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}"""
+                                    ChatEv.text chunk
+                                ChatEv.finishWithEmptyDelta "stop"
                             ]
 
-                        let large =
-                            [
-                                """{"choices":[{"index":0,"delta":{"content":"""
-                                + "\""
-                                + String('y', 3000)
-                                + "\"}}]}"
-                            ]
+                        let large = [ ChatEv.text (String('y', 3000)) ]
 
                         let server =
                             task {
                                 for events in [ many; large ] do
-                                    let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                    let! context = next ()
                                     let! _ = readBody context
-                                    do! respond context 200 "text/event-stream" [] (sse events)
+                                    do! respondSse context [] events
                             }
 
                         let scope = testScope config
@@ -2936,12 +2861,11 @@ let private credentialRegressionTests =
                 }
         ]
 
-let private deadlineClient (send: CancellationToken -> Task<HttpResponseMessage>) =
+let private mockClient (send: HttpRequestMessage -> CancellationToken -> Task<HttpResponseMessage>) =
     new HttpClient(
         { new HttpMessageHandler() with
-            override _.SendAsync(_, cancellation) = send cancellation
-        },
-        true
+            override _.SendAsync(request, cancellation) = send request cancellation
+        }
     )
 
 let private apiKeyConfiguration kind endpoint key =
@@ -2966,6 +2890,9 @@ let private testAdapter client clock key =
     apiKeyConfiguration ProviderKind.OpenAi "http://provider.invalid" key
     |> testAdapterFor client clock
 
+let private startDeadlineStream client clock key cancellation =
+    (testAdapter client clock key).stream (request "fixture-model" []) (fun _ _ -> ()) cancellation
+
 let private testResponse status (stream: Stream) =
     let content = new StreamContent(stream)
     content.Headers.ContentType <- Headers.MediaTypeHeaderValue("text/event-stream")
@@ -2977,7 +2904,7 @@ let private streamRequest history (adapter: ModelAdapter) =
 let private streamEvents config history events =
     task {
         use client =
-            deadlineClient (fun _ ->
+            mockClient (fun _ _ ->
                 let body = new MemoryStream(Encoding.UTF8.GetBytes(sse events))
                 Task.FromResult(testResponse HttpStatusCode.OK body))
 
@@ -3326,10 +3253,8 @@ let private officialContractTests =
                 let complete = ChatDialect.decode model (element json) |> decoded
 
                 let streamed, _ =
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
+                    runChat
+                        model
                         [
                             """{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":1479}}"""
                             """{"choices":[],"usage":{"prompt_tokens":1259,"completion_tokens":55}}"""
@@ -3859,14 +3784,10 @@ let private officialContractTests =
                 let doneText =
                     """{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"thinking"}"""
 
-                let terminal = sprintf """{"type":"response.completed","response":%s}""" payload
+                let terminal = ResponsesEv.completed payload
 
                 let streamed model =
-                    runStream
-                        (ResponsesDialect.step model)
-                        ResponsesDialect.initial
-                        ResponsesDialect.finish
-                        [ delta; doneText; terminal ]
+                    runResponses model [ delta; doneText; terminal ]
 
                 let turn, deltas = streamed model
 
@@ -4037,271 +3958,236 @@ let private deadlineTests =
     testList
         "provider deadlines"
         [
-            testCaseTask "Oversized repeated images refuse the turn before transport"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        let history =
-                            request
-                                "fixture-model"
-                                [
-                                    MessageBody.Input(
-                                        Source.User,
-                                        List.replicate 2 (Part.Image(FileRef "large", "image/png"))
-                                    )
-                                ]
-
-                        let files _ _ =
-                            { new MemoryStream() with
-                                override _.Length = ContentMedia.maximumAttachmentBytes / 2L + 1L
-                                override _.Read(_: Span<byte>) = failtest "Over-budget file was read."
-                            }
-                            :> Stream
-
-                        let adapter =
-                            scopeWithTransport
-                                (fun _ _ _ _ _ _ -> failtest "Over-budget request reached transport.")
-                                (apiKeyConfiguration ProviderKind.OpenAi "https://provider.invalid" key)
-                                files
-                                (RegistrationSources createSource)
-                                history.settings
-
-                        let! result = adapter.stream history (fun _ _ -> ()) CancellationToken.None
-                        let error = failed result
-                        Expect.equal error.kind ProviderErrorKind.ContextLimit "host can compact"
-                        Expect.isFalse error.started "never sent"
-                    })
-
-            testCaseTask "stalling response headers are unavailable before the request starts"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        let clock = DeadlineClock()
-
-                        use client =
-                            deadlineClient (fun token ->
-                                task {
-                                    let! _ = stalledRead token
-                                    return new HttpResponseMessage()
-                                })
-
-                        let running =
-                            (testAdapter client clock key).stream
-                                (request "fixture-model" [])
-                                (fun _ _ -> ())
-                                CancellationToken.None
-
-                        let! _ = clock.Next() // Total request deadline.
-                        let! deadline = clock.Next()
-                        Expect.equal deadline.due (TimeSpan.FromSeconds 120.) "headers deadline"
-                        Expect.isTrue (deadline.expire ()) "the pending headers deadline expired"
-                        let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                        let error = failed result
-                        Expect.equal error.kind ProviderErrorKind.Unavailable "header timeout is unavailable"
-                        Expect.isFalse error.started "header timeout can be retried"
-                    })
-
-            testCaseTask "a mid-SSE deadline yields a failure notice and releases the host step"
-            <| fun () ->
-                withKey (fun key ->
-                    Fixtures.withDirectory "mid-sse-deadline" (fun directory ->
-                        task {
-                            let clock = DeadlineClock()
-
-                            let chunks =
-                                Queue<string>(
-                                    [ sse [ """{"type":"response.output_text.delta","delta":"started"}""" ] ]
+            testCaseWithKey "Oversized repeated images refuse the turn before transport"
+            <| fun key ->
+                task {
+                    let history =
+                        request
+                            "fixture-model"
+                            [
+                                MessageBody.Input(
+                                    Source.User,
+                                    List.replicate 2 (Part.Image(FileRef "large", "image/png"))
                                 )
+                            ]
 
-                            use stream =
-                                chunkStream (fun token ->
-                                    if chunks.Count > 0 then
-                                        Task.FromResult(chunks.Dequeue())
-                                    else
-                                        stalledRead token)
+                    let files _ _ =
+                        { new MemoryStream() with
+                            override _.Length = ContentMedia.maximumAttachmentBytes / 2L + 1L
+                            override _.Read(_: Span<byte>) = failtest "Over-budget file was read."
+                        }
+                        :> Stream
 
-                            use client =
-                                deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+                    let adapter =
+                        scopeWithTransport
+                            (fun _ _ _ _ _ _ -> failtest "Over-budget request reached transport.")
+                            (apiKeyConfiguration ProviderKind.OpenAi "https://provider.invalid" key)
+                            files
+                            (RegistrationSources createSource)
+                            history.settings
 
-                            let adapter = testAdapter client clock key
-                            use store = Store.Open directory
-                            use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
+                    let! result = adapter.stream history (fun _ _ -> ()) CancellationToken.None
+                    let error = failed result
+                    Expect.equal error.kind ProviderErrorKind.ContextLimit "host can compact"
+                    Expect.isFalse error.started "never sent"
+                }
 
-                            let root =
-                                host.CreateSession(store, settings "fixture-model")
-                                |> Result.defaultWith failtest
+            testCaseWithKey "stalling response headers are unavailable before the request starts"
+            <| fun key ->
+                task {
+                    let clock = DeadlineClock()
 
-                            host.Send(root.id, [ Part.Text "go" ]) |> Result.defaultWith failtest |> ignore
-                            let! _ = clock.Next() // Total request deadline.
-                            let! _ = clock.Next()
-                            let! _ = clock.Next()
-                            let! deadline = clock.Next()
-                            Expect.equal deadline.due (TimeSpan.FromSeconds 180.) "body inactivity deadline"
-                            Expect.isTrue (deadline.expire ()) "the pending SSE read timed out"
+                    use client =
+                        mockClient (fun _ token ->
+                            task {
+                                let! _ = stalledRead token
+                                return new HttpResponseMessage()
+                            })
 
-                            let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
-                            Expect.isTrue idle "host released the step"
-                            Expect.isFalse (host.Busy()) "the host is idle"
+                    let running = startDeadlineStream client clock key CancellationToken.None
 
-                            match (store.Head root.id).Value.body with
-                            | MessageBody.Notice reason -> Expect.stringContains reason "deadline" "failure notice"
-                            | other -> failtestf "Expected failure notice, got %O" other
-                        }))
+                    let! _ = clock.Next() // Total request deadline.
+                    let! deadline = clock.Next()
+                    Expect.equal deadline.due (TimeSpan.FromSeconds 120.) "headers deadline"
+                    Expect.isTrue (deadline.expire ()) "the pending headers deadline expired"
+                    let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                    let error = failed result
+                    Expect.equal error.kind ProviderErrorKind.Unavailable "header timeout is unavailable"
+                    Expect.isFalse error.started "header timeout can be retried"
+                }
 
-            testCaseTask "an SSE heartbeat resets the deadline and a terminal event disposes the response"
-            <| fun () ->
-                withKey (fun key ->
+            testCaseWithKey "a mid-SSE deadline yields a failure notice and releases the host step"
+            <| fun key ->
+                Fixtures.withDirectory "mid-sse-deadline" (fun directory ->
                     task {
                         let clock = DeadlineClock()
 
-                        let heartbeat =
-                            TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let terminal =
-                            TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let reads = Queue<Task<string>>([ heartbeat.Task; terminal.Task ])
-                        use stream = chunkStream (fun token -> reads.Dequeue().WaitAsync token)
-
-                        use client =
-                            deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
-
-                        let running =
-                            (testAdapter client clock key).stream
-                                (request "fixture-model" [])
-                                (fun _ _ -> ())
-                                CancellationToken.None
-
-                        let! _ = clock.Next() // Total request deadline.
-                        let! _ = clock.Next()
-                        let! _ = clock.Next()
-                        let! firstRead = clock.Next()
-                        heartbeat.SetResult ": heartbeat\n\n"
-                        let! nextRead = clock.Next()
-                        Expect.equal nextRead.due (TimeSpan.FromSeconds 180.) "a new timeout for the next read"
-                        Expect.isFalse (firstRead.expire ()) "heartbeat completed and disarmed the previous read"
-
-                        terminal.SetResult(
-                            sse
-                                [
-                                    """{"type":"response.completed","response":{"status":"completed","output":[]}}"""
-                                ]
-                        )
-
-                        let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                        ok result |> ignore
-                        Expect.isFalse (nextRead.expire ()) "terminal event disarmed the read"
-                        Expect.isFalse stream.CanRead "terminal SSE disposes immediately"
-                    })
-
-            testCaseTask "heartbeats do not renew the total response deadline"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        let clock = DeadlineClock()
-
-                        let heartbeat =
-                            TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let mutable first = true
+                        let chunks = Queue<string>([ sse [ ResponsesEv.outputText "started" ] ])
 
                         use stream =
                             chunkStream (fun token ->
-                                if first then
-                                    first <- false
-                                    heartbeat.Task.WaitAsync token
+                                if chunks.Count > 0 then
+                                    Task.FromResult(chunks.Dequeue())
                                 else
                                     stalledRead token)
 
                         use client =
-                            deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+                            mockClient (fun _ _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
 
-                        let running =
-                            (testAdapter client clock key).stream
-                                (request "fixture-model" [])
-                                (fun _ _ -> ())
-                                CancellationToken.None
+                        let adapter = testAdapter client clock key
+                        use store = Store.Open directory
+                        use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
+
+                        let root =
+                            host.CreateSession(store, settings "fixture-model")
+                            |> Result.defaultWith failtest
+
+                        host.Send(root.id, [ Part.Text "go" ]) |> Result.defaultWith failtest |> ignore
+                        let! _ = clock.Next() // Total request deadline.
+                        let! _ = clock.Next()
+                        let! _ = clock.Next()
+                        let! deadline = clock.Next()
+                        Expect.equal deadline.due (TimeSpan.FromSeconds 180.) "body inactivity deadline"
+                        Expect.isTrue (deadline.expire ()) "the pending SSE read timed out"
+
+                        let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
+                        Expect.isTrue idle "host released the step"
+                        Expect.isFalse (host.Busy()) "the host is idle"
+
+                        match (store.Head root.id).Value.body with
+                        | MessageBody.Notice reason -> Expect.stringContains reason "deadline" "failure notice"
+                        | other -> failtestf "Expected failure notice, got %O" other
+                    })
+
+            testCaseWithKey "an SSE heartbeat resets the deadline and a terminal event disposes the response"
+            <| fun key ->
+                task {
+                    let clock = DeadlineClock()
+
+                    let heartbeat =
+                        TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let terminal =
+                        TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let reads = Queue<Task<string>>([ heartbeat.Task; terminal.Task ])
+                    use stream = chunkStream (fun token -> reads.Dequeue().WaitAsync token)
+
+                    use client =
+                        mockClient (fun _ _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+
+                    let running = startDeadlineStream client clock key CancellationToken.None
+
+                    let! _ = clock.Next() // Total request deadline.
+                    let! _ = clock.Next()
+                    let! _ = clock.Next()
+                    let! firstRead = clock.Next()
+                    heartbeat.SetResult ": heartbeat\n\n"
+                    let! nextRead = clock.Next()
+                    Expect.equal nextRead.due (TimeSpan.FromSeconds 180.) "a new timeout for the next read"
+                    Expect.isFalse (firstRead.expire ()) "heartbeat completed and disarmed the previous read"
+
+                    terminal.SetResult(sse [ ResponsesEv.emptyCompletion ])
+
+                    let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                    ok result |> ignore
+                    Expect.isFalse (nextRead.expire ()) "terminal event disarmed the read"
+                    Expect.isFalse stream.CanRead "terminal SSE disposes immediately"
+                }
+
+            testCaseWithKey "heartbeats do not renew the total response deadline"
+            <| fun key ->
+                task {
+                    let clock = DeadlineClock()
+
+                    let heartbeat =
+                        TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let mutable first = true
+
+                    use stream =
+                        chunkStream (fun token ->
+                            if first then
+                                first <- false
+                                heartbeat.Task.WaitAsync token
+                            else
+                                stalledRead token)
+
+                    use client =
+                        mockClient (fun _ _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+
+                    let running = startDeadlineStream client clock key CancellationToken.None
+
+                    let! total = clock.Next()
+                    let! _ = clock.Next()
+                    let! _ = clock.Next()
+                    let! firstRead = clock.Next()
+                    heartbeat.SetResult ": heartbeat\n\n"
+                    let! nextRead = clock.Next()
+                    Expect.isFalse (firstRead.expire ()) "the heartbeat renews the inactive read"
+                    Expect.equal nextRead.due ProviderHttpStream.bodyInactivityTimeout "idle timer was renewed"
+                    Expect.equal total.due ProviderHttpStream.responseTimeout "independent total deadline"
+                    Expect.isTrue (total.expire ()) "total deadline was still armed"
+                    let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                    Expect.stringContains (failed result).message "total deadline" "reports total time exhaustion"
+                    Expect.isFalse stream.CanRead "response was released"
+                }
+
+            testCaseWithKey "diagnostic deadlines preserve the 429 status and retry header"
+            <| fun key ->
+                task {
+                    for overall in [ false; true ] do
+                        let clock = DeadlineClock()
+                        use stream = chunkStream stalledRead
+
+                        use client =
+                            mockClient (fun _ _ ->
+                                let response = testResponse HttpStatusCode.TooManyRequests stream
+
+                                response.Headers.RetryAfter <-
+                                    Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 7.)
+
+                                Task.FromResult response)
+
+                        let running = startDeadlineStream client clock key CancellationToken.None
 
                         let! total = clock.Next()
                         let! _ = clock.Next()
                         let! _ = clock.Next()
-                        let! firstRead = clock.Next()
-                        heartbeat.SetResult ": heartbeat\n\n"
-                        let! nextRead = clock.Next()
-                        Expect.isFalse (firstRead.expire ()) "the heartbeat renews the inactive read"
-                        Expect.equal nextRead.due ProviderHttpStream.bodyInactivityTimeout "idle timer was renewed"
-                        Expect.equal total.due ProviderHttpStream.responseTimeout "independent total deadline"
-                        Expect.isTrue (total.expire ()) "total deadline was still armed"
+                        let! idle = clock.Next()
+                        let deadline = if overall then total else idle
+                        Expect.isTrue (deadline.expire ()) "diagnostic stalls"
                         let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                        Expect.stringContains (failed result).message "total deadline" "reports total time exhaustion"
-                        Expect.isFalse stream.CanRead "response was released"
-                    })
+                        let error = failed result
+                        Expect.equal error.kind ProviderErrorKind.RateLimit "the HTTP status still applies"
+                        Expect.equal error.retryAfter (Some(TimeSpan.FromSeconds 7.)) "headers still apply"
+                        Expect.isFalse error.started "a diagnostic response did not start generation"
+                }
 
-            testCaseTask "diagnostic deadlines preserve the 429 status and retry header"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        for overall in [ false; true ] do
-                            let clock = DeadlineClock()
-                            use stream = chunkStream stalledRead
+            testCaseWithKey "caller cancellation remains cancellation even when a read deadline is armed"
+            <| fun key ->
+                task {
+                    let clock = DeadlineClock()
+                    use caller = new CancellationTokenSource()
+                    use stream = chunkStream stalledRead
 
-                            use client =
-                                deadlineClient (fun _ ->
-                                    let response = testResponse HttpStatusCode.TooManyRequests stream
+                    use client =
+                        mockClient (fun _ _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
 
-                                    response.Headers.RetryAfter <-
-                                        Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 7.)
+                    let running = startDeadlineStream client clock key caller.Token
 
-                                    Task.FromResult response)
+                    let! _ = clock.Next() // Total request deadline.
+                    let! _ = clock.Next()
+                    let! _ = clock.Next()
+                    let! _ = clock.Next()
+                    caller.Cancel()
 
-                            let running =
-                                (testAdapter client clock key).stream
-                                    (request "fixture-model" [])
-                                    (fun _ _ -> ())
-                                    CancellationToken.None
-
-                            let! total = clock.Next()
-                            let! _ = clock.Next()
-                            let! _ = clock.Next()
-                            let! idle = clock.Next()
-                            let deadline = if overall then total else idle
-                            Expect.isTrue (deadline.expire ()) "diagnostic stalls"
-                            let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                            let error = failed result
-                            Expect.equal error.kind ProviderErrorKind.RateLimit "the HTTP status still applies"
-                            Expect.equal error.retryAfter (Some(TimeSpan.FromSeconds 7.)) "headers still apply"
-                            Expect.isFalse error.started "a diagnostic response did not start generation"
-                    })
-
-            testCaseTask "caller cancellation remains cancellation even when a read deadline is armed"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        let clock = DeadlineClock()
-                        use caller = new CancellationTokenSource()
-                        use stream = chunkStream stalledRead
-
-                        use client =
-                            deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
-
-                        let running =
-                            (testAdapter client clock key).stream
-                                (request "fixture-model" [])
-                                (fun _ _ -> ())
-                                caller.Token
-
-                        let! _ = clock.Next() // Total request deadline.
-                        let! _ = clock.Next()
-                        let! _ = clock.Next()
-                        let! _ = clock.Next()
-                        caller.Cancel()
-
-                        try
-                            let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                            failtestf "Expected caller cancellation, got %O" result
-                        with :? OperationCanceledException as failure ->
-                            Expect.equal failure.CancellationToken caller.Token "cancellation belongs to the caller"
-                    })
+                    try
+                        let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                        failtestf "Expected caller cancellation, got %O" result
+                    with :? OperationCanceledException as failure ->
+                        Expect.equal failure.CancellationToken caller.Token "cancellation belongs to the caller"
+                }
         ]
 
 let private responseRegressionTests =
@@ -4408,12 +4294,7 @@ let private responseRegressionTests =
                     + String.concat "," output
                     + """],"usage":{"output_tokens":12}}}"""
 
-                let turn, _ =
-                    runStream
-                        (ResponsesDialect.step model)
-                        ResponsesDialect.initial
-                        ResponsesDialect.finish
-                        [ terminal ]
+                let turn, _ = runResponses model [ terminal ]
 
                 Expect.equal turn.stop StopReason.OutputLimit "the response ran out of output tokens"
                 Expect.equal turn.reasoning (Some "keptkeptkept") "orphan summaries remain visible"
@@ -4432,12 +4313,7 @@ let private responseRegressionTests =
                         .Replace("response.incomplete", "response.completed")
                         .Replace(@"""status"":""incomplete""", @"""status"":""completed""")
 
-                let turn, _ =
-                    runStream
-                        (ResponsesDialect.step model)
-                        ResponsesDialect.initial
-                        ResponsesDialect.finish
-                        [ complete ]
+                let turn, _ = runResponses model [ complete ]
 
                 Expect.equal
                     (nativeIds turn.native)
@@ -4604,21 +4480,20 @@ let private anthropicRegressionTests =
                     + """},"usage":{"input_tokens":4,"output_tokens":0,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}"""
 
                 let streamed, _ =
-                    runStream
-                        (MessagesDialect.step model)
-                        MessagesDialect.initial
-                        (MessagesDialect.finish model)
+                    runMessages
+                        model
                         [
-                            """{"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":9,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}"""
-                            """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Visible"}}"""
-                            """{"type":"content_block_stop","index":0}"""
-                            """{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"unsafe","name":"sum","input":{}}}"""
-                            """{"type":"content_block_stop","index":1}"""
+                            AnthropicEv.start
+                                """{"usage":{"input_tokens":4,"output_tokens":9,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}"""
+                            AnthropicEv.textBlock 0 "Visible"
+                            AnthropicEv.blockStop 0
+                            AnthropicEv.toolBlock 1 "unsafe" "sum"
+                            AnthropicEv.blockStop 1
                             """{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"explanation":"""
                             + TestJson.text longDetails
                             + """}},"usage":{"input_tokens":null,"output_tokens":0,"cache_read_input_tokens":-1,"cache_creation_input_tokens":null}}"""
                             """{"type":"message_delta","delta":{},"usage":{"output_tokens":null}}"""
-                            """{"type":"message_stop"}"""
+                            AnthropicEv.messageStop
                         ]
 
                 let complete = MessagesDialect.decode model (element full) |> decoded
@@ -4740,10 +4615,8 @@ let private chatRegressionTests =
                     + """]},"finish_reason":"stop"}]}"""
 
                 let streamed, _ =
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
+                    runChat
+                        model
                         [
                             """{"choices":[{"index":0,"finish_reason":"","delta":{"role":"assistant","content":""}}]}"""
                             """{"choices":[{"index":0,"delta":{"extra_content":"""
@@ -4854,121 +4727,119 @@ let private chatRegressionTests =
         ]
 
 let private scopeTests =
-    testCaseTask "native reasoning stays inside the authorized provider and account scope"
-    <| fun () ->
-        withKey (fun key ->
-            task {
-                let config kind =
-                    let config = configuration kind "https://provider.invalid/Case"
+    testCaseWithKey "native reasoning stays inside the authorized provider and account scope"
+    <| fun key ->
+        task {
+            let config kind =
+                let config = configuration kind "https://provider.invalid/Case"
 
-                    match config.definition with
-                    | ProviderDefinition.ChatGpt(endpoint, _) ->
-                        { config with
-                            provider = "shared"
-                            definition = ProviderDefinition.ChatGpt(endpoint, "/tmp/galatea-identity.json")
-                        }
-                    | ProviderDefinition.ApiKey _ ->
-                        { config with provider = "shared" }
-                        |> withApiKey (CredentialSource.Environment key)
+                match config.definition with
+                | ProviderDefinition.ChatGpt(endpoint, _) ->
+                    { config with
+                        provider = "shared"
+                        definition = ProviderDefinition.ChatGpt(endpoint, "/tmp/galatea-identity.json")
+                    }
+                | ProviderDefinition.ApiKey _ ->
+                    { config with provider = "shared" }
+                    |> withApiKey (CredentialSource.Environment key)
 
-                let send (config: ProviderConfiguration) account bearer modelRequest =
-                    task {
-                        let mutable sent = ""
+            let send (config: ProviderConfiguration) account bearer modelRequest =
+                task {
+                    let mutable sent = ""
 
-                        let transport _ _ _ body (event: JsonElement -> Next) _ =
-                            sent <- (RequestPayload.toJson body)
+                    let transport _ _ _ body (event: JsonElement -> Next) _ =
+                        sent <- (RequestPayload.toJson body)
 
-                            let raw =
-                                match config.kind with
-                                | ProviderKind.OpenAi
-                                | ProviderKind.ChatGpt ->
-                                    """{"type":"response.completed","response":""" + responsesTurn + "}"
-                                | ProviderKind.Anthropic -> messagesTurn
-                                | ProviderKind.OpenAiCompat -> chatTurn
+                        let raw =
+                            match config.kind with
+                            | ProviderKind.OpenAi
+                            | ProviderKind.ChatGpt -> ResponsesEv.completed responsesTurn
+                            | ProviderKind.Anthropic -> messagesTurn
+                            | ProviderKind.OpenAiCompat -> chatTurn
 
-                            match event (element raw) with
-                            | Next.Fail failure -> Task.FromResult(Error failure)
-                            | _ -> Task.FromResult(Ok StreamEnd.Complete)
+                        match event (element raw) with
+                        | Next.Fail failure -> Task.FromResult(Error failure)
+                        | _ -> Task.FromResult(Ok StreamEnd.Complete)
 
-                        let sources =
-                            RegistrationSources(fun _ ->
-                                Ok(
-                                    Some
-                                        {
-                                            clientId = "client-id"
-                                            subject = account
-                                            authorize =
-                                                fun _ -> Task.FromResult(Ok [ "Authorization", "Bearer " + bearer ])
-                                        }
-                                ))
+                    let sources =
+                        RegistrationSources(fun _ ->
+                            Ok(
+                                Some
+                                    {
+                                        clientId = "client-id"
+                                        subject = account
+                                        authorize =
+                                            fun _ -> Task.FromResult(Ok [ "Authorization", "Bearer " + bearer ])
+                                    }
+                            ))
 
-                        let adapter =
-                            scopeWithTransport transport config noFiles sources (settings "fixture-model")
+                    let adapter =
+                        scopeWithTransport transport config noFiles sources (settings "fixture-model")
 
-                        let! response = adapter.stream modelRequest (fun _ _ -> ()) CancellationToken.None
-                        return ok response, sent
+                    let! response = adapter.stream modelRequest (fun _ _ -> ()) CancellationToken.None
+                    return ok response, sent
+                }
+
+            let codes =
+                [
+                    ProviderKind.Anthropic, "signed"
+                    ProviderKind.OpenAi, "cipher"
+                    ProviderKind.OpenAiCompat, "marker-thought"
+                    ProviderKind.ChatGpt, "cipher"
+                ]
+
+            for kind, marker in codes do
+                Environment.SetEnvironmentVariable(key, "fixture-key")
+                let config = config kind
+
+                let! first, _ =
+                    send config "subject" "initial-token" (request "fixture-model" [ user "hello" ])
+
+                let replay = continuation "fixture-model" first
+                let! _, same = send config "subject" "refreshed-token" replay
+                Expect.stringContains same marker "the same scope replays native data after authorization"
+
+                let renamed = { config with provider = "renamed" }
+
+                let moved =
+                    { config with
+                        definition = replaceEndpoint "https://provider.invalid/case" config.definition
                     }
 
-                let codes =
-                    [
-                        ProviderKind.Anthropic, "signed"
-                        ProviderKind.OpenAi, "cipher"
-                        ProviderKind.OpenAiCompat, "marker-thought"
-                        ProviderKind.ChatGpt, "cipher"
-                    ]
+                let! _, differentName = send renamed "subject" "initial-token" replay
+                let! _, differentUrl = send moved "subject" "initial-token" replay
+                Environment.SetEnvironmentVariable(key, "replacement-key")
+                let! _, differentAccount = send config "other-subject" "other-token" replay
 
-                for kind, marker in codes do
-                    Environment.SetEnvironmentVariable(key, "fixture-key")
-                    let config = config kind
+                let native = (parse first.native.Value).AsObject()
+                native.Remove "scope" |> ignore
 
-                    let! first, _ =
-                        send config "subject" "initial-token" (request "fixture-model" [ user "hello" ])
-
-                    let replay = continuation "fixture-model" first
-                    let! _, same = send config "subject" "refreshed-token" replay
-                    Expect.stringContains same marker "the same scope replays native data after authorization"
-
-                    let renamed = { config with provider = "renamed" }
-
-                    let moved =
-                        { config with
-                            definition = replaceEndpoint "https://provider.invalid/case" config.definition
+                let legacy =
+                    continuation
+                        "fixture-model"
+                        { first with
+                            native = Some(native.ToJsonString())
                         }
 
-                    let! _, differentName = send renamed "subject" "initial-token" replay
-                    let! _, differentUrl = send moved "subject" "initial-token" replay
-                    Environment.SetEnvironmentVariable(key, "replacement-key")
-                    let! _, differentAccount = send config "other-subject" "other-token" replay
+                Environment.SetEnvironmentVariable(key, "fixture-key")
+                let! _, legacyBody = send config "subject" "initial-token" legacy
 
-                    let native = (parse first.native.Value).AsObject()
-                    native.Remove "scope" |> ignore
+                for body in [ differentName; differentUrl; differentAccount; legacyBody ] do
+                    Expect.isFalse (body.Contains marker) "foreign or legacy reasoning is excluded"
+                    Expect.stringContains body "Checking" "neutral replay preserves assistant text"
 
-                    let legacy =
-                        continuation
-                            "fixture-model"
-                            { first with
-                                native = Some(native.ToJsonString())
-                            }
+            for fromKind, toKind in
+                [
+                    ProviderKind.OpenAi, ProviderKind.ChatGpt
+                    ProviderKind.ChatGpt, ProviderKind.OpenAi
+                ] do
+                let! turn, _ = send (config fromKind) "subject" "token" (request "fixture-model" [])
 
-                    Environment.SetEnvironmentVariable(key, "fixture-key")
-                    let! _, legacyBody = send config "subject" "initial-token" legacy
+                let! _, foreign =
+                    send (config toKind) "subject" "token" (continuation "fixture-model" turn)
 
-                    for body in [ differentName; differentUrl; differentAccount; legacyBody ] do
-                        Expect.isFalse (body.Contains marker) "foreign or legacy reasoning is excluded"
-                        Expect.stringContains body "Checking" "neutral replay preserves assistant text"
-
-                for fromKind, toKind in
-                    [
-                        ProviderKind.OpenAi, ProviderKind.ChatGpt
-                        ProviderKind.ChatGpt, ProviderKind.OpenAi
-                    ] do
-                    let! turn, _ = send (config fromKind) "subject" "token" (request "fixture-model" [])
-
-                    let! _, foreign =
-                        send (config toKind) "subject" "token" (continuation "fixture-model" turn)
-
-                    Expect.isFalse (foreign.Contains "cipher") "the same model ID cannot replay across kinds"
-            })
+                Expect.isFalse (foreign.Contains "cipher") "the same model ID cannot replay across kinds"
+        }
 
 let private persistentScopeTests =
     testList
@@ -5051,107 +4922,104 @@ let private persistentScopeTests =
                             "native scope omits the secret"
                     })
 
-            testCaseTask "fresh adapters replay all dialects with the same directory and key only"
-            <| fun () ->
-                withKey (fun key ->
-                    Fixtures.withDirectory "provider-scope" (fun directory ->
-                        task {
-                            let other = Path.Combine(directory, "other-home")
-                            Fixtures.createPrivateDirectory other
+            testCaseWithKey "fresh adapters replay all dialects with the same directory and key only"
+            <| fun key ->
+                Fixtures.withDirectory "provider-scope" (fun directory ->
+                    task {
+                        let other = Path.Combine(directory, "other-home")
+                        Fixtures.createPrivateDirectory other
 
-                            ProviderScope.loadKey directory
-                            |> Fixtures.requireOk "create provider scope key"
-                            |> ignore
+                        ProviderScope.loadKey directory
+                        |> Fixtures.requireOk "create provider scope key"
+                        |> ignore
 
-                            let path = Path.Combine(directory, "provider-scope.key")
-                            let copy = Path.Combine(other, "provider-scope.key")
-                            File.Copy(path, copy)
-                            File.SetUnixFileMode(copy, File.GetUnixFileMode path)
+                        let path = Path.Combine(directory, "provider-scope.key")
+                        let copy = Path.Combine(other, "provider-scope.key")
+                        File.Copy(path, copy)
+                        File.SetUnixFileMode(copy, File.GetUnixFileMode path)
 
-                            let source = RegistrationSources createSource
+                        let source = RegistrationSources createSource
 
-                            let chat =
-                                chatTurn
-                                    .Replace(
-                                        """"message":{"content":""",
-                                        """"message":{"extra_content":{"google":{"thought_signature":"gemini_message"}},"content":"""
-                                    )
-                                    .Replace(
-                                        """"id":"call_1","type":"function","function":""",
-                                        """"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"gemini_tool"}},"function":"""
-                                    )
+                        let chat =
+                            chatTurn
+                                .Replace(
+                                    """"message":{"content":""",
+                                    """"message":{"extra_content":{"google":{"thought_signature":"gemini_message"}},"content":"""
+                                )
+                                .Replace(
+                                    """"id":"call_1","type":"function","function":""",
+                                    """"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"gemini_tool"}},"function":"""
+                                )
 
-                            let cases =
-                                [
-                                    ProviderKind.OpenAi, responsesTurn, [ "cipher" ]
-                                    ProviderKind.Anthropic, messagesTurn, [ "signed" ]
-                                    ProviderKind.OpenAiCompat,
-                                    chat,
-                                    [ "marker-thought"; "gemini_message"; "gemini_tool" ]
-                                ]
+                        let cases =
+                            [
+                                ProviderKind.OpenAi, responsesTurn, [ "cipher" ]
+                                ProviderKind.Anthropic, messagesTurn, [ "signed" ]
+                                ProviderKind.OpenAiCompat, chat, [ "marker-thought"; "gemini_message"; "gemini_tool" ]
+                            ]
 
-                            for kind, raw, markers in cases do
-                                let config = configuration kind "https://provider.invalid"
+                        for kind, raw, markers in cases do
+                            let config = configuration kind "https://provider.invalid"
 
-                                let config = config |> withApiKey (CredentialSource.Environment key)
+                            let config = config |> withApiKey (CredentialSource.Environment key)
 
-                                let send home (history: ModelRequest) =
-                                    task {
-                                        let loaded =
-                                            ProviderScope.loadKey home |> Fixtures.requireOk "load provider scope key"
+                            let send home (history: ModelRequest) =
+                                task {
+                                    let loaded =
+                                        ProviderScope.loadKey home |> Fixtures.requireOk "load provider scope key"
 
-                                        let mutable submitted = ""
+                                    let mutable submitted = ""
 
-                                        let transport _ _ _ body onEvent _ =
-                                            submitted <- (RequestPayload.toJson body)
+                                    let transport _ _ _ body onEvent _ =
+                                        submitted <- (RequestPayload.toJson body)
 
-                                            match onEvent (element raw) with
-                                            | Next.Fail failure -> Task.FromResult(Error failure)
-                                            | _ -> Task.FromResult(Ok StreamEnd.Complete)
+                                        match onEvent (element raw) with
+                                        | Next.Fail failure -> Task.FromResult(Error failure)
+                                        | _ -> Task.FromResult(Ok StreamEnd.Complete)
 
-                                        let adapter =
-                                            ProviderScope.createAdapter
-                                                (fun _ _ -> None)
-                                                (fun () -> Some loaded)
-                                                false
-                                                transport
-                                                config
-                                                noFiles
-                                                source
-                                                history.settings
+                                    let adapter =
+                                        ProviderScope.createAdapter
+                                            (fun _ _ -> None)
+                                            (fun () -> Some loaded)
+                                            false
+                                            transport
+                                            config
+                                            noFiles
+                                            source
+                                            history.settings
 
-                                        let! result = adapter.stream history (fun _ _ -> ()) CancellationToken.None
-                                        return ok result, submitted
-                                    }
+                                    let! result = adapter.stream history (fun _ _ -> ()) CancellationToken.None
+                                    return ok result, submitted
+                                }
 
-                                let scope (turn: AssistantTurn) =
-                                    Native.decode turn.native.Value |> Option.map _.scope
+                            let scope (turn: AssistantTurn) =
+                                Native.decode turn.native.Value |> Option.map _.scope
 
-                                Environment.SetEnvironmentVariable(key, "fixture-key")
-                                let! initial, _ = send directory (request "fixture-model" [ user "calculate" ])
-                                let replay = continuation "fixture-model" initial
-                                let! restarted, matching = send directory replay
-                                Expect.isSome (scope initial) "stored native has a scope"
-                                Expect.equal (scope restarted) (scope initial) "scope survived reload"
+                            Environment.SetEnvironmentVariable(key, "fixture-key")
+                            let! initial, _ = send directory (request "fixture-model" [ user "calculate" ])
+                            let replay = continuation "fixture-model" initial
+                            let! restarted, matching = send directory replay
+                            Expect.isSome (scope initial) "stored native has a scope"
+                            Expect.equal (scope restarted) (scope initial) "scope survived reload"
+
+                            for marker in markers do
+                                Expect.stringContains matching marker "same scope replays native data"
+
+                            let! moved, movedBody = send other replay
+                            Environment.SetEnvironmentVariable(key, "replacement-key")
+                            let! rotated, rotatedBody = send directory replay
+
+                            for turn, body in [ moved, movedBody; rotated, rotatedBody ] do
+                                Expect.notEqual
+                                    (scope turn)
+                                    (scope initial)
+                                    "scope changes with credentials or directory"
+
+                                Expect.stringContains body "Checking" "neutral replay keeps visible history"
 
                                 for marker in markers do
-                                    Expect.stringContains matching marker "same scope replays native data"
-
-                                let! moved, movedBody = send other replay
-                                Environment.SetEnvironmentVariable(key, "replacement-key")
-                                let! rotated, rotatedBody = send directory replay
-
-                                for turn, body in [ moved, movedBody; rotated, rotatedBody ] do
-                                    Expect.notEqual
-                                        (scope turn)
-                                        (scope initial)
-                                        "scope changes with credentials or directory"
-
-                                    Expect.stringContains body "Checking" "neutral replay keeps visible history"
-
-                                    for marker in markers do
-                                        Expect.isFalse (body.Contains marker) "mismatched scopes omit native data"
-                        }))
+                                    Expect.isFalse (body.Contains marker) "mismatched scopes omit native data"
+                    })
 
             testCaseTask "concurrent first writes leave one private raw key"
             <| fun () ->
@@ -5241,10 +5109,8 @@ let private boundaryRegressionTests =
                     Expect.equal normal.usage.input 20L reason
 
                     let streamed, _ =
-                        runStream
-                            (ChatDialect.step model)
-                            ChatDialect.initial
-                            (ChatDialect.finish model StreamEnd.Done)
+                        runChat
+                            model
                             [
                                 """{"choices":[{"index":0,"delta":{"content":"visible","reasoning_content":"thought","tool_calls":[{"id":"partial","function":{"name":"sum","arguments":"{"}},{"id":"complete","function":{"name":"sum","arguments":"{}"}}]}}],"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":3}}}"""
                                 (sprintf
@@ -5277,14 +5143,9 @@ let private boundaryRegressionTests =
                 let signed =
                     """{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"one","extra_content":{"google":{"thought_signature":"signed"}}}],"extra_content":{"google":{"thought_signature":"signed"}}}}]}"""
 
-                let stop = """{"choices":[{"index":0,"finish_reason":"tool_calls"}]}"""
+                let stop = ChatEv.finish "tool_calls"
 
-                let turn, _ =
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
-                        [ start; signed; stop ]
+                let turn, _ = runChat model [ start; signed; stop ]
 
                 Expect.equal
                     (turn.calls |> List.map (fun call -> call.id, call.arguments))
@@ -5319,12 +5180,7 @@ let private boundaryRegressionTests =
                 let anonymous =
                     """{"choices":[{"index":0,"delta":{"tool_calls":[{"extra_content":{"google":{"thought_signature":"anonymous"}}}]}}]}"""
 
-                let turn, _ =
-                    runStream
-                        (ChatDialect.step model)
-                        ChatDialect.initial
-                        (ChatDialect.finish model StreamEnd.Done)
-                        [ single; anonymous; stop ]
+                let turn, _ = runChat model [ single; anonymous; stop ]
 
                 Expect.stringContains turn.native.Value "anonymous" "single candidate receives the signature"
 
@@ -5373,33 +5229,29 @@ let private boundaryRegressionTests =
                     Expect.equal turn.usage.output 7L "usage"
                     checkReplay expected turn
 
-                    let start = """{"type":"message_start","message":{"type":"message"}}"""
+                    let start = AnthropicEv.start """{"type":"message"}"""
 
-                    let head =
-                        """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"complete","name":"sum","input":{}}}"""
+                    let head = AnthropicEv.toolBlock 0 "complete" "sum"
 
-                    let stop =
-                        sprintf """{"type":"message_delta","delta":{"stop_reason":"%s"}}""" reason
+                    let stop = AnthropicEv.stop reason
 
                     let turn, _ =
-                        runStream
-                            (MessagesDialect.step model)
-                            MessagesDialect.initial
-                            (MessagesDialect.finish model)
+                        runMessages
+                            model
                             [
                                 start
                                 head
-                                """{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"""
-                                """{"type":"content_block_stop","index":0}"""
-                                """{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":"signed"}}"""
-                                """{"type":"content_block_stop","index":1}"""
-                                """{"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"redacted-payload"}}"""
-                                """{"type":"content_block_stop","index":2}"""
-                                """{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"visible"}}"""
-                                """{"type":"content_block_stop","index":3}"""
-                                """{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"partial","name":"sum","input":{}}}"""
+                                AnthropicEv.input 0 "{}"
+                                AnthropicEv.blockStop 0
+                                AnthropicEv.blockStart 1 """{"type":"thinking","thinking":"","signature":"signed"}"""
+                                AnthropicEv.blockStop 1
+                                AnthropicEv.blockStart 2 """{"type":"redacted_thinking","data":"redacted-payload"}"""
+                                AnthropicEv.blockStop 2
+                                AnthropicEv.textBlock 3 "visible"
+                                AnthropicEv.blockStop 3
+                                AnthropicEv.toolBlock 4 "partial" "sum"
                                 stop
-                                """{"type":"message_stop"}"""
+                                AnthropicEv.messageStop
                             ]
 
                     checkReplay expected turn
@@ -5422,16 +5274,14 @@ let private boundaryRegressionTests =
                 let model = resolved ProviderKind.Anthropic "claude-opus-5-5"
 
                 let turn, _ =
-                    runStream
-                        (MessagesDialect.step model)
-                        MessagesDialect.initial
-                        (MessagesDialect.finish model)
+                    runMessages
+                        model
                         [
-                            """{"type":"message_start","message":{"content":[],"stop_reason":null}}"""
-                            """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"empty","name":"probe","input":{}}}"""
-                            """{"type":"content_block_stop","index":0}"""
-                            """{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"""
-                            """{"type":"message_stop"}"""
+                            AnthropicEv.start """{"content":[],"stop_reason":null}"""
+                            AnthropicEv.toolBlock 0 "empty" "probe"
+                            AnthropicEv.blockStop 0
+                            AnthropicEv.stop "tool_use"
+                            AnthropicEv.messageStop
                         ]
 
                 Expect.equal turn.stop StopReason.ToolUse "tool use completed"
@@ -5555,53 +5405,49 @@ let private boundaryRegressionTests =
                         (Directory.GetFileSystemEntries directory)
                         "failed publication cleans its staging file")
 
-            testCaseTask "scope key failure preserves API-key inference with neutral history"
-            <| fun () ->
-                withKey (fun key ->
-                    Fixtures.withDirectory "failed-scope" (fun directory ->
-                        task {
-                            File.WriteAllText(Path.Combine(directory, "provider-scope.key"), "bad")
-                            let config = configuration ProviderKind.OpenAiCompat "https://proxy.invalid/v1"
+            testCaseWithKey "scope key failure preserves API-key inference with neutral history"
+            <| fun key ->
+                Fixtures.withDirectory "failed-scope" (fun directory ->
+                    task {
+                        File.WriteAllText(Path.Combine(directory, "provider-scope.key"), "bad")
+                        let config = configuration ProviderKind.OpenAiCompat "https://proxy.invalid/v1"
 
-                            let config = config |> withApiKey (CredentialSource.Environment key)
+                        let config = config |> withApiKey (CredentialSource.Environment key)
 
-                            let configured = settings "fixture-model"
-                            let model = resolveModel config configured fixtureScope
-                            let history = ChatDialect.decode model (element chatTurn) |> decoded
+                        let configured = settings "fixture-model"
+                        let model = resolveModel config configured fixtureScope
+                        let history = ChatDialect.decode model (element chatTurn) |> decoded
 
-                            let transport _ _ _ body onEvent _ =
-                                Expect.isFalse
-                                    ((RequestPayload.toJson body).Contains "marker-thought")
-                                    "credential failure renders neutral history"
+                        let transport _ _ _ body onEvent _ =
+                            Expect.isFalse
+                                ((RequestPayload.toJson body).Contains "marker-thought")
+                                "credential failure renders neutral history"
 
-                                Expect.stringContains
-                                    ((RequestPayload.toJson body))
-                                    "Checking"
-                                    "visible history remains"
+                            Expect.stringContains ((RequestPayload.toJson body)) "Checking" "visible history remains"
 
-                                onEvent (element chatTurn) |> ignore
-                                Task.FromResult(Ok StreamEnd.Complete)
+                            onEvent (element chatTurn) |> ignore
+                            Task.FromResult(Ok StreamEnd.Complete)
 
-                            let adapter =
-                                ProviderScope.createAdapter
-                                    (fun _ _ -> None)
-                                    (fun () -> ProviderScope.loadKey directory |> Result.toOption)
-                                    false
-                                    transport
-                                    config
-                                    noFiles
-                                    (RegistrationSources createSource)
-                                    configured
+                        let adapter =
+                            ProviderScope.createAdapter
+                                (fun _ _ -> None)
+                                (fun () -> ProviderScope.loadKey directory |> Result.toOption)
+                                false
+                                transport
+                                config
+                                noFiles
+                                (RegistrationSources createSource)
+                                configured
 
-                            let! result =
-                                adapter.stream
-                                    (continuation "fixture-model" history)
-                                    (fun _ _ -> ())
-                                    CancellationToken.None
+                        let! result =
+                            adapter.stream
+                                (continuation "fixture-model" history)
+                                (fun _ _ -> ())
+                                CancellationToken.None
 
-                            let turn = result |> Result.defaultWith (fun error -> failtest error.message)
-                            Expect.isNone turn.native "failed key cannot produce replay data"
-                        }))
+                        let turn = result |> Result.defaultWith (fun error -> failtest error.message)
+                        Expect.isNone turn.native "failed key cannot produce replay data"
+                    })
 
             testCaseTask "host services start with unusable scope keys before API-key requests"
             <| fun () ->
@@ -5649,66 +5495,63 @@ let private boundaryRegressionTests =
                     Expect.equal (int (File.GetUnixFileMode first)) 0o700 "private ancestor"
                     Expect.equal (int (File.GetUnixFileMode leaf)) 0o700 "private parent")
 
-            testCaseTask "scope key sync failure after publication recovers on the next API-key request"
-            <| fun () ->
-                withKey (fun key ->
-                    Fixtures.withDirectory "scope-sync-recovery" (fun directory ->
-                        task {
-                            let mutable loads = 0
+            testCaseWithKey "scope key sync failure after publication recovers on the next API-key request"
+            <| fun key ->
+                Fixtures.withDirectory "scope-sync-recovery" (fun directory ->
+                    task {
+                        let mutable loads = 0
 
-                            let load () =
-                                loads <- loads + 1
+                        let load () =
+                            loads <- loads + 1
 
-                                ProviderScope.loadKeyWithSync
-                                    (fun _ -> raise (IOException "injected directory sync failure"))
-                                    directory
+                            ProviderScope.loadKeyWithSync
+                                (fun _ -> raise (IOException "injected directory sync failure"))
+                                directory
 
-                            let keyMaterial = Galatea.App.Backend.Composition.cachedScopeKey load
+                        let keyMaterial = Galatea.App.Backend.Composition.cachedScopeKey load
 
-                            let config =
-                                apiKeyConfiguration ProviderKind.OpenAiCompat "https://proxy.invalid/v1" key
+                        let config =
+                            apiKeyConfiguration ProviderKind.OpenAiCompat "https://proxy.invalid/v1" key
 
-                            let mutable bodies = []
+                        let mutable bodies = []
 
-                            let transport _ _ _ body onEvent _ =
-                                bodies <- parseRendered body :: bodies
-                                onEvent (element chatTurn) |> ignore
-                                Task.FromResult(Ok StreamEnd.Complete)
+                        let transport _ _ _ body onEvent _ =
+                            bodies <- parseRendered body :: bodies
+                            onEvent (element chatTurn) |> ignore
+                            Task.FromResult(Ok StreamEnd.Complete)
 
-                            let adapter =
-                                ProviderScope.createAdapter
-                                    (fun _ _ -> None)
-                                    keyMaterial
-                                    false
-                                    transport
-                                    config
-                                    noFiles
-                                    (RegistrationSources createSource)
-                                    (settings "fixture-model")
+                        let adapter =
+                            ProviderScope.createAdapter
+                                (fun _ _ -> None)
+                                keyMaterial
+                                false
+                                transport
+                                config
+                                noFiles
+                                (RegistrationSources createSource)
+                                (settings "fixture-model")
 
-                            let infer req =
-                                adapter.stream req (fun _ _ -> ()) CancellationToken.None
+                        let infer req =
+                            adapter.stream req (fun _ _ -> ()) CancellationToken.None
 
-                            let! first = infer (request "fixture-model" [ user "first" ])
-                            Expect.isNone (ok first).native "first request uses neutral scope"
+                        let! first = infer (request "fixture-model" [ user "first" ])
+                        Expect.isNone (ok first).native "first request uses neutral scope"
 
-                            Expect.isTrue
-                                (File.Exists(Path.Combine(directory, "provider-scope.key")))
-                                "key was published"
+                        Expect.isTrue (File.Exists(Path.Combine(directory, "provider-scope.key"))) "key was published"
 
-                            let! second = infer (request "fixture-model" [ user "second" ])
-                            let second = ok second
-                            Expect.isSome second.native "second request reads the published key"
-                            let! third = infer (continuation "fixture-model" second)
-                            Expect.equal (ok third).native second.native "native scope remains stable"
+                        let! second = infer (request "fixture-model" [ user "second" ])
+                        let second = ok second
+                        Expect.isSome second.native "second request reads the published key"
+                        let! third = infer (continuation "fixture-model" second)
+                        Expect.equal (ok third).native second.native "native scope remains stable"
 
-                            Expect.stringContains
-                                ((List.head bodies).ToJsonString())
-                                "marker-thought"
-                                "third request replays native history"
+                        Expect.stringContains
+                            ((List.head bodies).ToJsonString())
+                            "marker-thought"
+                            "third request replays native history"
 
-                            Expect.equal loads 2 "success is cached"
-                        }))
+                        Expect.equal loads 2 "success is cached"
+                    })
 
             testCaseTask "SSE rejects duplicate keys and invalid property names before delivering an event"
             <| fun () ->
@@ -5723,7 +5566,7 @@ let private boundaryRegressionTests =
                             """{"nested":{"\uDC00":1}}"""
                         ] do
                         use client =
-                            deadlineClient (fun _ ->
+                            mockClient (fun _ _ ->
                                 let stream = new MemoryStream(Encoding.UTF8.GetBytes(sse [ raw ]))
                                 Task.FromResult(testResponse HttpStatusCode.OK stream))
 
@@ -5750,413 +5593,362 @@ let private boundaryRegressionTests =
                         | Ok _ -> failtestf "Malformed SSE was accepted: %s" raw
                 }
 
-            testCaseTask "all streamed dialects replay native data after event documents are disposed"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        let cases =
+            testCaseWithKey "all streamed dialects replay native data after event documents are disposed"
+            <| fun key ->
+                task {
+                    let cases =
+                        [
+                            ProviderKind.OpenAi,
                             [
+                                ResponsesEv.outputItem
+                                    0
+                                    """{"type":"reasoning","id":"rs_1","encrypted_content":"responses_cipher"}"""
+                                ResponsesEv.outputItem
+                                    1
+                                    """{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Checking"}]}"""
+                                """{"type":"response.completed","response":{"status":"completed"}}"""
+                            ],
+                            [ "responses_cipher" ]
+                            ProviderKind.Anthropic,
+                            [
+                                AnthropicEv.start """{"type":"message","usage":{"input_tokens":4}}"""
+                                AnthropicEv.blockStart
+                                    0
+                                    """{"type":"thinking","thinking":"brief","signature":"messages_signed"}"""
+                                AnthropicEv.blockStop 0
+                                AnthropicEv.textBlock 1 "Checking"
+                                AnthropicEv.blockStop 1
+                                AnthropicEv.stopWithUsage "end_turn" 5
+                                AnthropicEv.messageStop
+                            ],
+                            [ "messages_signed" ]
+                            ProviderKind.OpenAiCompat,
+                            [
+                                """{"choices":[{"index":0,"delta":{"content":"Checking","reasoning_content":"chat_thought","extra_content":{"google":{"thought_signature":"chat_message"}},"tool_calls":[{"index":0,"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"chat_tool"}},"function":{"name":"sum","arguments":"{\"value\":1}"}}]}}]}"""
+                                ChatEv.finish "tool_calls"
+                                "[DONE]"
+                            ],
+                            [ "chat_thought"; "chat_message"; "chat_tool" ]
+                        ]
+
+                    for kind, events, markers in cases do
+                        let payload = Encoding.UTF8.GetBytes(sse events)
+                        let bodies = ResizeArray<string>()
+
+                        use client =
+                            mockClient (fun request token ->
+                                task {
+                                    let! body = (nonNull request.Content).ReadAsStringAsync token
+                                    bodies.Add body
+                                    return testResponse HttpStatusCode.OK (new MemoryStream(payload))
+                                })
+
+                        let config = apiKeyConfiguration kind "http://provider.invalid" key
+                        let adapter = testAdapterFor client TimeProvider.System config
+
+                        let stream input =
+                            adapter.stream input (fun _ _ -> ()) CancellationToken.None
+
+                        let! first = stream (request config.model [ user "calculate" ])
+                        let turn = ok first
+                        Expect.isSome turn.native kind.key
+
+                        let next =
+                            if turn.calls.IsEmpty then
+                                request config.model [ user "calculate"; MessageBody.Assistant turn; user "explain" ]
+                            else
+                                continuation config.model turn
+
+                        let! replayed = stream next
+                        ok replayed |> ignore
+
+                        for marker in markers do
+                            Expect.stringContains turn.native.Value marker "retained in native data"
+                            Expect.stringContains bodies[1] marker "replayed in the next HTTP request"
+                }
+
+            testCaseWithKey "HTTP checks media types and skips blank payloads only for SSE"
+            <| fun key ->
+                task {
+                    let stream = sse [ ResponsesEv.completed responsesTurn ]
+
+                    for media, body, accepted in
+                        [
+                            "Application/JSON", responsesTurn, true
+                            "Text/Event-Stream; charset=utf-8", "data:\n\ndata:    \n\n" + stream, true
+                            "", stream, true
+                            "application/json", "", false
+                            "application/json", "   ", false
+                            "text/plain", stream, false
+                            "text/html", stream, false
+                        ] do
+                        use client =
+                            mockClient (fun _ _ ->
+                                let content = new ByteArrayContent(Encoding.UTF8.GetBytes body)
+
+                                if media <> "" then
+                                    content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse media
+
+                                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content)))
+
+                        let! observed =
+                            (testAdapter client TimeProvider.System key).stream
+                                (request "fixture-model" [])
+                                (fun _ _ -> ())
+                                CancellationToken.None
+
+                        if accepted then
+                            Expect.isOk observed media
+                        else
+                            let expected =
+                                if media = "application/json" then
+                                    "Provider JSON must be valid JSON"
+                                else
+                                    "Expected application/json or text/event-stream"
+
+                            Expect.stringContains (failed observed).message expected media
+                }
+
+            testCaseWithKey "normalized endpoints send the same HTTP request URL and share native scope"
+            <| fun key ->
+                task {
+                    use client =
+                        mockClient (fun request _ ->
+                            Expect.equal
+                                (nonNull request.RequestUri).OriginalString
+                                "https://api.openai.com/v1/responses"
+                                "request URI"
+
+                            let content = new StringContent(responsesTurn, Encoding.UTF8, "application/json")
+
+                            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content)))
+
+                    let infer endpoint =
+                        task {
+                            let openai =
+                                TestJson.objectValue [ "kind", "openai"; "base_url", endpoint; "key_env", key ]
+
+                            let providers = TestJson.objectValue [ "openai", openai ]
+                            let model = TestJson.objectValue [ "provider", "openai"; "model", "gpt-5.4-mini" ]
+                            let raw = jsonObject [ "providers", providers; "model", model ]
+
+                            let config =
+                                (Config.parse raw |> Fixtures.requireOk "provider configuration").model.Value
+
+                            Expect.isTrue config.isDefaultEndpoint "official endpoint"
+                            Expect.equal config.baseUrl "https://api.openai.com/v1" "canonical base URL"
+                            let adapter = testAdapterFor client TimeProvider.System config
+
+                            let! turn =
+                                adapter.stream (request config.model []) (fun _ _ -> ()) CancellationToken.None
+
+                            return str (at "scope" (parse (ok turn).native.Value))
+                        }
+
+                    let! first = infer "https://api.openai.com/v1 "
+                    let! equivalent = infer " HTTPS://API.OPENAI.COM:443/v1/ "
+                    Expect.equal equivalent first "equivalent endpoints share scope"
+                }
+
+            testCaseWithKey "official adaptive Messages classifiers send low effort without thinking display"
+            <| fun key ->
+                task {
+                    for kind, endpoint, model, effort, expected in
+                        [
+                            ProviderKind.Anthropic, "https://api.anthropic.com", "claude-opus-5-5", None, Some "low"
+                            ProviderKind.Anthropic,
+                            "https://api.anthropic.com",
+                            "claude-opus-5-5",
+                            Some "high",
+                            Some "high"
+                            ProviderKind.Anthropic, "https://proxy.invalid/v1", "claude-opus-5-5", None, None
+                            ProviderKind.Anthropic, "https://api.anthropic.com", "claude-haiku-4-5-20251001", None, None
+                            ProviderKind.OpenAiCompat, "https://proxy.invalid/v1", "claude-opus-5-5", None, None
+                        ] do
+                        use client =
+                            mockClient (fun request cancellation ->
+                                task {
+                                    let! raw = (nonNull request.Content).ReadAsStringAsync cancellation
+                                    let body = parse raw
+                                    Expect.isNull (at "thinking" body) "classifier omits thinking"
+
+                                    let actual = at "output_config.effort" body |> Option.ofObj |> Option.map str
+
+                                    Expect.equal actual expected "classifier effort"
+
+                                    let reply =
+                                        if kind = ProviderKind.Anthropic then
+                                            messagesTurn
+                                        else
+                                            chatTurn
+
+                                    let content = new StringContent(reply, Encoding.UTF8, "application/json")
+
+                                    return new HttpResponseMessage(HttpStatusCode.OK, Content = content)
+                                })
+
+                        let transport =
+                            ProviderHttpStream.readWith
+                                client
+                                TimeProvider.System
+                                ProviderHttpStream.responseHeadersTimeout
+                                ProviderHttpStream.bodyInactivityTimeout
+                                ProviderHttpStream.responseTimeout
+
+                        let adapter =
+                            ProviderScope.createAdapter
+                                (fun _ _ -> None)
+                                (fun () -> None)
+                                true
+                                transport
+                                (apiKeyConfiguration kind endpoint key)
+                                noFiles
+                                (RegistrationSources createSource)
+                                { settings model with effort = effort }
+
+                        let! turn =
+                            adapter.stream
+                                (request model [ user "classify this action" ])
+                                (fun _ _ -> ())
+                                CancellationToken.None
+
+                        Expect.isOk turn "classifier request succeeds"
+                }
+
+            testCaseWithKey "unsafe terminal call candidates never reach the Host task queue"
+            <| fun key ->
+                Fixtures.withDirectory "terminal-call-gates" (fun directory ->
+                    task {
+                        let chat =
+                            sse
+                                [
+                                    """{"choices":[{"index":0,"delta":{"content":"visible","tool_calls":[{"index":0,"id":"call_1","function":{"name":"sum","arguments":"{}"}}]}}]}"""
+                                    """{"choices":[{"index":0,"finish_reason":"cancelled"}]}"""
+                                ]
+
+                        let responses reason =
+                            let incomplete = (parse responsesTurn).AsObject()
+                            incomplete["status"] <- ProviderJson.text "incomplete"
+
+                            incomplete["incomplete_details"] <-
+                                ProviderJson.node [ "reason", ProviderJson.text reason ]
+
+                            sse
+                                [
+                                    """{"type":"response.incomplete","response":"""
+                                    + incomplete.ToJsonString()
+                                    + "}"
+                                ]
+
+                        for name, kind, payload, stop in
+                            [
+                                "cancelled", ProviderKind.OpenAiCompat, chat, StopReason.Other "cancelled"
+                                "filtered",
                                 ProviderKind.OpenAi,
-                                [
-                                    """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"responses_cipher"}}"""
-                                    """{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Checking"}]}}"""
-                                    """{"type":"response.completed","response":{"status":"completed"}}"""
-                                ],
-                                [ "responses_cipher" ]
-                                ProviderKind.Anthropic,
-                                [
-                                    """{"type":"message_start","message":{"type":"message","usage":{"input_tokens":4}}}"""
-                                    """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"brief","signature":"messages_signed"}}"""
-                                    """{"type":"content_block_stop","index":0}"""
-                                    """{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Checking"}}"""
-                                    """{"type":"content_block_stop","index":1}"""
-                                    """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"""
-                                    """{"type":"message_stop"}"""
-                                ],
-                                [ "messages_signed" ]
-                                ProviderKind.OpenAiCompat,
-                                [
-                                    """{"choices":[{"index":0,"delta":{"content":"Checking","reasoning_content":"chat_thought","extra_content":{"google":{"thought_signature":"chat_message"}},"tool_calls":[{"index":0,"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"chat_tool"}},"function":{"name":"sum","arguments":"{\"value\":1}"}}]}}]}"""
-                                    """{"choices":[{"index":0,"finish_reason":"tool_calls"}]}"""
-                                    "[DONE]"
-                                ],
-                                [ "chat_thought"; "chat_message"; "chat_tool" ]
-                            ]
-
-                        for kind, events, markers in cases do
-                            let payload = Encoding.UTF8.GetBytes(sse events)
-                            let bodies = ResizeArray<string>()
-
+                                responses "content_filter",
+                                StopReason.Other "content_filter"
+                                "limited", ProviderKind.OpenAi, responses "max_output_tokens", StopReason.OutputLimit
+                            ] do
                             use client =
-                                new HttpClient(
-                                    { new HttpMessageHandler() with
-                                        override _.SendAsync(request, token) =
-                                            task {
-                                                let! body = (nonNull request.Content).ReadAsStringAsync token
-                                                bodies.Add body
-                                                return testResponse HttpStatusCode.OK (new MemoryStream(payload))
-                                            }
-                                    }
-                                )
+                                mockClient (fun _ _ ->
+                                    let content = new StringContent(payload, Encoding.UTF8, "text/event-stream")
+
+                                    Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content)))
 
                             let config = apiKeyConfiguration kind "http://provider.invalid" key
                             let adapter = testAdapterFor client TimeProvider.System config
 
-                            let stream input =
-                                adapter.stream input (fun _ _ -> ()) CancellationToken.None
+                            let! reply =
+                                adapter.stream (request config.model []) (fun _ _ -> ()) CancellationToken.None
 
-                            let! first = stream (request config.model [ user "calculate" ])
-                            let turn = ok first
-                            Expect.isSome turn.native kind.key
+                            Expect.isEmpty (ok reply).calls "adapter delivers no tool calls"
 
-                            let next =
-                                if turn.calls.IsEmpty then
-                                    request
-                                        config.model
-                                        [ user "calculate"; MessageBody.Assistant turn; user "explain" ]
-                                else
-                                    continuation config.model turn
-
-                            let! replayed = stream next
-                            ok replayed |> ignore
-
-                            for marker in markers do
-                                Expect.stringContains turn.native.Value marker "retained in native data"
-                                Expect.stringContains bodies[1] marker "replayed in the next HTTP request"
-                    })
-
-            testCaseTask "HTTP checks media types and skips blank payloads only for SSE"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        let stream =
-                            sse [ """{"type":"response.completed","response":""" + responsesTurn + "}" ]
-
-                        for media, body, accepted in
-                            [
-                                "Application/JSON", responsesTurn, true
-                                "Text/Event-Stream; charset=utf-8", "data:\n\ndata:    \n\n" + stream, true
-                                "", stream, true
-                                "application/json", "", false
-                                "application/json", "   ", false
-                                "text/plain", stream, false
-                                "text/html", stream, false
-                            ] do
-                            use client =
-                                deadlineClient (fun _ ->
-                                    let content = new ByteArrayContent(Encoding.UTF8.GetBytes body)
-
-                                    if media <> "" then
-                                        content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse media
-
-                                    Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content)))
-
-                            let! observed =
-                                (testAdapter client TimeProvider.System key).stream
-                                    (request "fixture-model" [])
-                                    (fun _ _ -> ())
-                                    CancellationToken.None
-
-                            if accepted then
-                                Expect.isOk observed media
-                            else
-                                let expected =
-                                    if media = "application/json" then
-                                        "Provider JSON must be valid JSON"
-                                    else
-                                        "Expected application/json or text/event-stream"
-
-                                Expect.stringContains (failed observed).message expected media
-                    })
-
-            testCaseTask "normalized endpoints send the same HTTP request URL and share native scope"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        use client =
-                            new HttpClient(
-                                { new HttpMessageHandler() with
-                                    override _.SendAsync(request, _) =
-                                        Expect.equal
-                                            (nonNull request.RequestUri).OriginalString
-                                            "https://api.openai.com/v1/responses"
-                                            "request URI"
-
-                                        let content =
-                                            new StringContent(responsesTurn, Encoding.UTF8, "application/json")
-
-                                        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content))
+                            let tool =
+                                {
+                                    spec = sumTool
+                                    kind = ToolKind.Read
+                                    source = ToolSource.Local "test"
+                                    target = fun _ _ -> Ok(Target.Path "/tmp")
+                                    inlineWait = fun _ -> ToolInlineWait.milliseconds 1000u
+                                    run = fun _ _ _ -> failtest "terminal call was executed"
                                 }
-                            )
 
-                        let infer endpoint =
-                            task {
-                                let raw =
-                                    TestJson.text (
-                                        TestJson.objectValue
-                                            [
-                                                "providers",
-                                                box (
-                                                    Map.ofList
-                                                        [
-                                                            "openai",
-                                                            (TestJson.objectValue
-                                                                [
-                                                                    "kind", box ("openai")
-                                                                    "base_url", box (endpoint)
-                                                                    "key_env", box (key)
-                                                                ])
-                                                        ]
-                                                )
-                                                "model",
-                                                box (
-                                                    (TestJson.objectValue
-                                                        [ "provider", box ("openai"); "model", box ("gpt-5.4-mini") ])
-                                                )
-                                            ]
-                                    )
-
-                                let config =
-                                    (Config.parse raw |> Fixtures.requireOk "provider configuration").model.Value
-
-                                Expect.isTrue config.isDefaultEndpoint "official endpoint"
-                                Expect.equal config.baseUrl "https://api.openai.com/v1" "canonical base URL"
-                                let adapter = testAdapterFor client TimeProvider.System config
-
-                                let! turn =
-                                    adapter.stream (request config.model []) (fun _ _ -> ()) CancellationToken.None
-
-                                return str (at "scope" (parse (ok turn).native.Value))
-                            }
-
-                        let! first = infer "https://api.openai.com/v1 "
-                        let! equivalent = infer " HTTPS://API.OPENAI.COM:443/v1/ "
-                        Expect.equal equivalent first "equivalent endpoints share scope"
-                    })
-
-            testCaseTask "official adaptive Messages classifiers send low effort without thinking display"
-            <| fun () ->
-                withKey (fun key ->
-                    task {
-                        for kind, endpoint, model, effort, expected in
-                            [
-                                ProviderKind.Anthropic,
-                                "https://api.anthropic.com",
-                                "claude-opus-5-5",
-                                None,
-                                Some "low"
-                                ProviderKind.Anthropic,
-                                "https://api.anthropic.com",
-                                "claude-opus-5-5",
-                                Some "high",
-                                Some "high"
-                                ProviderKind.Anthropic, "https://proxy.invalid/v1", "claude-opus-5-5", None, None
-                                ProviderKind.Anthropic,
-                                "https://api.anthropic.com",
-                                "claude-haiku-4-5-20251001",
-                                None,
-                                None
-                                ProviderKind.OpenAiCompat, "https://proxy.invalid/v1", "claude-opus-5-5", None, None
-                            ] do
-                            use client =
-                                new HttpClient(
-                                    { new HttpMessageHandler() with
-                                        override _.SendAsync(request, cancellation) =
-                                            task {
-                                                let! raw = (nonNull request.Content).ReadAsStringAsync cancellation
-                                                let body = parse raw
-                                                Expect.isNull (at "thinking" body) "classifier omits thinking"
-
-                                                let actual =
-                                                    at "output_config.effort" body |> Option.ofObj |> Option.map str
-
-                                                Expect.equal actual expected "classifier effort"
-
-                                                let reply =
-                                                    if kind = ProviderKind.Anthropic then
-                                                        messagesTurn
-                                                    else
-                                                        chatTurn
-
-                                                let content =
-                                                    new StringContent(reply, Encoding.UTF8, "application/json")
-
-                                                return new HttpResponseMessage(HttpStatusCode.OK, Content = content)
-                                            }
-                                    }
-                                )
-
-                            let transport =
-                                ProviderHttpStream.readWith
-                                    client
-                                    TimeProvider.System
-                                    ProviderHttpStream.responseHeadersTimeout
-                                    ProviderHttpStream.bodyInactivityTimeout
-                                    ProviderHttpStream.responseTimeout
-
-                            let adapter =
-                                ProviderScope.createAdapter
-                                    (fun _ _ -> None)
-                                    (fun () -> None)
-                                    true
-                                    transport
-                                    (apiKeyConfiguration kind endpoint key)
-                                    noFiles
-                                    (RegistrationSources createSource)
-                                    { settings model with effort = effort }
-
-                            let! turn =
-                                adapter.stream
-                                    (request model [ user "classify this action" ])
-                                    (fun _ _ -> ())
-                                    CancellationToken.None
-
-                            Expect.isOk turn "classifier request succeeds"
-                    })
-
-            testCaseTask "unsafe terminal call candidates never reach the Host task queue"
-            <| fun () ->
-                withKey (fun key ->
-                    Fixtures.withDirectory "terminal-call-gates" (fun directory ->
-                        task {
-                            let chat =
-                                sse
-                                    [
-                                        """{"choices":[{"index":0,"delta":{"content":"visible","tool_calls":[{"index":0,"id":"call_1","function":{"name":"sum","arguments":"{}"}}]}}]}"""
-                                        """{"choices":[{"index":0,"finish_reason":"cancelled"}]}"""
-                                    ]
-
-                            let responses reason =
-                                let incomplete = (parse responsesTurn).AsObject()
-                                incomplete["status"] <- ProviderJson.text "incomplete"
-
-                                incomplete["incomplete_details"] <-
-                                    ProviderJson.node [ "reason", ProviderJson.text reason ]
-
-                                sse
-                                    [
-                                        """{"type":"response.incomplete","response":"""
-                                        + incomplete.ToJsonString()
-                                        + "}"
-                                    ]
-
-                            for name, kind, payload, stop in
-                                [
-                                    "cancelled", ProviderKind.OpenAiCompat, chat, StopReason.Other "cancelled"
-                                    "filtered",
-                                    ProviderKind.OpenAi,
-                                    responses "content_filter",
-                                    StopReason.Other "content_filter"
-                                    "limited",
-                                    ProviderKind.OpenAi,
-                                    responses "max_output_tokens",
-                                    StopReason.OutputLimit
-                                ] do
-                                use client =
-                                    deadlineClient (fun _ ->
-                                        let content = new StringContent(payload, Encoding.UTF8, "text/event-stream")
-
-                                        Task.FromResult(
-                                            new HttpResponseMessage(HttpStatusCode.OK, Content = content)
-                                        ))
-
-                                let config = apiKeyConfiguration kind "http://provider.invalid" key
-                                let adapter = testAdapterFor client TimeProvider.System config
-
-                                let! reply =
-                                    adapter.stream (request config.model []) (fun _ _ -> ()) CancellationToken.None
-
-                                Expect.isEmpty (ok reply).calls "adapter delivers no tool calls"
-
-                                let tool =
-                                    {
-                                        spec = sumTool
-                                        kind = ToolKind.Read
-                                        source = ToolSource.Local "test"
-                                        target = fun _ _ -> Ok(Target.Path "/tmp")
-                                        inlineWait = fun _ -> ToolInlineWait.milliseconds 1000u
-                                        run = fun _ _ _ -> failtest "terminal call was executed"
-                                    }
-
-                                use store = Store.Open(Path.Combine(directory, name))
-                                use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [ tool ])
-
-                                let root =
-                                    host.CreateSession(
-                                        store,
-                                        { settings config.model with
-                                            tools = Set.singleton sumTool.name
-                                        }
-                                    )
-                                    |> Fixtures.requireOk "session"
-
-                                host.Send(root.id, [ Part.Text "go" ]) |> Fixtures.requireOk "send" |> ignore
-                                let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
-                                Expect.isTrue idle name
-                                Expect.isEmpty (store.Tasks root.id) "Host scheduled no tool tasks"
-
-                                let turns =
-                                    store.Path root.id
-                                    |> List.choose (fun entry ->
-                                        match entry.body with
-                                        | MessageBody.Assistant turn -> Some(turn.stop, turn.calls)
-                                        | _ -> None)
-
-                                Expect.equal turns [ stop, [] ] "Host persisted only the stopped assistant turn"
-                        }))
-
-            testCaseTask "HTTP output-token validation errors do not compact the Host session"
-            <| fun () ->
-                withKey (fun key ->
-                    Fixtures.withDirectory "output-limit-refusal" (fun directory ->
-                        task {
-                            let mutable calls = 0
-
-                            use client =
-                                deadlineClient (fun _ ->
-                                    Interlocked.Increment(&calls) |> ignore
-
-                                    let content =
-                                        new StringContent(
-                                            """{"error":{"message":"max_output_tokens exceeds the maximum number of tokens allowed for output"}}""",
-                                            Encoding.UTF8,
-                                            "application/json"
-                                        )
-
-                                    Task.FromResult(
-                                        new HttpResponseMessage(HttpStatusCode.BadRequest, Content = content)
-                                    ))
-
-                            let adapter = testAdapter client TimeProvider.System key
-                            use store = Store.Open directory
-                            use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
+                            use store = Store.Open(Path.Combine(directory, name))
+                            use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [ tool ])
 
                             let root =
-                                host.CreateSession(store, settings "fixture-model")
+                                host.CreateSession(
+                                    store,
+                                    { settings config.model with
+                                        tools = Set.singleton sumTool.name
+                                    }
+                                )
                                 |> Fixtures.requireOk "session"
-
-                            store.Append(root.id, user "first turn", DateTimeOffset.UtcNow) |> ignore
-
-                            store.Append(
-                                root.id,
-                                MessageBody.Assistant
-                                    { emptyTurn "fixture-model" with
-                                        parts = [ Part.Text "first answer" ]
-                                    },
-                                DateTimeOffset.UtcNow
-                            )
-                            |> ignore
 
                             host.Send(root.id, [ Part.Text "go" ]) |> Fixtures.requireOk "send" |> ignore
                             let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
-                            Expect.isTrue idle "step completes"
-                            Expect.equal calls 1 "no compaction request or retry"
+                            Expect.isTrue idle name
+                            Expect.isEmpty (store.Tasks root.id) "Host scheduled no tool tasks"
 
-                            match (store.Head root.id).Value.body with
-                            | MessageBody.Notice reason ->
-                                Expect.stringContains reason "max_output_tokens" "reports validation error"
-                            | other -> failtestf "Expected validation notice, got %O" other
-                        }))
+                            let turns =
+                                store.Path root.id
+                                |> List.choose (fun entry ->
+                                    match entry.body with
+                                    | MessageBody.Assistant turn -> Some(turn.stop, turn.calls)
+                                    | _ -> None)
+
+                            Expect.equal turns [ stop, [] ] "Host persisted only the stopped assistant turn"
+                    })
+
+            testCaseWithKey "HTTP output-token validation errors do not compact the Host session"
+            <| fun key ->
+                Fixtures.withDirectory "output-limit-refusal" (fun directory ->
+                    task {
+                        let mutable calls = 0
+
+                        use client =
+                            mockClient (fun _ _ ->
+                                Interlocked.Increment(&calls) |> ignore
+
+                                let content =
+                                    new StringContent(
+                                        """{"error":{"message":"max_output_tokens exceeds the maximum number of tokens allowed for output"}}""",
+                                        Encoding.UTF8,
+                                        "application/json"
+                                    )
+
+                                Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest, Content = content)))
+
+                        let adapter = testAdapter client TimeProvider.System key
+                        use store = Store.Open directory
+                        use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
+
+                        let root =
+                            host.CreateSession(store, settings "fixture-model")
+                            |> Fixtures.requireOk "session"
+
+                        store.Append(root.id, user "first turn", DateTimeOffset.UtcNow) |> ignore
+
+                        store.Append(
+                            root.id,
+                            MessageBody.Assistant
+                                { emptyTurn "fixture-model" with
+                                    parts = [ Part.Text "first answer" ]
+                                },
+                            DateTimeOffset.UtcNow
+                        )
+                        |> ignore
+
+                        host.Send(root.id, [ Part.Text "go" ]) |> Fixtures.requireOk "send" |> ignore
+                        let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
+                        Expect.isTrue idle "step completes"
+                        Expect.equal calls 1 "no compaction request or retry"
+
+                        match (store.Head root.id).Value.body with
+                        | MessageBody.Notice reason ->
+                            Expect.stringContains reason "max_output_tokens" "reports validation error"
+                        | other -> failtestf "Expected validation notice, got %O" other
+                    })
 
             testCase "reasoning summary controls requests and leaves opaque replay available"
             <| fun () ->
@@ -6185,16 +5977,12 @@ let private boundaryRegressionTests =
                 Expect.isNull (at "reasoning" (render disabled)) "disabled summary and default effort"
 
                 let turn, deltas =
-                    runStream
-                        (ResponsesDialect.step disabled)
-                        ResponsesDialect.initial
-                        ResponsesDialect.finish
+                    runResponses
+                        disabled
                         [
-                            """{"type":"response.reasoning_summary_text.delta","delta":"private"}"""
-                            """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"cipher"}}"""
-                            """{"type":"response.completed","response":"""
-                            + responsesTurn.Replace(@"""encrypted_content"":""cipher"",", "")
-                            + "}"
+                            ResponsesEv.reasoningSummary "private"
+                            ResponsesEv.outputItem 0 """{"type":"reasoning","id":"rs_1","encrypted_content":"cipher"}"""
+                            ResponsesEv.completed (responsesTurn.Replace(@"""encrypted_content"":""cipher"",", ""))
                         ]
 
                 Expect.isNone turn.reasoning "suppressed summary"
@@ -6558,14 +6346,7 @@ let private modelReasoningTests =
 
                 Expect.equal (parse None body |> Result.map List.length) (Ok 8) "third parties own their IDs"
 
-                let large =
-                    TestJson.text (
-                        (TestJson.objectValue
-                            [
-                                "data",
-                                box ([| for i in 1..1050 -> (TestJson.objectValue [ "id", box (string<int> i) ]) |])
-                            ])
-                    )
+                let large = jsonObject [ "data", modelEntries 1 1050 ]
 
                 Expect.equal (parse None large |> Result.map List.length) (Ok 1000) "gateway catalog bound"
 
@@ -6575,13 +6356,9 @@ let private modelReasoningTests =
                     let query handler token =
                         task {
                             use client =
-                                new HttpClient(
-                                    { new HttpMessageHandler() with
-                                        override _.SendAsync(request, ct) =
-                                            Expect.equal request.Headers.Authorization null "blank key omits header"
-                                            handler ct
-                                    }
-                                )
+                                mockClient (fun request ct ->
+                                    Expect.equal request.Headers.Authorization null "blank key omits header"
+                                    handler ct)
 
                             return! OpenAiModels.queryModelsWith client "https://gateway.test/v1" " " token
                         }
@@ -6667,40 +6444,28 @@ let private modelReasoningTests =
                         let mutable calls = 0
 
                         use client =
-                            new HttpClient(
-                                { new HttpMessageHandler() with
-                                    override _.SendAsync(request, _) =
-                                        let expected =
-                                            if calls = 0 then
-                                                "?limit=100"
-                                            else
-                                                "?limit=100&after_id=page%2F" + cursor calls
+                            mockClient (fun request _ ->
+                                let expected =
+                                    if calls = 0 then
+                                        "?limit=100"
+                                    else
+                                        "?limit=100&after_id=page%2F" + cursor calls
 
-                                        Expect.equal (nonNull request.RequestUri).Query expected "escaped cursor"
-                                        let start = calls * (pageSize - 1)
-                                        calls <- calls + 1
+                                Expect.equal (nonNull request.RequestUri).Query expected "escaped cursor"
+                                let start = calls * (pageSize - 1)
+                                calls <- calls + 1
 
-                                        let body =
-                                            TestJson.text (
-                                                (TestJson.objectValue
-                                                    [
-                                                        "data",
-                                                        box (
-                                                            [|
-                                                                for i in start .. start + pageSize - 1 ->
-                                                                    (TestJson.objectValue [ "id", box (string<int> i) ])
-                                                            |]
-                                                        )
-                                                        "has_more", box (hasMore calls)
-                                                        "last_id", box ("page/" + cursor calls)
-                                                    ])
-                                            )
+                                let body =
+                                    jsonObject
+                                        [
+                                            "data", modelEntries start (start + pageSize - 1)
+                                            "has_more", hasMore calls
+                                            "last_id", box ("page/" + cursor calls)
+                                        ]
 
-                                        let response = new HttpResponseMessage(HttpStatusCode.OK)
-                                        response.Content <- new StringContent(body)
-                                        Task.FromResult response
-                                }
-                            )
+                                let response = new HttpResponseMessage(HttpStatusCode.OK)
+                                response.Content <- new StringContent(body)
+                                Task.FromResult response)
 
                         let! result =
                             AnthropicModels.queryModelsWith
@@ -6727,15 +6492,11 @@ let private modelReasoningTests =
                         + """{"data":[{"id":"one"}],"has_more":true,"last_id":"one"}"""
 
                     use client =
-                        new HttpClient(
-                            { new HttpMessageHandler() with
-                                override _.SendAsync(_, _) =
-                                    calls <- calls + 1
-                                    let response = new HttpResponseMessage(HttpStatusCode.OK)
-                                    response.Content <- new StringContent(page)
-                                    Task.FromResult response
-                            }
-                        )
+                        mockClient (fun _ _ ->
+                            calls <- calls + 1
+                            let response = new HttpResponseMessage(HttpStatusCode.OK)
+                            response.Content <- new StringContent(page)
+                            Task.FromResult response)
 
                     let! result =
                         AnthropicModels.queryModelsWith
@@ -6752,31 +6513,24 @@ let private modelReasoningTests =
             <| fun () ->
                 task {
                     use client =
-                        new HttpClient(
-                            { new HttpMessageHandler() with
-                                override _.SendAsync(request, _) =
-                                    Expect.equal request.Method HttpMethod.Get "method"
+                        mockClient (fun request _ ->
+                            Expect.equal request.Method HttpMethod.Get "method"
 
-                                    Expect.equal
-                                        (nonNull request.RequestUri).AbsoluteUri
-                                        "https://fixture.test/v1/models?limit=100"
-                                        "path"
+                            Expect.equal
+                                (nonNull request.RequestUri).AbsoluteUri
+                                "https://fixture.test/v1/models?limit=100"
+                                "path"
 
-                                    Expect.sequenceEqual
-                                        (request.Headers.GetValues "x-api-key")
-                                        [ "fixture-secret" ]
-                                        "key"
+                            Expect.sequenceEqual (request.Headers.GetValues "x-api-key") [ "fixture-secret" ] "key"
 
-                                    Expect.sequenceEqual
-                                        (request.Headers.GetValues "anthropic-version")
-                                        [ "2026-10-21" ]
-                                        "version"
+                            Expect.sequenceEqual
+                                (request.Headers.GetValues "anthropic-version")
+                                [ "2026-10-21" ]
+                                "version"
 
-                                    let response = new HttpResponseMessage(HttpStatusCode.Forbidden)
-                                    response.Content <- new StringContent("fixture-secret")
-                                    Task.FromResult response
-                            }
-                        )
+                            let response = new HttpResponseMessage(HttpStatusCode.Forbidden)
+                            response.Content <- new StringContent("fixture-secret")
+                            Task.FromResult response)
 
                     let! result =
                         AnthropicModels.queryModelsWith

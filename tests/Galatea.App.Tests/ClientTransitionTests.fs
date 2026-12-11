@@ -14,6 +14,21 @@ open Galatea.App
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
+let private mainState () =
+    ClientState.create (absolutePath "/project") "main"
+
+let private withFocus key region state =
+    { state with
+        interaction =
+            { state.interaction with
+                terminal =
+                    { state.interaction.terminal with
+                        FocusedKey = key
+                        FocusedRegion = region
+                    }
+            }
+    }
+
 let private withEditor key editor state =
     { state with
         interaction =
@@ -22,10 +37,28 @@ let private withEditor key editor state =
             }
     }
 
+let private submitMain id (editor: TextEditor) =
+    ClientDrafts.submitDraft id "main" (EditorKey.Message "main") editor.Text editor.Version
+
+let private refuseRequest id text =
+    note (
+        ServerFrame.Problem
+            {
+                owner = ProblemOwner.Request id
+                code = ProblemCode.Refused
+                text = text
+            }
+    )
+
+let private pickSend pick =
+    List.pick (function
+        | ClientEffect.Send request -> pick request
+        | _ -> None)
+
 let private message effects =
     effects
-    |> List.pick (function
-        | ClientEffect.Send(Request.Message value) -> Some value
+    |> pickSend (function
+        | Request.Message value -> Some value
         | _ -> None)
 
 let private session =
@@ -34,13 +67,16 @@ let private session =
         binding.model = "echo"
     }
 
+let private attachSession snapshot =
+    receive (ServerFrame.Event(HostEvent.Session snapshot))
+
 let private historyRequest effects =
     effects
-    |> List.pick (function
-        | ClientEffect.Send(Request.ReadHistory(id,
-                                                {
-                                                    view = HistoryReadView.Conversation query
-                                                })) -> Some(id, query)
+    |> pickSend (function
+        | Request.ReadHistory(id,
+                              {
+                                  view = HistoryReadView.Conversation query
+                              }) -> Some(id, query)
         | _ -> None)
 
 let private historyItem position =
@@ -66,7 +102,7 @@ let private historyPage id boundary cursor positions state =
                 ]
         )
 
-    (ClientTransition.update 0L) (ClientEvent.Received(HistoryResponseFixtures.notification "s" (id, data))) state
+    receive (HistoryResponseFixtures.notification "s" (id, data)) state
 
 let private existingTests =
     [
@@ -80,29 +116,22 @@ let private existingTests =
                             ClientAction.OpenPanel PanelKind.Settings, ClientAction.ClosePanel
                             ClientAction.OpenSetup, ClientAction.Escape
                         ] do
-                        let initial = ClientState.create (absolutePath "/project") "main"
+                        let initial = mainState ()
 
                         let group =
                             { initial with
                                 active = ActiveSurface.Group "group"
-                                interaction =
-                                    { initial.interaction with
-                                        terminal =
-                                            { initial.interaction.terminal with
-                                                FocusedKey = "channel:group:message"
-                                                FocusedRegion = FocusRegion.Composer.key
-                                            }
-                                    }
                             }
+                            |> withFocus "channel:group:message" FocusRegion.Composer.key
 
-                        let opened, _ = act openAction group
+                        let opened = apply openAction group
 
                         Expect.equal
                             opened.active
                             (ActiveSurface.Session initial.lastSession)
                             "settings switches to the private Session"
 
-                        let closed, _ = act closeAction opened
+                        let closed = apply closeAction opened
 
                         Expect.equal
                             closed.interaction.terminal.FocusedRegion
@@ -116,7 +145,7 @@ let private existingTests =
 
                 testCase "clock advancement leaves pending metadata and presentation alone"
                 <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
                     let initial =
                         { initial with
@@ -141,7 +170,7 @@ let private existingTests =
 
                 testCase "composer Tab completes a slash command and a second Tab accepts it"
                 <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
                     let draft = withEditor (EditorKey.Message "main") (TextEditor("/he")) initial
                     let completed, effects = act ClientAction.ComposerTab draft
 
@@ -160,9 +189,7 @@ let private existingTests =
 
                 testCase "slash pointer acceptance resolves the displayed action instead of the highlighted row"
                 <| fun () ->
-                    let draft =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") (TextEditor "/")
+                    let draft = mainState () |> withEditor (EditorKey.Message "main") (TextEditor "/")
 
                     let accepted, effects =
                         act (ClientAction.AcceptSlash(ClientAction.OpenPanel PanelKind.Status)) draft
@@ -186,7 +213,7 @@ let private existingTests =
                 testCase "composer Enter accepts a slash command using a repeatable conversation identity"
                 <| fun () ->
                     let draft =
-                        ClientState.create (absolutePath "/project") "main"
+                        mainState ()
                         |> withEditor (EditorKey.Message "main") (TextEditor("/new session"))
 
                     let first, effects = act ClientAction.ComposerEnter draft
@@ -208,16 +235,10 @@ let private existingTests =
 
                 testCase "pasting a multiline slash argument keeps intent and validates before clearing the draft"
                 <| fun () ->
-                    let attached =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                        |> fst
+                    let attached = mainState () |> attachSession session |> fst
 
-                    let applyTo state action = act action state |> fst
-                    let typed = applyTo attached (ClientAction.TypeComposerText "/btw ")
-                    let pasted = applyTo typed (ClientAction.PasteComposerText " first\r\nsecond ")
+                    let typed = apply (ClientAction.TypeComposerText "/btw ") attached
+                    let pasted = apply (ClientAction.PasteComposerText " first\r\nsecond ") typed
                     let _, effects = act ClientAction.ComposerEnter pasted
 
                     Expect.exists
@@ -227,18 +248,18 @@ let private existingTests =
                         | _ -> false)
                         "the pasted argument is sent as a side question"
 
-                    let literal = applyTo pasted ClientAction.ComposerDismiss
+                    let literal = apply ClientAction.ComposerDismiss pasted
                     let _, effects = act ClientAction.ComposerEnter literal
                     Expect.equal (message effects).text "/btw  first\nsecond " "Escape sends the literal draft"
 
-                    let whole = applyTo attached (ClientAction.PasteComposerText "/btw whole paste")
+                    let whole = apply (ClientAction.PasteComposerText "/btw whole paste") attached
                     let _, effects = act ClientAction.ComposerEnter whole
                     Expect.equal (message effects).text "/btw whole paste" "whole-command paste stays literal"
 
                     let oversized =
-                        applyTo
-                            typed
+                        apply
                             (ClientAction.PasteComposerText(String('é', ClientLimits.maxQuestionUtf8Bytes / 2 + 1)))
+                            typed
 
                     let kept, effects = act ClientAction.ComposerEnter oversized
                     Expect.isEmpty effects "oversized argument is refused locally"
@@ -251,17 +272,14 @@ let private existingTests =
                 testCase "side answers, disconnects and late refusals stay with the requesting panel"
                 <| fun () ->
 
-                    let attached =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> receive (ServerFrame.Event(HostEvent.Session session))
-                        |> fst
+                    let attached = mainState () |> attachSession session |> fst
 
                     let opened, effects = act (ClientAction.AskSideQuestion "private words") attached
 
                     let id =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Btw(id, "s", "private words")) -> Some id
+                        |> pickSend (function
+                            | Request.Btw(id, "s", "private words") -> Some id
                             | _ -> None)
 
                     let other, _ =
@@ -282,7 +300,7 @@ let private existingTests =
                                 text = "private refusal"
                             }
 
-                    let failed, _ = receive problem opened
+                    let failed = note problem opened
 
                     Expect.equal
                         failed.panel.Value.notice
@@ -291,7 +309,7 @@ let private existingTests =
 
                     let closed, effects = act ClientAction.Escape opened
                     Expect.isEmpty effects "Esc sends no cancel"
-                    let late, _ = receive problem closed
+                    let late = note problem closed
                     Expect.isNone late.panel "dismissed panel stays closed"
                     Expect.equal late.records attached.records "no transcript entry"
 
@@ -300,11 +318,10 @@ let private existingTests =
                          |> Map.exists (fun _ condition -> condition.text = "private refusal"))
                         "late error does not become shared feedback"
 
-                    let disconnected, _ =
-                        ClientTransition.update 0L (ClientEvent.Disconnected "lost") opened
+                    let disconnected, _ = update (ClientEvent.Disconnected "lost") opened
 
                     Expect.isSome disconnected.panel.Value.notice "pending side request reports disconnect"
-                    let _, effects = ClientTransition.update 0L ClientEvent.Reconnected disconnected
+                    let _, effects = update ClientEvent.Reconnected disconnected
 
                     Expect.isFalse
                         (effects
@@ -316,11 +333,10 @@ let private existingTests =
                 testCase "omni acceptance checks current availability and preserves a non-slash draft"
                 <| fun () ->
                     let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") (TextEditor("unsent"))
+                        mainState () |> withEditor (EditorKey.Message "main") (TextEditor("unsent"))
 
                     let query text state =
-                        let opened, _ = act ClientAction.OpenOmniPalette state
+                        let opened = apply ClientAction.OpenOmniPalette state
                         act (ClientAction.SetOmniEditor(TextEditor text)) opened |> fst
 
                     let unavailable, effects =
@@ -396,7 +412,7 @@ let private existingTests =
                             state
 
                     let initial =
-                        ClientState.create (absolutePath "/project") "main"
+                        mainState ()
                         |> withEditor (EditorKey.Message "main") (TextEditor("unsent draft"))
 
                     let loading, effects = update (at "10") initial
@@ -443,11 +459,9 @@ let private existingTests =
                         "loading the kept prefix cannot bring back the stale page"
                 testCase "a new question keeps the conversation reader and its selection in place"
                 <| fun () ->
-                    let emit snapshot =
-                        ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
-                        >> fst
+                    let emit snapshot = attachSession snapshot >> fst
 
-                    let state = ClientState.create (absolutePath "/project") "main" |> emit session
+                    let state = mainState () |> emit session
 
                     let snapshot =
                         { session with
@@ -516,11 +530,7 @@ let private existingTests =
 
                 testCase "double Escape previews history and editing cancels the prime"
                 <| fun () ->
-                    let initial, _ =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            (ClientState.create (absolutePath "/project") "main")
+                    let initial, _ = attachSession session (mainState ())
 
                     let initial =
                         { initial with
@@ -545,7 +555,7 @@ let private existingTests =
                              | _ -> false))
                         "browsing never rewinds"
 
-                    let cancelled, _ = act ClientAction.ClosePanel browsing
+                    let cancelled = apply ClientAction.ClosePanel browsing
                     Expect.isNone cancelled.panel "Escape can leave without changing history"
 
                     let typed, _ =
@@ -554,7 +564,7 @@ let private existingTests =
                     let empty, _ =
                         act (ClientAction.SetEditor(EditorKey.Message "main", TextEditor())) typed
 
-                    let fresh, _ = act ClientAction.Escape empty
+                    let fresh = apply ClientAction.Escape empty
                     Expect.isNone fresh.panel "typing resets the pair"
 
                     let busy =
@@ -573,11 +583,7 @@ let private existingTests =
                 testCase "Escape distinguishes a model step from background task execution"
                 <| fun () ->
                     let select snapshot =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
-                        |> fst
+                        mainState () |> attachSession snapshot |> fst
 
                     let background =
                         select
@@ -615,12 +621,7 @@ let private existingTests =
 
                 testCase "metadata from an old host instance triggers a fresh selected Session read"
                 <| fun () ->
-                    let old =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                        |> fst
+                    let old = mainState () |> attachSession session |> fst
 
                     let cached, noRead = act ClientAction.RefreshSelectedSessionMetadata old
                     Expect.isEmpty noRead "known metadata from the current instance is sufficient"
@@ -651,7 +652,7 @@ let private existingTests =
 
                 testCase "external editor completion preserves a newer revision"
                 <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
                     let key = EditorKey.Message "main"
                     let original = TextEditor "original"
                     let initial = withEditor key original initial
@@ -668,11 +669,10 @@ let private existingTests =
                         "the editor captures a draft revision"
 
                     let newer = original.Replace "newer"
-                    let editing, _ = act (ClientAction.SetEditor(key, newer)) editing
+                    let editing = apply (ClientAction.SetEditor(key, newer)) editing
 
                     let updated, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.ExternalEditFinished(
                                 ExternalEditTarget.Composer key,
                                 original.Version,
@@ -689,9 +689,9 @@ let private existingTests =
 
                 testCase "external editor is disabled by a panel or exit drain"
                 <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let covered, _ = act (ClientAction.OpenPanel PanelKind.Close) initial
-                    let exiting, _ = act (ClientAction.SetExiting true) initial
+                    let initial = mainState ()
+                    let covered = apply (ClientAction.OpenPanel PanelKind.Close) initial
+                    let exiting = apply (ClientAction.SetExiting true) initial
 
                     for state, reason in
                         [
@@ -713,13 +713,10 @@ let private existingTests =
                     let original = TextEditor "original"
 
                     let editing, _ =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor key original
-                        |> act ClientAction.OpenExternalEditor
+                        mainState () |> withEditor key original |> act ClientAction.OpenExternalEditor
 
                     let updated, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.ExternalEditFinished(
                                 ExternalEditTarget.Composer key,
                                 original.Version,
@@ -736,18 +733,15 @@ let private existingTests =
 
                     let readId effects =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.Context })) -> Some id
+                        |> pickSend (function
+                            | Request.ReadHistory(id, { view = HistoryReadView.Context }) -> Some id
                             | _ -> None)
 
-                    let attached =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> receive (ServerFrame.Event(HostEvent.Session session))
-                        |> fst
+                    let attached = mainState () |> attachSession session |> fst
 
                     let opened, effects = act (ClientAction.OpenPanel PanelKind.Context) attached
                     let initial = readId effects
-                    let tools, _ = act ClientAction.BrowseTools opened
+                    let tools = apply ClientAction.BrowseTools opened
 
                     Expect.equal
                         (tools.panel |> Option.map _.name)
@@ -779,7 +773,7 @@ let private existingTests =
                          ]
                          |> List.fold
                              (fun (previous, state, id) snapshot ->
-                                 let next, effects = receive (ServerFrame.Event(HostEvent.Session snapshot)) state
+                                 let next, effects = attachSession snapshot state
                                  let newer = readId effects
                                  Expect.notEqual newer id "Session changes supersede the outstanding read"
                                  id :: previous, next, newer)
@@ -789,8 +783,8 @@ let private existingTests =
 
                     let compact =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Control(id, ControlRequest.Compact("s", None))) -> Some id
+                        |> pickSend (function
+                            | Request.Control(id, ControlRequest.Compact("s", None)) -> Some id
                             | _ -> None)
 
                     Expect.equal
@@ -827,7 +821,7 @@ let private existingTests =
                 testCase "reload dispatches a settings request and displays the result"
                 <| fun () ->
                     let initial =
-                        { ClientState.create (absolutePath "/project") "main" with
+                        { mainState () with
                             connection = ConnectionState.Connected
                         }
 
@@ -838,13 +832,12 @@ let private existingTests =
 
                     let id =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Reload)) -> Some id
+                        |> pickSend (function
+                            | Request.Settings(id, SettingsRequest.Reload) -> Some id
                             | _ -> None)
 
                     let next, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults))))
                             pending
 
@@ -857,11 +850,9 @@ let private existingTests =
                 <| fun () ->
                     let editor = TextEditor("draft kept while changing mode")
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let draft, _ = act ClientAction.TogglePlanMode initial
+                    let draft = apply ClientAction.TogglePlanMode initial
 
                     Expect.equal
                         draft.feedback.transient
@@ -891,8 +882,7 @@ let private existingTests =
                     | _ -> failtest "expected the draft target"
 
                     let accepted, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
                                     "send",
@@ -906,11 +896,7 @@ let private existingTests =
                         SessionPermissionMode.Plan
                         "accepted draft still displays Plan"
 
-                    let observed, _ =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            accepted
+                    let observed, _ = attachSession session accepted
 
                     Expect.equal
                         (ClientState.permissionMode None observed)
@@ -924,32 +910,21 @@ let private existingTests =
                 testCase "rewind preparation restores complete input only after acceptance and keeps newer drafts"
                 <| fun () ->
 
-                    let initial, _ =
-                        update
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            (ClientState.create (absolutePath "/project") "main")
+                    let initial, _ = attachSession session (mainState ())
 
                     let initial =
                         { initial with
                             connection = ConnectionState.Connected
-                            interaction =
-                                { initial.interaction with
-                                    terminal =
-                                        { initial.interaction.terminal with
-                                            FocusedKey = "conversation-item"
-                                            FocusedRegion = "conversation"
-                                        }
-                                }
                         }
+                        |> withFocus "conversation-item" "conversation"
 
-                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Rewind) initial
+                    let opened = apply (ClientAction.OpenPanel PanelKind.Rewind) initial
                     let preparing, effects = act (ClientAction.RewindPrompt "turn-input") opened
 
                     let read =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ })) ->
-                                Some id
+                        |> pickSend (function
+                            | Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ }) -> Some id
                             | _ -> None)
 
                     let draft =
@@ -967,8 +942,8 @@ let private existingTests =
 
                     let control =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Control(id, ControlRequest.Rewind(_, "turn-input"))) -> Some id
+                        |> pickSend (function
+                            | Request.Control(id, ControlRequest.Rewind(_, "turn-input")) -> Some id
                             | _ -> None)
 
                     Expect.equal
@@ -1000,12 +975,12 @@ let private existingTests =
 
                     Expect.isNone (accepted.interaction.focusReturns.surface) "rewind consumes the transcript return"
 
-                    let reopenedPanel, _ = act (ClientAction.OpenPanel PanelKind.Settings) accepted
-                    let returned, _ = act ClientAction.ClosePanel reopenedPanel
+                    let reopenedPanel = apply (ClientAction.OpenPanel PanelKind.Settings) accepted
+                    let returned = apply ClientAction.ClosePanel reopenedPanel
                     Expect.isTrue (ClientState.composerFocused returned) "later panels also return to composer"
 
-                    let closed, _ = act ClientAction.ClosePanel preparing
-                    let reopened, _ = act (ClientAction.OpenPanel PanelKind.Rewind) closed
+                    let closed = apply ClientAction.ClosePanel preparing
+                    let reopened = apply (ClientAction.OpenPanel PanelKind.Rewind) closed
 
                     let ignored, effects =
                         update
@@ -1029,8 +1004,8 @@ let private existingTests =
                             ClientAction.JumpToLatest
                             ClientAction.NewSession "other"
                         ] do
-                        let left, _ = act navigation preparing
-                        let returned, _ = act ClientAction.ClosePanel left
+                        let left = apply navigation preparing
+                        let returned = apply ClientAction.ClosePanel left
 
                         let _, effects =
                             update
@@ -1061,7 +1036,7 @@ let private existingTests =
                 testCase "reference entry and dismissal are complete client transitions"
                 <| fun () ->
 
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
                     let opened = initial |> apply (ClientAction.InsertComposerText "@")
 
                     Expect.isSome opened.interaction.reference "typing a marker opens the picker"
@@ -1108,7 +1083,7 @@ let private existingTests =
                     let queued = HistoryResponseFixtures.queuedUser "s" "m" 2L "while working"
 
                     let state =
-                        ClientState.create (absolutePath "/project") "main"
+                        mainState ()
                         |> at "u"
                         |> message (HistoryResponseFixtures.user "s" "u" None 1L "start")
                         |> message queued
@@ -1158,7 +1133,7 @@ let private existingTests =
                         note (ServerFrame.Event(HostEvent.Message record)) state
 
                     let state =
-                        ClientState.create (absolutePath "/project") "main"
+                        mainState ()
                         |> note (ServerFrame.Event(HostEvent.Session { session with head = Some "x" }))
                         |> message (HistoryResponseFixtures.user "s" "x" None 1L "kept")
                         |> message (HistoryResponseFixtures.user "s" "y" (Some "x") 2L "abandoned")
@@ -1187,8 +1162,8 @@ let private existingTests =
                         )
 
                     let repair revision position state =
-                        let offline, _ = update (ClientEvent.Disconnected "connection closed") state
-                        let online, _ = update ClientEvent.Reconnected offline
+                        let offline = handle (ClientEvent.Disconnected "connection closed") state
+                        let online = handle ClientEvent.Reconnected offline
                         head revision position online
 
                     let page snapshot messages tasks cursor (state, effects) =
@@ -1320,18 +1295,16 @@ let private existingTests =
                         "a cut result is not exact"
 
                     let initial, effects =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.Received(ServerFrame.Event(HostEvent.Session { session with head = Some "a" })))
-                            (ClientState.create (absolutePath "/project") "main")
+                            (mainState ())
 
                     let id, _ = historyRequest effects
 
                     let waiting = HistoryResponseFixtures.task "s" "t2" "c2" "run" TaskRunState.Waiting
 
                     let loaded, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
                                     id,
@@ -1366,11 +1339,11 @@ let private existingTests =
 
                     let state, effects =
                         ClientState.create "/project" "main"
-                        |> ClientTransition.update
-                            0L
-                            (ClientEvent.Received(
+                        |> update (
+                            ClientEvent.Received(
                                 ServerFrame.Event(HostEvent.Session { session with head = Some "new" })
-                            ))
+                            )
+                        )
 
                     let id, _ = historyRequest effects
 
@@ -1429,8 +1402,7 @@ let private existingTests =
                         HistoryResponseFixtures.task "s" "new-task" "same" "run" TaskRunState.Waiting
 
                     let receive event state =
-                        ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Event event)) state
-                        |> fst
+                        update (ClientEvent.Received(ServerFrame.Event event)) state |> fst
 
                     let state =
                         ClientState.create "/project" "main"
@@ -1467,7 +1439,7 @@ let private existingTests =
                             )
                         )
 
-                    let shared = ClientState.create (absolutePath "/project") "main" |> attached
+                    let shared = mainState () |> attached
 
                     let asked, effects = act ClientAction.Quit shared
 
@@ -1509,7 +1481,7 @@ let private existingTests =
                 <| fun () ->
 
                     let item =
-                        ClientState.create (absolutePath "/project") "main"
+                        mainState ()
                         |> apply (ClientAction.OpenPanel PanelKind.Close)
                         |> apply (ClientAction.OpenPanel PanelKind.Item)
 
@@ -1542,7 +1514,7 @@ let private existingTests =
                 <| fun () ->
 
                     let initial =
-                        ClientState.create (absolutePath "/project") "main"
+                        mainState ()
                         |> update (
                             ClientEvent.Act(ClientAction.SetEditor(EditorKey.Message "main", TextEditor("see ")))
                         )
@@ -1678,10 +1650,10 @@ let private existingTests =
                 testCase "reference completion restores the covered docked gate"
                 <| fun () ->
 
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
                     for kind in [ PanelKind.Question; PanelKind.Rename; PanelKind.Rewind; PanelKind.Close ] do
-                        let gate, _ = act (ClientAction.OpenPanel kind) initial
+                        let gate = apply (ClientAction.OpenPanel kind) initial
 
                         let picker, effects = act (ClientAction.TypeComposerText "@") gate
 
@@ -1695,12 +1667,12 @@ let private existingTests =
 
                         Expect.equal picker.coveredPanels gate.coveredPanels "references leave the covered stack alone"
 
-                        let dismissed, _ = act ClientAction.ComposerDismiss picker
+                        let dismissed = apply ClientAction.ComposerDismiss picker
                         Expect.equal dismissed.panel gate.panel "Esc preserves the original gate"
 
-                        let available, _ = update (ClientEvent.PathsFound(searchId, [ "doc.txt" ])) picker
+                        let available = handle (ClientEvent.PathsFound(searchId, [ "doc.txt" ])) picker
 
-                        let completed, _ = act ClientAction.ComposerEnter available
+                        let completed = apply ClientAction.ComposerEnter available
                         Expect.equal completed.panel gate.panel "completion preserves the original gate"
 
                         Expect.equal
@@ -1742,11 +1714,7 @@ let private existingTests =
                 testCase "search reveal and return preserve the originating panel and draft without host callbacks"
                 <| fun () ->
 
-                    let initial, _ =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            (ClientState.create (absolutePath "/project") "main")
+                    let initial, _ = attachSession session (mainState ())
 
                     let opened =
                         initial
@@ -1785,10 +1753,10 @@ let private existingTests =
 
                 testCase "ended Session admission preserves the composer across submission paths"
                 <| fun () ->
-                    let state = ClientState.create (absolutePath "/project") "main"
+                    let state = mainState ()
 
                     let state, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(
                                 ServerFrame.Event(
                                     HostEvent.Session
@@ -1824,10 +1792,7 @@ let private existingTests =
                 testCase "reconnect handles deleted sessions and racing detail reads"
                 <| fun () ->
 
-                    let push value =
-                        update (ClientEvent.Received(ServerFrame.Event(HostEvent.Session value)))
-
-                    let seeded, _ = ClientState.create (absolutePath "/project") "main" |> push session
+                    let seeded, _ = attachSession session (mainState ())
 
                     let seeded, _ =
                         update
@@ -1835,14 +1800,14 @@ let private existingTests =
                             seeded
 
                     Expect.isTrue (seeded.sessions.entries.ContainsKey "s") "foreign deletion has no authority"
-                    let offline, _ = update (ClientEvent.Disconnected "gap") seeded
+                    let offline = handle (ClientEvent.Disconnected "gap") seeded
                     let connected, refresh = update ClientEvent.Reconnected offline
                     let waiting, more = update ClientEvent.Tick connected
 
                     let id =
                         refresh @ more
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.GetSession(id, "s")) -> Some id
+                        |> pickSend (function
+                            | Request.GetSession(id, "s") -> Some id
                             | _ -> None)
 
                     Expect.isNone
@@ -1887,8 +1852,8 @@ let private existingTests =
 
                     let retry =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.GetSession(id, "s")) -> Some id
+                        |> pickSend (function
+                            | Request.GetSession(id, "s") -> Some id
                             | _ -> None)
 
                     let refreshed, _ =
@@ -1901,7 +1866,7 @@ let private existingTests =
                         (Some "s")
                         "same-host retry restores subscription"
 
-                    let removed, _ = update (ClientEvent.Received(ServerFrame.Problem missing)) waiting
+                    let removed = handle (ClientEvent.Received(ServerFrame.Problem missing)) waiting
                     Expect.isFalse (removed.sessions.entries.ContainsKey "s") "deleted detail removed"
                     Expect.isFalse (removed.conversations.ContainsKey "main") "deleted view retired"
                     Expect.isNone (ClientState.conversation removed).session "selection is a new draft"
@@ -1914,7 +1879,7 @@ let private existingTests =
                             head = Some "new-head"
                         }
 
-                    let active, _ = push latest waiting
+                    let active, _ = attachSession latest waiting
 
                     let result, _ =
                         update
@@ -1923,7 +1888,7 @@ let private existingTests =
                             ))
                             active
 
-                    let retained, _ = update (ClientEvent.Received(ServerFrame.Problem missing)) active
+                    let retained = handle (ClientEvent.Received(ServerFrame.Problem missing)) active
 
                     Expect.equal
                         (retained.sessions.detail "s").Value
@@ -1935,7 +1900,7 @@ let private existingTests =
                     let readFirst, _ =
                         update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.SessionDetail(latest)))) waiting
 
-                    let confirmed, _ = push session readFirst
+                    let confirmed, _ = attachSession session readFirst
 
                     Expect.equal
                         (confirmed.sessions.detail "s").Value
@@ -1950,11 +1915,10 @@ let private existingTests =
                 testCase "unchanged long title closes without renaming"
                 <| fun () ->
                     let title = String('x', 4097)
-                    let state = ClientState.create (absolutePath "/project") "main"
+                    let state = mainState ()
 
                     let state, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.Received(
                                 ServerFrame.Event(
                                     HostEvent.Session
@@ -1965,7 +1929,7 @@ let private existingTests =
                             ))
                             state
 
-                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Rename) state
+                    let opened = apply (ClientAction.OpenPanel PanelKind.Rename) state
 
                     let closed, effects =
                         act (ClientAction.PanelGesture(opened.panel.Value.scope, [ ClientAction.RenameSession ])) opened
@@ -1981,23 +1945,18 @@ let private existingTests =
 
                 testCase "a newer metadata response survives an older intervening live snapshot"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
-                    let seeded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            initial
+                    let seeded, _ = attachSession session initial
 
-                    let offline, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "gap") seeded
+                    let offline, _ = update (ClientEvent.Disconnected "gap") seeded
 
-                    let reconnect, requests =
-                        (ClientTransition.update 0L) ClientEvent.Reconnected offline
+                    let reconnect, requests = update ClientEvent.Reconnected offline
 
                     let id =
                         requests
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.GetSession(id, _)) -> Some id
+                        |> pickSend (function
+                            | Request.GetSession(id, _) -> Some id
                             | _ -> None)
 
                     let live =
@@ -2005,10 +1964,7 @@ let private existingTests =
                             state = SessionRunState.Running
                         }
 
-                    let withLive, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session live)))
-                            reconnect
+                    let withLive, _ = attachSession live reconnect
 
                     let newest =
                         { live with
@@ -2018,9 +1974,7 @@ let private existingTests =
 
 
                     let updated, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.SessionDetail(newest))))
-                            withLive
+                        update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.SessionDetail(newest)))) withLive
 
                     Expect.equal
                         (updated.sessions.detail "s").Value.state
@@ -2029,28 +1983,24 @@ let private existingTests =
 
                 testCase "disconnect labels provisional output as incomplete and committed text replaces it"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
-                    let seeded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            initial
+                    let seeded, _ = attachSession session initial
 
                     let streamed, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("s", Some "turn", false, "before"))))
                             seeded
 
-                    let offline, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") streamed
+                    let offline, _ = update (ClientEvent.Disconnected "lost") streamed
 
                     let partial = offline.conversations["main"].items["stream:turn"]
                     Expect.equal partial.availability (Some ContentAvailability.Partial) "loss is explicit"
                     Expect.stringContains partial.label "incomplete" "the visible label identifies the gap"
-                    let online, _ = (ClientTransition.update 0L) ClientEvent.Reconnected offline
+                    let online = handle ClientEvent.Reconnected offline
 
                     let late, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("s", Some "turn", false, "after"))))
                             online
 
@@ -2060,7 +2010,7 @@ let private existingTests =
                         "disjoint fragments are not joined"
 
                     let complete, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 10L "before missing after"))
                             late
 
@@ -2140,9 +2090,7 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor "draft"
 
-                    let created =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let created = mainState () |> withEditor (EditorKey.Message "main") editor
 
                     let initial =
                         { created with
@@ -2154,20 +2102,13 @@ let private existingTests =
                                         { view with
                                             shellHistory = [ "ls"; "pwd" ]
                                         }))
-                            interaction =
-                                { created.interaction with
-                                    terminal =
-                                        { created.interaction.terminal with
-                                            FocusedKey = "main:message"
-                                            FocusedRegion = "composer"
-                                        }
-                                }
                         }
+                        |> withFocus "main:message" "composer"
 
                     let opened, _ =
                         update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) initial
 
-                    let returned, _ = update (ClientEvent.Act ClientAction.ClosePanel) opened
+                    let returned = handle (ClientEvent.Act ClientAction.ClosePanel) opened
 
                     Expect.equal
                         returned.interaction.terminal.FocusedKey
@@ -2214,8 +2155,7 @@ let private existingTests =
                         [ "pwd"; "ls" ]
                         "refusal does not enter history"
 
-                    let bound, effects =
-                        update (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session))) initial
+                    let bound, effects = attachSession session initial
 
                     let reads =
                         effects
@@ -2228,8 +2168,7 @@ let private existingTests =
                         [ "main", (absolutePath "/project") ]
                         "new selected binding requests Git metadata once"
 
-                    let _, sameEffects =
-                        update (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session))) bound
+                    let _, sameEffects = attachSession session bound
 
                     Expect.isEmpty sameEffects "unchanged target does not repeat refresh"
 
@@ -2255,19 +2194,16 @@ let private existingTests =
                             state = SessionRunState.Running
                         }
 
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
-                    let online, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session running)))
-                            initial
+                    let online, _ = attachSession running initial
 
                     let requested, effects = act ClientAction.StopAgent online
 
                     let id =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(ControlRequest(id, _)) -> Some id
+                        |> pickSend (function
+                            | ControlRequest(id, _) -> Some id
                             | _ -> None)
 
                     Expect.isTrue (ClientState.hasPendingCancel "main" requested) "one admission is outstanding"
@@ -2275,7 +2211,7 @@ let private existingTests =
                     Expect.isEmpty repeated "repeated interruption does not duplicate pending admission"
 
                     let accepted, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
                                     id,
@@ -2286,8 +2222,7 @@ let private existingTests =
 
                     Expect.isFalse (ClientState.hasPendingCancel "main" accepted) "receipt retires admission tracking"
 
-                    let offline, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "cancel send lost") requested
+                    let offline, _ = update (ClientEvent.Disconnected "cancel send lost") requested
 
                     let offlineObservation, noSend = act ClientAction.StopAgent offline
                     Expect.isEmpty noSend "disconnected interruption sends nothing"
@@ -2296,13 +2231,9 @@ let private existingTests =
                         (ClientState.hasPendingCancel "main" offlineObservation)
                         "a refused local send cannot latch cancellation"
 
-                    let reconnected, _ =
-                        (ClientTransition.update 0L) ClientEvent.Reconnected offlineObservation
+                    let reconnected, _ = update ClientEvent.Reconnected offlineObservation
 
-                    let refreshed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session running)))
-                            reconnected
+                    let refreshed, _ = attachSession running reconnected
 
                     let _, retry = act ClientAction.StopAgent refreshed
 
@@ -2317,21 +2248,11 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor("message")
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let disconnected, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") initial
+                    let disconnected, _ = update (ClientEvent.Disconnected "lost") initial
 
-                    let rejected, effects =
-                        ClientDrafts.submitDraft
-                            "request"
-                            "main"
-                            (EditorKey.Message "main")
-                            editor.Text
-                            editor.Version
-                            disconnected
+                    let rejected, effects = submitMain "request" editor disconnected
 
                     Expect.isEmpty effects "local refusal sends nothing"
 
@@ -2345,20 +2266,11 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor("from main")
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let switched, _ = act (ClientAction.NewSession "other") initial
+                    let switched = apply (ClientAction.NewSession "other") initial
 
-                    let submitted, effects =
-                        ClientDrafts.submitDraft
-                            "request"
-                            "main"
-                            (EditorKey.Message "main")
-                            editor.Text
-                            editor.Version
-                            switched
+                    let submitted, effects = submitMain "request" editor switched
 
                     let sent = message effects
                     Expect.equal (Message.selector sent) (Some "main") "original conversation owns the message"
@@ -2377,18 +2289,9 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor("first")
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let submitted, _ =
-                        ClientDrafts.submitDraft
-                            "request"
-                            "main"
-                            (EditorKey.Message "main")
-                            editor.Text
-                            editor.Version
-                            initial
+                    let submitted, _ = submitMain "request" editor initial
 
                     Expect.equal
                         submitted.interaction.editors[(EditorKey.Message "main")].Text
@@ -2400,8 +2303,7 @@ let private existingTests =
 
                     let typing = submitted |> withEditor (EditorKey.Message "main") fresh
 
-                    let disconnected, effects =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") typing
+                    let disconnected, effects = update (ClientEvent.Disconnected "lost") typing
 
                     Expect.isEmpty effects "recovery is a pure state transition"
 
@@ -2418,35 +2320,16 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor("first")
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let submitted, _ =
-                        ClientDrafts.submitDraft
-                            "request"
-                            "main"
-                            (EditorKey.Message "main")
-                            editor.Text
-                            editor.Version
-                            initial
+                    let submitted, _ = submitMain "request" editor initial
 
                     let fresh =
                         submitted.interaction.editors[(EditorKey.Message "main")].Insert "second"
 
                     let typing = submitted |> withEditor (EditorKey.Message "main") fresh
 
-                    let refused, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                ServerFrame.Problem
-                                    {
-                                        owner = ProblemOwner.Request "request"
-                                        code = ProblemCode.Refused
-                                        text = "refused"
-                                    }
-                            ))
-                            typing
+                    let refused = refuseRequest "request" "refused" typing
 
                     Expect.equal
                         refused.interaction.editors[(EditorKey.Message "main")].Text
@@ -2467,18 +2350,9 @@ let private existingTests =
                     let captured = TextEditor("first")
                     let edited = captured.Insert " more"
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") edited
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") edited
 
-                    let submitted, effects =
-                        ClientDrafts.submitDraft
-                            "request"
-                            "main"
-                            (EditorKey.Message "main")
-                            captured.Text
-                            captured.Version
-                            initial
+                    let submitted, effects = submitMain "request" captured initial
 
                     Expect.equal (message effects).text "first" "captured snapshot is the submitted message"
 
@@ -2487,17 +2361,7 @@ let private existingTests =
                         "first more"
                         "newer draft is untouched"
 
-                    let refused, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                ServerFrame.Problem
-                                    {
-                                        owner = ProblemOwner.Request "request"
-                                        code = ProblemCode.Refused
-                                        text = "refused"
-                                    }
-                            ))
-                            submitted
+                    let refused = refuseRequest "request" "refused" submitted
 
                     Expect.equal
                         refused.interaction.editors[(EditorKey.Message "main")].Text
@@ -2507,30 +2371,11 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor("alpha beta").SetCursor(2).SetCursor(7, true)
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let submitted, _ =
-                        ClientDrafts.submitDraft
-                            "request"
-                            "main"
-                            (EditorKey.Message "main")
-                            editor.Text
-                            editor.Version
-                            initial
+                    let submitted, _ = submitMain "request" editor initial
 
-                    let refused, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                ServerFrame.Problem
-                                    {
-                                        owner = ProblemOwner.Request "request"
-                                        code = ProblemCode.Refused
-                                        text = "refused"
-                                    }
-                            ))
-                            submitted
+                    let refused = refuseRequest "request" "refused" submitted
 
                     let restored = refused.interaction.editors[(EditorKey.Message "main")]
                     Expect.equal restored.Text editor.Text "text restored"
@@ -2545,28 +2390,17 @@ let private existingTests =
                 <| fun _ ->
                     let editor = TextEditor("request")
 
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
+                    let initial = mainState () |> withEditor (EditorKey.Message "main") editor
 
-                    let submitted, _ =
-                        ClientDrafts.submitDraft
-                            "id"
-                            "main"
-                            (EditorKey.Message "main")
-                            editor.Text
-                            editor.Version
-                            initial
+                    let submitted, _ = submitMain "id" editor initial
 
-                    let offline, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") submitted
+                    let offline, _ = update (ClientEvent.Disconnected "lost") submitted
 
                     let retrying, effects = act (ClientAction.RetryPending "id") offline
                     Expect.isEmpty effects "offline retry does not transmit"
                     Expect.stringContains retrying.notice.Value "Reconnect" "prerequisite is explicit"
 
-                    let reconnected, effects =
-                        (ClientTransition.update 0L) ClientEvent.Reconnected retrying
+                    let reconnected, effects = update ClientEvent.Reconnected retrying
 
                     Expect.isFalse
                         (effects
@@ -2578,7 +2412,7 @@ let private existingTests =
                     Expect.isTrue (reconnected.pending.ContainsKey "id") "original request identity remains available"
                 testCase "capabilities keep the latest query and reject an old page"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
                     let initial =
                         { initial with
@@ -2593,16 +2427,16 @@ let private existingTests =
 
                     let firstId =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
+                        |> pickSend (function
+                            | SettingsRequest(id, _) -> Some id
                             | _ -> None)
 
                     let newer, effects = act (ClientAction.RefreshCapabilities("file", None)) first
 
                     let newerId =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
+                        |> pickSend (function
+                            | SettingsRequest(id, _) -> Some id
                             | _ -> None)
 
                     use oldPage =
@@ -2610,7 +2444,7 @@ let private existingTests =
                             """{"session_id":"s","entries":[{"name":"old","description":"","source":"Galatea","selected":false}],"cursor":"next"}"""
 
                     let stale, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", firstId, oldPage.RootElement)
                             ))
@@ -2627,7 +2461,7 @@ let private existingTests =
                             """{"session_id":"s","entries":[{"name":"new","description":"","source":"Galatea","selected":false}],"cursor":"next"}"""
 
                     let loaded, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", newerId, newPage.RootElement)
                             ))
@@ -2640,8 +2474,8 @@ let private existingTests =
 
                     let pageId =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
+                        |> pickSend (function
+                            | SettingsRequest(id, _) -> Some id
                             | _ -> None)
 
                     use changed =
@@ -2649,7 +2483,7 @@ let private existingTests =
                             """{"session_id":"other","entries":[{"name":"other","description":"","source":"Galatea","selected":false}]}"""
 
                     let rejected, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", pageId, changed.RootElement)
                             ))
@@ -2665,8 +2499,7 @@ let private existingTests =
                     let malformed = CapabilityPage.Draft([], None, Some [])
 
                     let rejected, _ =
-                        ClientTransition.update
-                            0L
+                        update
                             (ClientEvent.Received(ServerFrame.Reply(pageId, HostReply.Capabilities(malformed))))
                             pageRequest
 
@@ -2684,16 +2517,14 @@ let private existingTests =
                 <| fun () ->
                     let requestId effects =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
+                        |> pickSend (function
+                            | Request.Settings(id, SettingsRequest.Capabilities _) -> Some id
                             | _ -> None)
 
-                    let first, effects =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> act (ClientAction.OpenPanel PanelKind.Tools)
+                    let first, effects = mainState () |> act (ClientAction.OpenPanel PanelKind.Tools)
 
                     let oldId = requestId effects
-                    let covered, _ = act (ClientAction.OpenPanel PanelKind.Settings) first
+                    let covered = apply (ClientAction.OpenPanel PanelKind.Settings) first
                     let latest, effects = act (ClientAction.OpenPanel PanelKind.Tools) covered
                     let latestId = requestId effects
 
@@ -2705,7 +2536,7 @@ let private existingTests =
                     let reply id names =
                         ServerFrame.Reply(id, HostReply.Capabilities(CapabilityPage.Draft([], None, Some names)))
                         |> ClientEvent.Received
-                        |> fun event state -> ClientTransition.update 0L event state |> fst
+                        |> fun event state -> update event state |> fst
 
                     let stale = reply oldId [ "stale" ] latest
 
@@ -2728,7 +2559,7 @@ let private existingTests =
 
                 testCase "invalid capability pages preserve accepted entries and own their failure"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
                     let entry: CapabilityEntry =
                         {
@@ -2774,15 +2605,15 @@ let private existingTests =
 
                     let requestId =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
+                        |> pickSend (function
+                            | SettingsRequest(id, _) -> Some id
                             | _ -> None)
 
                     use malformed =
                         JsonDocument.Parse """{"session_id":"s","version":"v1","entries":[]} """
 
                     let failed, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", requestId, malformed.RootElement)
                             ))
@@ -2806,9 +2637,9 @@ let private existingTests =
 
                 testCase "attention opens a server-filtered Sessions view and restores prior filters"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
 
-                    let initial, _ = act (ClientAction.OpenPanel PanelKind.Hub) initial
+                    let initial = apply (ClientAction.OpenPanel PanelKind.Hub) initial
 
                     let initial =
                         initial
@@ -2818,13 +2649,13 @@ let private existingTests =
 
                     let payload =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(_, body)) -> Some body
+                        |> pickSend (function
+                            | Request.Sessions(_, body) -> Some body
                             | _ -> None)
 
                     Expect.isTrue payload.attention_only "server filters before paging"
                     Expect.isNone payload.query "attention shows the full set"
-                    let reopened, _ = act ClientAction.ClosePanel opened
+                    let reopened = apply ClientAction.ClosePanel opened
                     let restored = reopened.panel.Value.sessions.Value
 
                     Expect.equal (ClientState.pageText FormField.HubQuery "" reopened) "keep" "prior search is restored"
@@ -2848,8 +2679,8 @@ let private existingTests =
 
                     let requestId, payload =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.GetSession(id, body)) -> Some(id, body)
+                        |> pickSend (function
+                            | Request.GetSession(id, body) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal payload "archived" "exact Session identity is queried"
@@ -2887,7 +2718,7 @@ let private existingTests =
 
 
                     let hydrated, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.Received(ServerFrame.Reply(requestId, HostReply.SessionDetail(archived))))
                             refused
 
@@ -2920,8 +2751,8 @@ let private existingTests =
 
                     let id =
                         effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.GetSession(id, _)) -> Some id
+                        |> pickSend (function
+                            | Request.GetSession(id, _) -> Some id
                             | _ -> None)
 
                     let receive missing =
@@ -2939,7 +2770,7 @@ let private existingTests =
                             | Error(ClientReadError.InvalidReply(id, reason)) -> ClientEvent.InvalidReply(id, reason)
                             | Error error -> failtest error.text
 
-                        ClientTransition.update 0L event selected
+                        update event selected
 
                     let accepted, _ = receive None
 
@@ -2959,10 +2790,7 @@ let private existingTests =
 
                 testCase "visiting a child source routes by identity and Back returns to the originating Session"
                 <| fun _ ->
-                    let initial, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            (ClientState.create (absolutePath "/project") "main")
+                    let initial, _ = attachSession session (mainState ())
 
                     let child =
                         { session with
@@ -2973,12 +2801,9 @@ let private existingTests =
                             head = None
                         }
 
-                    let initial, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session child)))
-                            initial
+                    let initial, _ = attachSession child initial
 
-                    let origin, _ = act (ClientAction.OpenPanel PanelKind.Status) initial
+                    let origin = apply (ClientAction.OpenPanel PanelKind.Status) initial
 
                     let visited, _ =
                         act (ClientAction.VisitSession("child", SessionDestination.Panel PanelKind.Settings)) origin
@@ -2986,27 +2811,15 @@ let private existingTests =
                     Expect.equal visited.selected "child" "child is the explicit target"
                     Expect.equal visited.panel.Value.name PanelKind.Settings "destination opens on child"
 
-                    let closed, _ = act ClientAction.ClosePanel visited
+                    let closed = apply ClientAction.ClosePanel visited
                     Expect.equal closed.selected "main" "Back restores the original Session before panel navigation"
 
                 testCase "cross-session Settings returns focus to the covered Status panel"
                 <| fun () ->
                     for close in [ ClientAction.Escape; ClientAction.ClosePanel ] do
-                        let initial = ClientState.create (absolutePath "/project") "main"
+                        let initial = mainState () |> withFocus "conversation-item" "conversation"
 
-                        let initial =
-                            { initial with
-                                interaction =
-                                    { initial.interaction with
-                                        terminal =
-                                            { initial.interaction.terminal with
-                                                FocusedKey = "conversation-item"
-                                                FocusedRegion = "conversation"
-                                            }
-                                    }
-                            }
-
-                        let status, _ = act (ClientAction.OpenPanel PanelKind.Status) initial
+                        let status = apply (ClientAction.OpenPanel PanelKind.Status) initial
 
                         let visited, _ =
                             act (ClientAction.VisitSession("child", SessionDestination.Panel PanelKind.Settings)) status
@@ -3015,11 +2828,11 @@ let private existingTests =
                             (visited.interaction.focusReturns.surface)
                             "a new Session consumes the old surface"
 
-                        let restored, _ = act close visited
+                        let restored = apply close visited
                         Expect.equal restored.selected "main" "the covered Session is restored"
                         Expect.equal restored.panel.Value.name PanelKind.Status "Status is restored"
                         Expect.equal restored.focusOrigin status.focusOrigin "focus returns to the covered panel"
-                        let closed, _ = act close restored
+                        let closed = apply close restored
                         Expect.isNone closed.panel "the restored Status closes"
                         Expect.isTrue (ClientState.composerFocused closed) "the new surface returns to composer"
 
@@ -3041,37 +2854,28 @@ let private existingTests =
                             )
                         ] do
                         let initial, _ =
-                            ClientTransition.update
-                                0L
+                            update
                                 (ClientEvent.Received(
                                     ServerFrame.Event(HostEvent.Session { session with workspace = workspace })
                                 ))
-                                (ClientState.create (absolutePath "/project") "main")
+                                (mainState ())
 
                         let initial =
                             { initial with
                                 connection = ConnectionState.Connected
-                                interaction =
-                                    { initial.interaction with
-                                        terminal =
-                                            { initial.interaction.terminal with
-                                                FocusedKey = "conversation-item"
-                                                FocusedRegion = "conversation"
-                                            }
-                                    }
                             }
+                            |> withFocus "conversation-item" "conversation"
 
                         let loading, effects = act (ClientAction.OpenPanel PanelKind.Hub) initial
 
                         let query =
                             effects
-                            |> List.pick (function
-                                | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            |> pickSend (function
+                                | Request.Sessions(id, _) -> Some id
                                 | _ -> None)
 
                         let opened, _ =
-                            ClientTransition.update
-                                0L
+                            update
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(query, HostReply.Sessions((SessionPage.create [] None)))
                                 ))
@@ -3085,13 +2889,12 @@ let private existingTests =
 
                         let id =
                             effects
-                            |> List.pick (function
-                                | ClientEffect.Send(Request.DeleteSession(id, _, _)) -> Some id
+                            |> pickSend (function
+                                | Request.DeleteSession(id, _, _) -> Some id
                                 | _ -> None)
 
                         let deleted, _ =
-                            ClientTransition.update
-                                0L
+                            update
                                 (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Deleted(session.session, 1))))
                                 deleting
 
@@ -3102,7 +2905,7 @@ let private existingTests =
 
                         Expect.isNone (deleted.interaction.focusReturns.surface) "no transcript return leaks"
 
-                        let typed, _ = act (ClientAction.TypeComposerText "fresh draft") deleted
+                        let typed = apply (ClientAction.TypeComposerText "fresh draft") deleted
 
                         Expect.equal
                             (ClientState.composerEditor typed).Text
@@ -3121,21 +2924,9 @@ let private existingTests =
 
                 testCase "panel focus intent and origin are restored by pure navigation"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState () |> withFocus "conversation-item" "conversation"
 
-                    let initial =
-                        { initial with
-                            interaction =
-                                { initial.interaction with
-                                    terminal =
-                                        { initial.interaction.terminal with
-                                            FocusedKey = "conversation-item"
-                                            FocusedRegion = "conversation"
-                                        }
-                                }
-                        }
-
-                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Search) initial
+                    let opened = apply (ClientAction.OpenPanel PanelKind.Search) initial
 
                     Expect.equal (opened.interaction.focusReturns.surface) (Some initial.focusOrigin) "origin saved"
 
@@ -3146,7 +2937,7 @@ let private existingTests =
                         (opened.panel.Value.ControlKey "query")
                         "Search focuses its own query instead of reusing the old control"
 
-                    let closed, _ = act ClientAction.ClosePanel opened
+                    let closed = apply ClientAction.ClosePanel opened
 
                     Expect.equal closed.interaction.terminal.FocusedKey "conversation-item" "origin key restored"
                     Expect.equal closed.interaction.terminal.FocusedRegion "conversation" "origin region restored"
@@ -3159,53 +2950,27 @@ let private existingTests =
                             ClientAction.SelectSession "other", "other"
                             ClientAction.NewSession "new", "new"
                         ] do
-                        let initial = ClientState.create (absolutePath "/project") "main"
+                        let initial = mainState () |> withFocus "conversation" "conversation"
 
-                        let initial =
-                            { initial with
-                                interaction =
-                                    { initial.interaction with
-                                        terminal =
-                                            { initial.interaction.terminal with
-                                                FocusedKey = "conversation"
-                                                FocusedRegion = "conversation"
-                                            }
-                                    }
-                            }
-
-                        let opened, _ = act (ClientAction.OpenPanel PanelKind.Hub) initial
-                        let selected, _ = act action opened
+                        let opened = apply (ClientAction.OpenPanel PanelKind.Hub) initial
+                        let selected = apply action opened
 
                         Expect.equal selected.selected target "the destination is selected"
                         Expect.isNone selected.panel "Sessions closes"
                         Expect.isTrue (ClientState.composerFocused selected) "typing reaches the destination composer"
                         Expect.isNone (selected.interaction.focusReturns.surface) "old focus is consumed"
 
-                        let typed, _ = act (ClientAction.TypeComposerText "draft") selected
+                        let typed = apply (ClientAction.TypeComposerText "draft") selected
                         Expect.equal (ClientState.composerEditor typed).Text "draft" "the destination accepts typing"
 
                 testCase "utility and settings return to the originating browser and focus"
                 <| fun _ ->
-                    let step action state =
-                        let next, _ = act action state
-                        next
+                    let initial = mainState ()
+                    let browser = apply (ClientAction.OpenPanel PanelKind.Hub) initial
 
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let browser = step (ClientAction.OpenPanel PanelKind.Hub) initial
+                    let browser = withFocus (browser.panel.Value.ControlKey "hub:list") "panel" browser
 
-                    let browser =
-                        { browser with
-                            interaction =
-                                { browser.interaction with
-                                    terminal =
-                                        { browser.interaction.terminal with
-                                            FocusedKey = browser.panel.Value.ControlKey "hub:list"
-                                            FocusedRegion = "panel"
-                                        }
-                                }
-                        }
-
-                    let status = step (ClientAction.OpenPanel PanelKind.Status) browser
+                    let status = apply (ClientAction.OpenPanel PanelKind.Status) browser
                     use page = JsonDocument.Parse "{\"entries\":[{\"session\":\"retained-session\"}]}"
 
                     let response =
@@ -3217,14 +2982,14 @@ let private existingTests =
                             )
                         )
 
-                    let received, _ = (ClientTransition.update 0L) response status
+                    let received = handle response status
 
                     Expect.equal
                         received.panel.Value.name
                         PanelKind.Status
                         "background browser response cannot replace the utility"
 
-                    let restored = step ClientAction.ClosePanel received
+                    let restored = apply ClientAction.ClosePanel received
 
                     Expect.isTrue
                         ((QueryResponseFixtures.panelRows restored).ContainsKey "retained-session")
@@ -3237,8 +3002,8 @@ let private existingTests =
                         (browser.panel.Value.ControlKey "hub:list")
                         "identity focus survives inspection"
 
-                    let settings = step (ClientAction.OpenPanel PanelKind.Settings) browser
-                    let restored = step ClientAction.ClosePanel settings
+                    let settings = apply (ClientAction.OpenPanel PanelKind.Settings) browser
+                    let restored = apply ClientAction.ClosePanel settings
 
                     Expect.equal
                         (restored.panel |> Option.map _.name)
@@ -3250,30 +3015,30 @@ let private existingTests =
                         (restored.panel.Value.ControlKey "hub:list")
                         "Settings restores focus"
 
-                    let conversation = step ClientAction.JumpToLatest settings
+                    let conversation = apply ClientAction.JumpToLatest settings
                     Expect.isNone conversation.panel "explicit conversation destination does not restore a browser"
 
                     Expect.isEmpty conversation.coveredPanels "explicit destination consumes origin"
 
-                    let settingsFromStatus = step (ClientAction.OpenPanel PanelKind.Settings) status
+                    let settingsFromStatus = apply (ClientAction.OpenPanel PanelKind.Settings) status
 
-                    let helpPanel = step ClientAction.OpenShortcuts settingsFromStatus
+                    let helpPanel = apply ClientAction.OpenShortcuts settingsFromStatus
 
-                    let settingsAgain = step ClientAction.ClosePanel helpPanel
+                    let settingsAgain = apply ClientAction.ClosePanel helpPanel
 
                     Expect.equal
                         (settingsAgain.panel |> Option.map _.name)
                         (Some PanelKind.Settings)
                         "closing Help returns to Settings"
 
-                    let statusAgain = step ClientAction.ClosePanel settingsAgain
+                    let statusAgain = apply ClientAction.ClosePanel settingsAgain
 
                     Expect.equal
                         (statusAgain.panel |> Option.map _.name)
                         (Some PanelKind.Status)
                         "Settings returns to its immediate origin"
 
-                    let browserAgain = step ClientAction.ClosePanel statusAgain
+                    let browserAgain = apply ClientAction.ClosePanel statusAgain
 
                     Expect.equal
                         (browserAgain.panel |> Option.map _.name)
@@ -3282,32 +3047,32 @@ let private existingTests =
 
                     let covered =
                         settingsFromStatus
-                        |> step (ClientAction.OpenPanel PanelKind.Close)
-                        |> step (ClientAction.OpenPanel PanelKind.Status)
+                        |> apply (ClientAction.OpenPanel PanelKind.Close)
+                        |> apply (ClientAction.OpenPanel PanelKind.Status)
 
-                    let received, _ = (ClientTransition.update 0L) response covered
-                    let afterStatus = step ClientAction.ClosePanel received
+                    let received = handle response covered
+                    let afterStatus = apply ClientAction.ClosePanel received
 
                     Expect.equal
                         (afterStatus.panel |> Option.map _.name)
                         (Some PanelKind.Close)
                         "closing covered status returns through the panel stack"
 
-                    let afterPrefs = step ClientAction.ClosePanel afterStatus
+                    let afterPrefs = apply ClientAction.ClosePanel afterStatus
 
                     Expect.equal
                         (afterPrefs.panel |> Option.map _.name)
                         (Some PanelKind.Settings)
                         "closing Help returns to Settings"
 
-                    let afterSettings = step ClientAction.ClosePanel afterPrefs
+                    let afterSettings = apply ClientAction.ClosePanel afterPrefs
 
                     Expect.equal
                         (afterSettings.panel |> Option.map _.name)
                         (Some PanelKind.Status)
                         "closing Settings returns to Status"
 
-                    let restored = step ClientAction.ClosePanel afterSettings
+                    let restored = apply ClientAction.ClosePanel afterSettings
 
                     Expect.equal
                         (restored.panel |> Option.map _.name)
@@ -3323,8 +3088,8 @@ let private existingTests =
 
                 testCase "opening Config and fallback prefer the settings list"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Settings) initial
+                    let initial = mainState ()
+                    let opened = apply (ClientAction.OpenPanel PanelKind.Settings) initial
 
                     let focused = opened
 
@@ -3361,7 +3126,7 @@ let private existingTests =
 
                 testCase "Git branch refresh coalesces and rejects a stale directory result"
                 <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let initial = mainState ()
                     let pending, effects = act ClientAction.RefreshGitBranch initial
 
                     let firstId =
@@ -3392,14 +3157,14 @@ let private existingTests =
                     Expect.isFalse (firstId = secondId) "binding change starts a distinct read"
 
                     let afterOld, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.GitBranchRead("main", firstId, (absolutePath "/project"), Some "old"))
                             refreshed
 
                     Expect.isNone (ClientState.gitBranch afterOld) "old directory result cannot apply"
 
                     let afterNew, _ =
-                        (ClientTransition.update 0L)
+                        update
                             (ClientEvent.GitBranchRead("main", secondId, (absolutePath "/other"), Some "topic"))
                             afterOld
 
@@ -3407,9 +3172,7 @@ let private existingTests =
 
                 testCase "Git branch read cannot cross a Session identity change"
                 <| fun _ ->
-                    let pending, effects =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> act ClientAction.RefreshGitBranch
+                    let pending, effects = mainState () |> act ClientAction.RefreshGitBranch
 
                     let id =
                         effects
@@ -3417,15 +3180,10 @@ let private existingTests =
                             | ClientEffect.ReadGitBranch(_, id, _) -> Some id
                             | _ -> None)
 
-                    let bound, boundEffects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                            pending
+                    let bound, boundEffects = attachSession session pending
 
                     let late, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.GitBranchRead("main", id, (absolutePath "/project"), Some "old"))
-                            bound
+                        update (ClientEvent.GitBranchRead("main", id, (absolutePath "/project"), Some "old")) bound
 
                     Expect.isNone (ClientState.gitBranch late) "draft lookup cannot fill a bound Session"
 
@@ -3511,8 +3269,7 @@ let private panelInteractionTests =
                     let item =
                         HistoryResponseFixtures.user "root" $"p-{sequence}" None (int64 sequence) $"Prompt {sequence}"
 
-                    ClientTransition.update
-                        0L
+                    update
                         (ClientEvent.Received(
                             ServerFrame.Reply(
                                 id,
@@ -3533,10 +3290,7 @@ let private panelInteractionTests =
                 let firstPage = HistoryResponseFixtures.page [ newest ] [] (Some "page-40")
 
                 let start, _ =
-                    ClientTransition.update
-                        0L
-                        (ClientEvent.Received(ServerFrame.Reply(id, HostReply.History("root", firstPage))))
-                        loading
+                    update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.History("root", firstPage)))) loading
 
                 let opened, effects = act (ClientAction.OpenPanel PanelKind.Rewind) start
                 let first, effects = settle 40 (Some "page-39") opened effects
@@ -3578,8 +3332,8 @@ let private panelInteractionTests =
 
                 let id =
                     effects
-                    |> List.pick (function
-                        | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ })) -> Some id
+                    |> pickSend (function
+                        | Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ }) -> Some id
                         | _ -> None)
 
                 Expect.isTrue (ClientState.rewindBusy preparing) "InputDraft counts as busy"
@@ -3600,8 +3354,7 @@ let private panelInteractionTests =
                     Expect.isEmpty (act action preparing |> snd) "transition guards bypassed bindings too"
 
                 let rewinding, effects =
-                    ClientTransition.update
-                        0L
+                    update
                         (ClientEvent.Received(
                             ServerFrame.Reply(
                                 id,
