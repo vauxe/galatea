@@ -1,5 +1,6 @@
 module Galatea.Agent.StoreGoldenTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.IO.Compression
@@ -35,7 +36,8 @@ let private settings =
         workspace = Workspace.Dir("/work", WorkspaceAccess.ReadOnly)
         extraDirs = extraDirs
         tools = Set.ofList [ "shell"; "read" ]
-        mode = PermissionMode.Ask
+        mode = PermissionMode.Default
+        escalation = EscalationPolicy.Ask
     }
 
 let private parts =
@@ -151,7 +153,7 @@ let private withFrozen version action =
     finally
         directory.Delete true
 
-let private withBaseline action = withFrozen "v4" action
+let private withBaseline action = withFrozen "v5" action
 
 let private rows directory sql =
     let connectionString = SqliteConnectionStringBuilder()
@@ -171,9 +173,9 @@ let private rows directory sql =
 
 let tests =
     testList
-        "SQLite v4 golden/integration"
+        "SQLite v5 golden/integration"
         [
-            for version in [ "v1"; "v2"; "v3" ] do
+            for version in [ "v1"; "v2"; "v3"; "v4" ] do
                 testCase $"the frozen {version} database is rejected without modification"
                 <| fun () ->
                     withFrozen version (fun directory ->
@@ -225,7 +227,7 @@ let tests =
                             Ok())
                         |> Result.defaultWith failtest)
 
-            testCase "open v4 history, extra directories, tasks and Unicode post receipt"
+            testCase "open v5 history, extra directories, tasks and Unicode post receipt"
             <| fun () ->
                 withBaseline (fun directory ->
                     Expect.equal
@@ -309,7 +311,7 @@ let tests =
                         [ [ post; "77AEE9EBC8C28AA96DEB7772AE1F24F36A45D5CE541F345E96B930D4D5A9525B" ] ]
                         "Unicode receipt")
 
-            testCase "new writes match frozen v4 JSON and receipt bytes"
+            testCase "new writes match frozen v5 JSON and receipt bytes"
             <| fun () ->
                 withBaseline (fun baseline ->
                     let newStore = Path.Combine(baseline, "new")
@@ -318,7 +320,7 @@ let tests =
                     for sql in
                         [
                             "SELECT settings,extra_dirs,spent FROM sessions"
-                            "SELECT body FROM messages ORDER BY seq"
+                            "SELECT body, non_interactive FROM messages ORDER BY seq"
                             "SELECT state,coalesce(facts,'null') FROM tasks ORDER BY call_id"
                             "SELECT post_digest FROM group_messages"
                         ] do

@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostIntegrationTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading.Tasks
@@ -16,7 +17,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     let! idleBefore = f.host.WhenIdle TimeSpan.Zero
                     Expect.isTrue idleBefore "a zero timeout checks an idle host"
 
@@ -67,12 +68,7 @@ let tests =
                             use store = Store.Open directory
 
                             let create () =
-                                store.CreateSession(
-                                    settings PermissionMode.Ask,
-                                    SessionLineage.Root None,
-                                    None,
-                                    DateTimeOffset.UtcNow
-                                )
+                                store.CreateSession(askSettings, SessionLineage.Root None, None, DateTimeOffset.UtcNow)
                                 |> Result.defaultWith failtest
 
                             let first, second = create (), create ()
@@ -116,7 +112,8 @@ let tests =
                         let fake = FakeModel()
 
                         let adapter =
-                            tool "shell" ToolKind.External within (fun _ _ -> failtest "recovery replayed a tool")
+                            tool "shell" ToolEffect.HostOrExternal within (fun _ _ ->
+                                failtest "recovery replayed a tool")
 
                         let snapshot () =
                             use store = Store.Open directory

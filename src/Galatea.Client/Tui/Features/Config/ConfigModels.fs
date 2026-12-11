@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open Galatea.App.Common
 open Galatea.Protocol
@@ -42,7 +43,8 @@ type ModelPickerAction =
 [<RequireQualifiedAccess>]
 type SettingChoice =
     | Effort of string
-    | Permission of SessionPermissionMode
+    | Permission of PermissionMode
+    | Escalation of EscalationPolicy
     | RawPrompt of bool option
     | Theme of ClientTheme
     | Notifications of NotificationMode
@@ -57,6 +59,7 @@ type SettingChoice =
         match this with
         | SettingChoice.Effort value -> value
         | SettingChoice.Permission value -> value.key
+        | SettingChoice.Escalation value -> value.key
         | SettingChoice.RawPrompt None -> "profile"
         | SettingChoice.RawPrompt(Some value)
         | SettingChoice.CompanionEmotes value
@@ -91,7 +94,7 @@ type SettingsDetail =
 type ProfileDetail =
     | New
     | Loading of name: string
-    | Edit of name: string * savedPermissionMode: SessionPermissionMode option
+    | Edit of name: string * savedPermissionMode: PermissionMode option * savedEscalation: EscalationPolicy option
     | ConfirmDelete of name: string
 
 [<NoComparison>]
@@ -264,7 +267,7 @@ type DetailAction =
     | RemoveHook of HookGroup * int
     | MoveHook of HookGroup * int * int
     | SetSessionProfile of string option
-    | SetSessionPermission of SessionPermissionMode
+    | SetSessionPermission of PermissionMode
     | ToggleRawPrompt
     | NewProfile
     | OpenProfile of string

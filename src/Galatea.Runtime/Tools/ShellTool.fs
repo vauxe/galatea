@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text
@@ -152,10 +153,10 @@ module ShellTool =
         parse allowUnsandboxed shellAccess arguments
         |> Result.map (fun request ->
             match request.launch with
-            | ShellLaunch.Unsandboxed -> Target.Command(CommandScope.Unsandboxed, request.command)
+            | ShellLaunch.Unsandboxed -> Target.Scope CommandScope.Unsandboxed
             | ShellLaunch.Sandboxed(ShellAccess.Workspace NetworkAccess.Online) ->
-                Target.Command(CommandScope.NetworkSandbox, request.command)
-            | ShellLaunch.Sandboxed _ -> Target.Command(CommandScope.OfflineSandbox, request.command))
+                Target.Scope CommandScope.NetworkSandbox
+            | ShellLaunch.Sandboxed _ -> Target.Scope CommandScope.OfflineSandbox)
 
     let private captureNote capture =
         match capture with
@@ -471,7 +472,8 @@ module ShellTool =
                         + """},"required":["command"],"additionalProperties":false}"""
                 }
             source = ToolSource.Local "Galatea"
-            kind = ToolKind.Shell
+            effect = ToolEffect.IsolatedWrite
+            requiresWorkspace = true
             inlineWait =
                 fun arguments ->
                     match parse (allowUnsandboxed ()) shellAccess arguments with

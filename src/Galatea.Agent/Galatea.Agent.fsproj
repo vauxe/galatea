@@ -5,6 +5,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../Galatea.Core/Galatea.Core.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
@@ -12,6 +16,7 @@
     <Compile Include="../Shared/ContentLimits.fs" Link="ContentLimits.fs" />
     <Compile Include="Types.fs" />
     <Compile Include="Context.fs" />
+    <Compile Include="HttpTarget.fs" />
     <Compile Include="Permissions.fs" />
     <Compile Include="Transcript.fs" />
     <Compile Include="JsonOutput.fs" />

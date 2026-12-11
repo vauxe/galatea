@@ -1,5 +1,6 @@
 module Galatea.App.HookRunnerTests
 
+open Galatea.Core
 open System
 open System.Diagnostics
 open System.IO
@@ -275,20 +276,19 @@ let tests =
                                                 model = ""
                                                 effort = None
                                                 workspace =
-                                                    Galatea.Agent.Workspace.Dir(
-                                                        directory,
-                                                        Galatea.Agent.WorkspaceAccess.ReadWrite
-                                                    )
+                                                    Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                                 extraDirs = []
                                                 profile = None
                                                 rawPrompt = false
                                                 tools = Set.empty
-                                                mode = PermissionMode.Auto
+                                                mode = PermissionMode.Default
+                                                escalation = EscalationPolicy.Auto
                                             }
                                         directory = Some directory
                                         sessionDirectory = directory
                                         worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
                                         reviewedPath = None
+                                        offeredTools = fun () -> []
                                         commitObservation = fun commit -> commit ()
                                         yieldTurn = ignore
                                         write = ignore
@@ -304,7 +304,8 @@ let tests =
                                                 schema = "{}"
                                             }
                                         source = ToolSource.Local "fixture"
-                                        kind = ToolKind.Edit
+                                        effect = ToolEffect.IsolatedWrite
+                                        requiresWorkspace = true
                                         inlineWait = fun _ -> ToolInlineWait.Background
                                         target = fun _ _ -> Ok Target.Nothing
                                         run =

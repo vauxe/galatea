@@ -1,5 +1,6 @@
 module Galatea.Agent.PermissionsTests
 
+open Galatea.Core
 open System
 open System.IO
 open Expecto
@@ -32,68 +33,36 @@ let private rule text =
 let private subject tool kind target =
     {
         tool = tool
-        kind = kind
+        effect = kind
         target = target
     }
 
-let private shell command =
-    subject "shell" ToolKind.Shell (Target.Command(CommandScope.NetworkSandbox, command))
-
-let private ineligibleShellSuffixes =
-    [
-        "$(printf helper)"
-        "`printf helper`"
-        "\"$(printf helper)\""
-        "\"`printf helper`\""
-        "<(printf helper)"
-        ">(printf helper)"
-        "'unclosed"
-        "\"unclosed"
-        "$\\\n(printf helper)"
-        "# 'comment\nprintf $(printf helper) # comment'"
-        "$'can\\'t' $(printf helper) 'text'"
-        "$HOME"
-        "\"$HOME\""
-        "\\"
-        "'line\nbreak'"
-        "\"line\nbreak\""
-        "(printf nested)"
-        "{ printf grouped; }"
-        "< input"
-        "> output"
-        ">> output"
-        "&> output"
-        "&>> output"
-        ">&output"
-        "<<< input"
-        "<<EOF\n'$(printf helper)'\nEOF"
-    ]
+let private shell scope =
+    subject "shell" ToolEffect.IsolatedWrite (Target.Scope scope)
 
 let private edit path =
-    subject "edit" ToolKind.Edit (Target.Path path)
+    subject "edit" ToolEffect.IsolatedWrite (Target.Path path)
 
 let private read path =
-    subject "read" ToolKind.Read (Target.Path path)
+    subject "read" ToolEffect.ReadOnly (Target.Path path)
 
-let private modes =
-    [ PermissionMode.Ask; PermissionMode.Auto; PermissionMode.Bypass ]
+let private modes = [ PermissionMode.Default; PermissionMode.Bypass ]
 
 let private kinds =
     [
-        ToolKind.Read
-        ToolKind.Edit
-        ToolKind.Shell
-        ToolKind.Agent
-        ToolKind.Harness
-        ToolKind.External
+        ToolEffect.ReadOnly
+        ToolEffect.ControlledNetwork
+        ToolEffect.IsolatedWrite
+        ToolEffect.HostOrExternal
     ]
 
 let private targets =
     [
         Target.Path "/work/src/a.fs"
         Target.Path "/etc/passwd"
-        Target.Command(CommandScope.OfflineSandbox, "npm test")
-        Target.Command(CommandScope.OfflineSandbox, "rm -rf / && echo done")
+        Target.Scope CommandScope.OfflineSandbox
+        Target.Scope CommandScope.NetworkSandbox
+        Target.Scope CommandScope.Unsandboxed
         Target.Nothing
     ]
 
@@ -123,19 +92,6 @@ let private arbitraryCase =
                 allow = allow
             },
             subject tool kind target
-    }
-    |> Arb.fromGen
-
-/// Commands built from words, separators, and an occasional `*`, so suggestions meet compound and wildcard text.
-let private arbitraryCommand =
-    gen {
-        let! words =
-            Gen.listOfLength 3 (Gen.elements [ "npm"; "test"; "git"; "status"; "rm"; "-rf"; "*.log"; "echo" ])
-
-        let! separators =
-            Gen.listOfLength 2 (Gen.elements [ " "; " && "; " & "; " | "; "; "; " || " ])
-
-        return String.concat "" [ words[0]; separators[0]; words[1]; separators[1]; words[2] ]
     }
     |> Arb.fromGen
 
@@ -191,7 +147,12 @@ let tests =
                                 }
 
                             let decide path =
-                                Permissions.decide PermissionMode.Auto Permissions.empty scope (read path)
+                                Permissions.decide
+                                    PermissionMode.Default
+                                    EscalationPolicy.Auto
+                                    Permissions.empty
+                                    scope
+                                    (read path)
 
                             for root in [ ssh; privateFiles.FullName; alias ] do
                                 Expect.equal (decide (Path.Combine(root, "identity"))) Decision.Ask root
@@ -216,7 +177,12 @@ let tests =
                             let candidate = Path.Combine(git.FullName, "HOOKS", "pre-commit")
 
                             Expect.equal
-                                (Permissions.decide PermissionMode.Ask Permissions.empty scope (edit candidate))
+                                (Permissions.decide
+                                    PermissionMode.Default
+                                    EscalationPolicy.Ask
+                                    Permissions.empty
+                                    scope
+                                    (edit candidate))
                                 Decision.Ask
                                 "a new spelling cannot inherit the workspace edit grant"
                         finally
@@ -238,7 +204,12 @@ let tests =
                                 }
 
                             Expect.equal
-                                (Permissions.decide PermissionMode.Ask Permissions.empty scope (edit candidate))
+                                (Permissions.decide
+                                    PermissionMode.Default
+                                    EscalationPolicy.Ask
+                                    Permissions.empty
+                                    scope
+                                    (edit candidate))
                                 Decision.Ask
                                 "the protected subtree includes its uncreated spelling"
 
@@ -269,7 +240,12 @@ let tests =
                             let target dir = Path.Combine(dir, "new", "file")
 
                             let decide dir =
-                                Permissions.decide PermissionMode.Ask Permissions.empty scope (edit (target dir))
+                                Permissions.decide
+                                    PermissionMode.Default
+                                    EscalationPolicy.Ask
+                                    Permissions.empty
+                                    scope
+                                    (edit (target dir))
 
                             Expect.equal (decide root) Decision.Allow "new descendant of existing root"
 
@@ -292,7 +268,8 @@ let tests =
 
                             Expect.equal
                                 (Permissions.decide
-                                    PermissionMode.Ask
+                                    PermissionMode.Default
+                                    EscalationPolicy.Ask
                                     Permissions.empty
                                     protectedScope
                                     (edit (target sibling)))
@@ -312,7 +289,7 @@ let tests =
                             let nested = Path.Combine(variant, "nested")
 
                             let settings =
-                                { ModelFixture.settings "model" [] PermissionMode.Ask with
+                                { ModelFixture.settings "model" [] PermissionMode.Default with
                                     workspace = Workspace.Dir(temp.FullName, WorkspaceAccess.ReadWrite)
                                     extraDirs =
                                         [
@@ -361,7 +338,12 @@ let tests =
                                 }
 
                             let decide path =
-                                Permissions.decide PermissionMode.Ask Permissions.empty scope (edit path)
+                                Permissions.decide
+                                    PermissionMode.Default
+                                    EscalationPolicy.Ask
+                                    Permissions.empty
+                                    scope
+                                    (edit path)
 
                             Expect.equal
                                 (decide (Path.Combine(bound, "file")))
@@ -398,7 +380,7 @@ let tests =
 
                         for mode in PermissionMode.Plan :: modes do
                             let decide rules path =
-                                Permissions.decide mode rules scope (read path)
+                                Permissions.decide mode EscalationPolicy.Ask rules scope (read path)
 
                             let expected =
                                 if mode = PermissionMode.Bypass then
@@ -431,13 +413,19 @@ let tests =
                         let outside = { scope with readablePaths = [] }
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Auto Permissions.empty outside memory)
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Auto
+                                Permissions.empty
+                                outside
+                                memory)
                             Decision.Allow
                             "project memory is an explicit read grant"
 
                         Expect.equal
                             (Permissions.decide
-                                PermissionMode.Auto
+                                PermissionMode.Default
+                                EscalationPolicy.Auto
                                 Permissions.empty
                                 { scope with projectMemory = None }
                                 memory)
@@ -470,7 +458,7 @@ let tests =
                             }
 
                         let decide mode rules subject =
-                            Permissions.decide mode rules scope subject
+                            Permissions.decide mode EscalationPolicy.Ask rules scope subject
 
                         let ask =
                             { Permissions.empty with
@@ -481,15 +469,14 @@ let tests =
 
                         let readDecisions =
                             [
-                                PermissionMode.Ask, Decision.Ask
-                                PermissionMode.Auto, Decision.Ask
+                                PermissionMode.Default, Decision.Ask
                                 PermissionMode.Plan, Decision.Ask
                                 PermissionMode.Bypass, Decision.Allow
                             ]
 
                         for path in [ "/mount/file"; "/mount/vendor/file"; "/work/readonly/file" ] do
                             Expect.equal
-                                (decide PermissionMode.Ask Permissions.empty (read path))
+                                (decide PermissionMode.Default Permissions.empty (read path))
                                 Decision.Allow
                                 $"read {path} is in scope"
 
@@ -505,12 +492,12 @@ let tests =
                                     $"the explicit deny in {mode} for {path}"
 
                         Expect.equal
-                            (decide PermissionMode.Ask Permissions.empty (edit "/mount/file"))
+                            (decide PermissionMode.Default Permissions.empty (edit "/mount/file"))
                             Decision.Allow
                             "a read-write extra expands edits"
 
                         Expect.equal
-                            (decide PermissionMode.Ask Permissions.empty (edit "/mount/.git/hooks/pre-commit"))
+                            (decide PermissionMode.Default Permissions.empty (edit "/mount/.git/hooks/pre-commit"))
                             Decision.Ask
                             "a writable extra does not expand edits inside protected hooks"
 
@@ -533,142 +520,155 @@ let tests =
                                     $"the nested read-only grant protects {path} in {mode}"
 
                         Expect.equal
-                            (decide PermissionMode.Ask Permissions.empty (read "/mounting/file"))
+                            (decide PermissionMode.Default Permissions.empty (read "/mounting/file"))
                             Decision.Ask
                             "a shared path prefix does not expand scope"
 
-                    testCase "delegation restricts to the stronger permission mode"
+                    testCase "delegation takes the stricter mode and escalation in either order"
                     <| fun () ->
-                        let modes =
-                            [
-                                PermissionMode.Plan
-                                PermissionMode.Ask
-                                PermissionMode.Auto
-                                PermissionMode.Bypass
-                            ]
+                        let verify restrict ordered =
+                            for i, parent in List.indexed ordered do
+                                for j, requested in List.indexed ordered do
+                                    Expect.equal (restrict parent requested) ordered[min i j] "stronger choice"
 
-                        for parent in modes do
-                            for requested in modes do
-                                let stronger = modes |> List.find (fun mode -> mode = parent || mode = requested)
+                        verify
+                            PermissionMode.restrict
+                            [ PermissionMode.Plan; PermissionMode.Default; PermissionMode.Bypass ]
 
-                                Expect.equal
-                                    (PermissionMode.restrict parent requested)
-                                    stronger
-                                    $"{parent} and {requested}"
+                        verify
+                            EscalationPolicy.restrict
+                            [ EscalationPolicy.Deny; EscalationPolicy.Ask; EscalationPolicy.Auto ]
 
-                    testCase "Plan applies its read-only boundary before allow rules"
+                    testCase "Plan is read only and external approval precedes allow rules"
                     <| fun () ->
+                        let mcp = subject "mcp__x__y" ToolEffect.HostOrExternal Target.Nothing
+
                         let rules =
                             { Permissions.empty with
-                                allow =
-                                    [
-                                        rule "edit(**)"
-                                        rule "shell(*)"
-                                        rule "mcp__x__y"
-                                        rule "web_fetch(example.com)"
-                                    ]
+                                allow = [ rule "mcp__*"; rule "edit"; rule "shell" ]
                             }
 
-                        let decide = Permissions.decide PermissionMode.Plan
-                        let mcp = subject "mcp__x__y" ToolKind.External Target.Nothing
+                        let plan policy =
+                            Permissions.decide PermissionMode.Plan policy rules directory
 
-                        let offline =
-                            subject "shell" ToolKind.Shell (Target.Command(CommandScope.OfflineSandbox, "ls"))
-
-                        let web = subject "web_fetch" ToolKind.Read (Target.Url "https://example.com/guide")
-
-                        Expect.equal
-                            (decide rules directory (edit "/work/file"))
-                            (Decision.Deny "Plan mode is read-only. Switch out of Plan mode to modify files.")
-                            "allow cannot authorize an edit"
-
-                        Expect.equal
-                            (decide rules directory (shell "ls"))
-                            (Decision.Deny "Plan mode keeps shell commands offline and read-only.")
-                            "allow cannot authorize a network shell"
-
-                        Expect.equal (decide rules directory mcp) Decision.Ask "MCP always needs approval"
-                        Expect.equal (decide Permissions.empty directory offline) Decision.Allow "offline shell"
-                        Expect.equal (decide rules directory (read "/work/file")) Decision.Allow "in-scope read"
-                        Expect.equal (decide rules directory (read "/etc/hosts")) Decision.Ask "out-of-scope read"
-                        Expect.equal (decide rules directory web) Decision.Allow "explicit fetch allow"
-                        Expect.equal (decide Permissions.empty directory web) Decision.Ask "fetch needs approval"
-
-                        Expect.equal
-                            (decide { rules with deny = [ rule "edit" ] } directory (edit "/work/file"))
-                            (Decision.Deny "A deny rule blocks edit.")
-                            "deny wins"
-                    testCase "shell modes distinguish command scope and never persist host authority"
-                    <| fun () ->
-                        let decide mode scope rules command =
-                            subject "shell" ToolKind.Shell (Target.Command(scope, command))
-                            |> Permissions.decide mode rules directory
-
-                        let offline = CommandScope.OfflineSandbox
-                        let network = CommandScope.NetworkSandbox
-                        let host = CommandScope.Unsandboxed
-
-                        let planDenied =
-                            Decision.Deny "Plan mode keeps shell commands offline and read-only."
-
-                        for mode, offlineDefault, networkDefault, hostDefault in
+                        for call in
                             [
-                                PermissionMode.Ask, Decision.Allow, Decision.Ask, Decision.Ask
-                                PermissionMode.Auto, Decision.Allow, Decision.Classify, Decision.Classify
-                                PermissionMode.Plan, Decision.Allow, planDenied, planDenied
-                                PermissionMode.Bypass, Decision.Allow, Decision.Allow, Decision.Allow
+                                edit "/work/a"
+                                shell CommandScope.NetworkSandbox
+                                shell CommandScope.Unsandboxed
                             ] do
-                            for scope, expected in
-                                [ offline, offlineDefault; network, networkDefault; host, hostDefault ] do
-                                Expect.equal (decide mode scope Permissions.empty "pwd") expected "default decision"
+                            match plan EscalationPolicy.Auto call with
+                            | Decision.Deny _ -> ()
+                            | decision -> failtestf "Plan allowed a write %O" decision
 
-                                for pattern in [ "shell"; "shell(*)"; "shell(pwd)" ] do
-                                    let rules =
-                                        { Permissions.empty with
-                                            allow = [ rule pattern ]
-                                        }
+                        Expect.equal (plan EscalationPolicy.Auto mcp) Decision.Ask "one-time approval"
 
-                                    let expected =
-                                        if scope = host || (scope = network && mode = PermissionMode.Plan) then
-                                            expected
-                                        else
-                                            Decision.Allow
+                        Expect.equal
+                            (plan
+                                EscalationPolicy.Auto
+                                { mcp with
+                                    effect = ToolEffect.ReadOnly
+                                })
+                            Decision.Allow
+                            "trusted mount"
 
-                                    Expect.equal (decide mode scope rules "pwd") expected pattern
+                        Expect.equal
+                            (Permissions.decide PermissionMode.Default EscalationPolicy.Ask rules directory mcp)
+                            Decision.Allow
+                            "MCP wildcard"
 
-                                for command in [ "pwd && restricted"; "echo $variable" ] do
-                                    let rules =
-                                        { Permissions.empty with
-                                            deny = [ rule "shell(restricted)" ]
-                                        }
+                        Expect.equal (plan EscalationPolicy.Auto (read "/work/file")) Decision.Allow "workspace read"
 
-                                    Expect.equal
-                                        (decide mode scope rules command)
-                                        (Decision.Deny "A deny rule blocks shell.")
-                                        command
+                        Expect.equal
+                            (plan
+                                EscalationPolicy.Auto
+                                (subject "web_fetch" ToolEffect.ControlledNetwork (Target.Url "https://example.org")))
+                            Decision.Classify
+                            "web fetch"
 
-                                    let rules =
-                                        { Permissions.empty with
-                                            ask = [ rule "shell(restricted)" ]
-                                            allow = [ rule "shell" ]
-                                        }
+                    testCase "scoped shells have no durable grant and ask and deny are scope-specific"
+                    <| fun () ->
+                        for scope in
+                            [
+                                CommandScope.OfflineSandbox
+                                CommandScope.NetworkSandbox
+                                CommandScope.Unsandboxed
+                            ] do
+                            let call = shell scope
+                            let scoped = rule $"shell({scope.key})"
+                            let auto = Permissions.decide PermissionMode.Default EscalationPolicy.Auto
 
-                                    let expected =
-                                        match mode with
-                                        | PermissionMode.Bypass -> Decision.Allow
-                                        | PermissionMode.Plan when scope <> offline -> planDenied
-                                        | _ -> Decision.Ask
+                            let allow =
+                                { Permissions.empty with
+                                    allow = [ rule "shell"; scoped ]
+                                }
 
-                                    Expect.equal (decide mode scope rules command) expected command
+                            Expect.isNone (Permissions.suggest call) "no command suggestion"
 
-                        Expect.isNone
-                            (Permissions.suggest (subject "shell" ToolKind.Shell (Target.Command(host, "pwd"))))
-                            "host calls have no persistent rule"
+                            Expect.equal
+                                (auto allow directory call)
+                                (if scope = CommandScope.OfflineSandbox then
+                                     Decision.Allow
+                                 else
+                                     Decision.Classify)
+                                scope.key
+
+                            Expect.equal
+                                (auto { allow with ask = [ scoped ] } directory call)
+                                Decision.Ask
+                                "explicit ask"
+
+                            for mode in PermissionMode.Plan :: modes do
+                                Expect.equal
+                                    (Permissions.decide
+                                        mode
+                                        EscalationPolicy.Auto
+                                        { allow with deny = [ scoped ] }
+                                        directory
+                                        call)
+                                    (Decision.Deny "A deny rule blocks shell.")
+                                    "deny wins"
+
+                            let other =
+                                if scope = CommandScope.NetworkSandbox then
+                                    CommandScope.Unsandboxed
+                                else
+                                    CommandScope.NetworkSandbox
+
+                            Expect.equal
+                                (auto { allow with deny = [ scoped ] } directory (shell other))
+                                Decision.Classify
+                                "other scope"
+
+                    testCase "Deny refuses protected reads, explicit asks, questions, Plan external and unruled calls"
+                    <| fun () ->
+                        let scope =
+                            { directory with
+                                deniedPaths = [ "/work/private" ]
+                            }
+
+                        let rules =
+                            { Permissions.empty with
+                                ask = [ rule "read(ask)" ]
+                                allow = [ rule "read"; rule "mcp__*" ]
+                            }
+
+                        for call in
+                            [
+                                read "/work/private/file"
+                                read "/work/ask"
+                                subject "ask_user" ToolEffect.ReadOnly Target.Nothing
+                                subject "mcp__x" ToolEffect.HostOrExternal Target.Nothing
+                                subject "web_fetch" ToolEffect.ControlledNetwork (Target.Url "https://test.com")
+                            ] do
+                            match Permissions.decide PermissionMode.Plan EscalationPolicy.Deny rules scope call with
+                            | Decision.Deny _ -> ()
+                            | d -> failtestf "Unexpected decision %O" d
 
                     testCase "URL rules require the correct scheme, IDN host boundary, port and path"
                     <| fun () ->
                         let web url =
-                            subject "web_fetch" ToolKind.Read (Target.Url url)
+                            subject "web_fetch" ToolEffect.ControlledNetwork (Target.Url url)
 
                         let decide pattern url =
                             let rules =
@@ -676,7 +676,7 @@ let tests =
                                     allow = [ rule ("web_fetch(" + pattern + ")") ]
                                 }
 
-                            Permissions.decide PermissionMode.Ask rules directory (web url)
+                            Permissions.decide PermissionMode.Default EscalationPolicy.Ask rules directory (web url)
 
                         for pattern, url in
                             [
@@ -719,22 +719,42 @@ let tests =
                         let rules = { Permissions.empty with allow = saved }
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Ask rules directory (web "http://bücher.example:8443/p"))
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Ask
+                                rules
+                                directory
+                                (web "http://bücher.example:8443/p"))
                             Decision.Ask
                             "an HTTPS approval grants no HTTP authority"
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Auto Permissions.empty directory target)
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Auto
+                                Permissions.empty
+                                directory
+                                target)
                             Decision.Classify
                             "Auto reviews network URLs"
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Ask Permissions.empty directory target)
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Ask
+                                Permissions.empty
+                                directory
+                                target)
                             Decision.Ask
                             "Ask requires approval"
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Bypass Permissions.empty directory target)
+                            (Permissions.decide
+                                PermissionMode.Bypass
+                                EscalationPolicy.Ask
+                                Permissions.empty
+                                directory
+                                target)
                             Decision.Allow
                             "Bypass allows an ordinary URL"
 
@@ -743,7 +763,7 @@ let tests =
                                 deny = [ rule "web_fetch(xn--bcher-kva.example:8443)" ]
                             }
 
-                        match Permissions.decide PermissionMode.Bypass denied directory target with
+                        match Permissions.decide PermissionMode.Bypass EscalationPolicy.Ask denied directory target with
                         | Decision.Deny _ -> ()
                         | decision -> failtestf "Deny must take precedence over bypass: %O" decision
 
@@ -765,21 +785,21 @@ let tests =
                                 "http://010.010.010.010/"
                                 "http://[::ffff:8.8.8.8]/"
                             ] do
-                            Expect.isNone (Permissions.tryHttpUri raw) raw
-                            Expect.isNone (Permissions.suggest (subject "web_fetch" ToolKind.Read (Target.Url raw))) raw
+                            Expect.isNone (HttpTarget.tryParse raw) raw
+
+                            Expect.isNone
+                                (Permissions.suggest (subject "web_fetch" ToolEffect.ControlledNetwork (Target.Url raw)))
+                                raw
 
                         for raw, expected in
                             [
                                 "http://8.8.8.8:80/", "8.8.8.8"
                                 "https://[2001:4860:4860:0:0:0:0:8888]/", "[2001:4860:4860::8888]"
                             ] do
-                            Expect.equal
-                                (Permissions.tryHttpUri raw |> Option.map Permissions.urlHost)
-                                (Some expected)
-                                raw
+                            Expect.equal (HttpTarget.tryParse raw |> Option.map HttpTarget.hostName) (Some expected) raw
 
                         Expect.equal
-                            (Permissions.urlHost (Uri "http://[::ffff:8.8.8.8]/"))
+                            (HttpTarget.hostName (Uri "http://[::ffff:8.8.8.8]/"))
                             "8.8.8.8"
                             "canonical host comparison unwraps mapped addresses even outside the URL parser"
 
@@ -787,14 +807,10 @@ let tests =
                     <| fun () ->
                         Expect.equal (Rule.parse "shell") (Ok { tool = "shell"; pattern = None }) "bare tool"
 
-                        Expect.equal
-                            (Rule.parse "shell(npm run *)")
-                            (Ok
-                                {
-                                    tool = "shell"
-                                    pattern = Some "npm run *"
-                                })
-                            "pattern"
+                        for pattern in [ "shell(npm run *)"; "shell(*)"; "shell(git)" ] do
+                            match Rule.parse pattern with
+                            | Error message -> Expect.stringContains message "permissions.classifier_allow" pattern
+                            | Ok _ -> failtest pattern
 
                         Expect.isError (Rule.parse "shell(npm") "unclosed pattern"
                         Expect.isError (Rule.parse "(x)") "missing tool"
@@ -806,228 +822,9 @@ let tests =
                         Expect.isTrue (Permissions.glob true "/work/src/**" "/work/src/x/a.fs") "double star crosses"
                         Expect.isTrue (Permissions.glob false "npm *" "npm run test") "commands ignore segments"
 
-                    testCase "commands split at operators outside quotes"
-                    <| fun () ->
-                        Expect.equal
-                            (Permissions.commandParts "npm test && rm -rf x | tee 'a;b' ; echo \"c||d\"")
-                            [ "npm test"; "rm -rf x"; "tee 'a;b'"; "echo \"c||d\"" ]
-                            "compound command"
-
-                    testCase "background operators separate commands and ampersand redirections stay intact"
-                    <| fun () ->
-                        for redirection in [ "2>&1"; ">&2"; "<&0"; "&>out"; "&>>out" ] do
-                            let first = "git status " + redirection
-                            let command = first + " & curl example.invalid"
-
-                            Expect.equal
-                                (Permissions.commandParts command)
-                                [ first; "curl example.invalid" ]
-                                redirection
-
-                            let rules =
-                                { Permissions.empty with
-                                    allow = [ rule "shell(git status*)" ]
-                                }
-
-                            let decide text =
-                                Permissions.decide PermissionMode.Ask rules directory (shell text)
-
-                            let expected =
-                                if redirection.StartsWith("&>") then
-                                    Decision.Ask
-                                else
-                                    Decision.Allow
-
-                            Expect.equal (decide first) expected "only descriptor duplication is eligible"
-
-                            Expect.equal
-                                (decide command)
-                                Decision.Ask
-                                "the background separator exposes the next command"
-
-                        Expect.equal
-                            (Permissions.commandParts "git status&curl example.invalid")
-                            [ "git status"; "curl example.invalid" ]
-                            "the separator needs no surrounding space"
-
-                        Expect.equal
-                            (Permissions.commandParts "git status \\>& curl example.invalid")
-                            [ "git status \\>"; "curl example.invalid" ]
-                            "an escaped angle bracket does not start a redirection"
-
-                    testCase "double-quoted escapes preserve quote boundaries and literal substitution markers"
-                    <| fun () ->
-                        let first = "printf \"left\\\" & middle \\\\ \\$(literal) \\`literal\\` right\""
-                        let next = "echo ready"
-                        let command = first + " & " + next
-                        Expect.equal (Permissions.commandParts command) [ first; next ] "the escaped quote stays open"
-
-                        let saved =
-                            Permissions.suggest (shell command)
-                            |> Option.defaultWith (fun () -> failtest "expected exact rules")
-
-                        let rules = { Permissions.empty with allow = saved }
-
-                        Expect.equal
-                            (Permissions.decide PermissionMode.Ask rules directory (shell command))
-                            Decision.Allow
-                            "literal escapes allow"
-
-                        let singleQuoted = shell "printf '$(literal) `literal` <(literal) &'"
-
-                        Expect.isSome
-                            (Permissions.suggest singleQuoted)
-                            "single quotes keep substitution markers literal"
-
-                        Expect.isSome
-                            (Permissions.suggest (shell "'$literal'"))
-                            "a quoted command word can contain a literal dollar"
-
-                    testCase "substitutions and unclosed quotes skip allow rules while deny and ask still apply"
-                    <| fun () ->
-                        for suffix in ineligibleShellSuffixes do
-                            let command = shell ("git status " + suffix)
-
-                            for allow in [ rule "shell(git status*)"; rule "shell" ] do
-                                let rules =
-                                    { Permissions.empty with
-                                        allow = [ allow ]
-                                    }
-
-                                Expect.equal
-                                    (Permissions.decide PermissionMode.Ask rules directory command)
-                                    Decision.Ask
-                                    suffix
-
-                                Expect.isNone (Permissions.suggest command) suffix
-
-                                let matching = rule "shell(git status*)"
-
-                                let decide rules =
-                                    Permissions.decide PermissionMode.Ask rules directory command
-
-                                Expect.equal
-                                    (decide { rules with ask = [ matching ] })
-                                    Decision.Ask
-                                    "the ask rule applies"
-
-                                match decide { rules with deny = [ matching ] } with
-                                | Decision.Deny _ -> ()
-                                | other -> failtestf "expected Deny for %s, got %O" suffix other
-
-                    testCase "deny and ask see commands behind shell syntax in every mode"
-                    <| fun () ->
-                        let matching = rule "shell(blocked *)"
-
-                        for command in
-                            [
-                                "(blocked argument)"
-                                "{ blocked argument; }"
-                                "> output blocked argument"
-                                "3<input CONFIG='two words' >'output path' blocked argument"
-                                "CONFIG=value \"blocked\" argument"
-                                "'blocked' argument"
-                                "\\blocked argument"
-                                "bl'ock'\\ed argument"
-                                "echo \"$(printf '%s' $(blocked argument))\""
-                                "echo \"`blocked argument`\""
-                                "cat <<EOF\n$(blocked argument)\nEOF"
-                            ] do
-                            for mode in modes do
-                                let decide rules =
-                                    Permissions.decide mode rules directory (shell command)
-
-                                Expect.equal
-                                    (decide
-                                        { Permissions.empty with
-                                            ask = [ matching ]
-                                        })
-                                    (if mode = PermissionMode.Bypass then
-                                         Decision.Allow
-                                     else
-                                         Decision.Ask)
-                                    command
-
-                                Expect.equal
-                                    (decide
-                                        { Permissions.empty with
-                                            deny = [ matching ]
-                                        })
-                                    (Decision.Deny "A deny rule blocks shell.")
-                                    command
-
-                        let unrelated =
-                            { Permissions.empty with
-                                deny = [ matching ]
-                            }
-
-                        Expect.equal
-                            (Permissions.decide
-                                PermissionMode.Bypass
-                                unrelated
-                                directory
-                                (shell "CONFIG='value' >'output path' 'printf' ok"))
-                            Decision.Allow
-                            "ordinary redirections and quoting still resolve a command"
-
-                    testCase "deny and ask handle assignments, quoted arguments and dollar syntax consistently"
-                    <| fun () ->
-                        let examples =
-                            [
-                                "blocked *", "FOO+=bar blocked arg"
-                                "blocked *", "A[0]=1 blocked arg"
-                                "blocked *", "<<<$'a\\'b'x blocked arg"
-                                "git push *", "git \"push\" --force"
-                                "git push *", "git 'push' --force"
-                                "git push *", "git $'push' --force"
-                                "git push *", "X=push; git $X --force"
-                                "git push *", "git \"$X\" --force"
-                            ]
-
-                        for pattern, command in examples do
-                            let offline =
-                                subject "shell" ToolKind.Shell (Target.Command(CommandScope.OfflineSandbox, command))
-
-                            let matching = rule ("shell(" + pattern + ")")
-
-                            let deny =
-                                { Permissions.empty with
-                                    deny = [ matching ]
-                                }
-
-                            let ask =
-                                { Permissions.empty with
-                                    ask = [ matching ]
-                                }
-
-                            for mode in modes do
-                                let expected =
-                                    if mode = PermissionMode.Bypass then
-                                        Decision.Allow
-                                    else
-                                        Decision.Ask
-
-                                Expect.equal
-                                    (Permissions.decide mode deny directory offline)
-                                    (Decision.Deny "A deny rule blocks shell.")
-                                    command
-
-                                Expect.equal (Permissions.decide mode ask directory offline) expected command
-
-                        let deny =
-                            { Permissions.empty with
-                                deny = [ rule "shell(git push *)" ]
-                            }
-
-                        for command in [ "printf '$X'"; "printf \$X"; "FOO+=bar printf '%s' ok" ] do
-                            Expect.equal
-                                (Permissions.decide PermissionMode.Bypass deny directory (shell command))
-                                Decision.Allow
-                                command
-
                     testCase "ask_user honors deny but skips the wildcard ask rule"
                     <| fun () ->
-                        let question = subject "ask_user" ToolKind.Harness Target.Nothing
+                        let question = subject "ask_user" ToolEffect.ReadOnly Target.Nothing
 
                         let rules =
                             { Permissions.empty with
@@ -1035,11 +832,15 @@ let tests =
                             }
 
                         for mode in modes do
-                            Expect.equal (Permissions.decide mode rules directory question) Decision.Allow "question"
+                            Expect.equal
+                                (Permissions.decide mode EscalationPolicy.Ask rules directory question)
+                                Decision.Allow
+                                "question"
 
                             Expect.equal
                                 (Permissions.decide
                                     mode
+                                    EscalationPolicy.Ask
                                     { rules with
                                         deny = [ rule "ask_user" ]
                                     }
@@ -1050,7 +851,7 @@ let tests =
 
                     testCase "session history allows all modes and honors ask and deny rules"
                     <| fun () ->
-                        let history = subject "session_query" ToolKind.Harness Target.Nothing
+                        let history = subject "session_query" ToolEffect.ReadOnly Target.Nothing
 
                         let ask =
                             { Permissions.empty with
@@ -1064,7 +865,7 @@ let tests =
 
                         for mode in modes do
                             let decide rules =
-                                Permissions.decide mode rules directory history
+                                Permissions.decide mode EscalationPolicy.Ask rules directory history
 
                             Expect.equal (decide Permissions.empty) Decision.Allow "default in every mode"
 
@@ -1093,99 +894,75 @@ let tests =
                         Expect.isTrue (Permissions.glob true "**a*b" "one/a/two/ab") "a later segment can match"
                         Expect.isFalse (Permissions.glob true "**a*b" "one/a/two/b") "the last single star cannot cross"
 
-                    testCase "an allow rule must cover every part of a compound command"
-                    <| fun () ->
-                        let rules =
-                            { Permissions.empty with
-                                allow = [ rule "shell(npm *)" ]
-                            }
-
-                        let decide command =
-                            Permissions.decide PermissionMode.Ask rules directory (shell command)
-
-                        Expect.equal (decide "npm test") Decision.Allow "covered"
-                        Expect.equal (decide "npm test && curl evil") Decision.Ask "partly covered"
-
-                    testCase "a deny rule matching any part of a command denies it"
-                    <| fun () ->
-                        let rules =
-                            { Permissions.empty with
-                                deny = [ rule "shell(rm *)" ]
-                                allow = [ rule "shell" ]
-                            }
-
-                        match Permissions.decide PermissionMode.Bypass rules directory (shell "ls; rm -rf x") with
-                        | Decision.Deny _ -> ()
-                        | other -> failtestf "expected Deny, got %O" other
-
                     testCase "mode defaults follow the working directory"
                     <| fun () ->
-                        let decide mode s =
-                            Permissions.decide mode Permissions.empty directory s
-
-                        Expect.equal (decide PermissionMode.Ask (read "/work/a.fs")) Decision.Allow "read inside"
-                        Expect.equal (decide PermissionMode.Ask (read "/etc/passwd")) Decision.Ask "read outside"
+                        let decide mode policy s =
+                            Permissions.decide mode policy Permissions.empty directory s
 
                         Expect.equal
-                            (decide PermissionMode.Ask (read "/data/sessions/s/tasks/t.out"))
+                            (decide PermissionMode.Default EscalationPolicy.Ask (read "/work/a.fs"))
+                            Decision.Allow
+                            "read inside"
+
+                        Expect.equal
+                            (decide PermissionMode.Default EscalationPolicy.Ask (read "/etc/passwd"))
+                            Decision.Ask
+                            "read outside"
+
+                        Expect.equal
+                            (decide PermissionMode.Default EscalationPolicy.Ask (read "/data/sessions/s/tasks/t.out"))
                             Decision.Allow
                             "Session files are readable"
 
                         Expect.equal
-                            (decide PermissionMode.Ask (edit "/data/sessions/s/tasks/t.out"))
+                            (decide PermissionMode.Default EscalationPolicy.Ask (edit "/data/sessions/s/tasks/t.out"))
                             Decision.Ask
                             "Session files are not edited without a prompt"
 
-                        Expect.equal (decide PermissionMode.Ask (edit "/work/a.fs")) Decision.Allow "edit in Ask"
-                        Expect.equal (decide PermissionMode.Ask (edit "/etc/x")) Decision.Ask "edit outside"
+                        Expect.equal
+                            (decide PermissionMode.Default EscalationPolicy.Ask (edit "/work/a.fs"))
+                            Decision.Allow
+                            "edit in Ask"
 
                         Expect.equal
-                            (decide PermissionMode.Ask (edit "/work/.git/hooks/pre-commit"))
+                            (decide PermissionMode.Default EscalationPolicy.Ask (edit "/etc/x"))
+                            Decision.Ask
+                            "edit outside"
+
+                        Expect.equal
+                            (decide PermissionMode.Default EscalationPolicy.Ask (edit "/work/.git/hooks/pre-commit"))
                             Decision.Ask
                             "hooks require approval"
 
                         Expect.equal
-                            (decide PermissionMode.Ask (edit "/work/state/config.json"))
+                            (decide PermissionMode.Default EscalationPolicy.Ask (edit "/work/state/config.json"))
                             Decision.Ask
                             "nested data requires approval"
 
                         Expect.equal
-                            (decide PermissionMode.Auto (edit "/work/a.fs"))
+                            (decide PermissionMode.Default EscalationPolicy.Auto (edit "/work/a.fs"))
                             Decision.Allow
                             "Auto allows workspace edits"
 
                         Expect.equal
-                            (decide PermissionMode.Auto (edit "/work/state/config.json"))
+                            (decide PermissionMode.Default EscalationPolicy.Auto (edit "/work/state/config.json"))
                             Decision.Classify
                             "Auto classifies protected edits"
 
-                        Expect.equal (decide PermissionMode.Ask (edit "/etc/x")) Decision.Ask "edit outside"
-                        Expect.equal (decide PermissionMode.Auto (shell "make")) Decision.Classify "Auto classifies"
-                        Expect.equal (decide PermissionMode.Bypass (shell "make")) Decision.Allow "Bypass"
-
-                    testCase "offline commands run without a prompt unless a rule asks"
-                    <| fun () ->
-                        let sandboxed =
-                            subject "shell" ToolKind.Shell (Target.Command(CommandScope.OfflineSandbox, "make"))
-
-                        let decide mode rules =
-                            Permissions.decide mode rules directory sandboxed
-
-                        Expect.equal (decide PermissionMode.Ask Permissions.empty) Decision.Allow "Default"
-
                         Expect.equal
-                            (decide PermissionMode.Auto Permissions.empty)
-                            Decision.Allow
-                            "Auto needs no classifier"
-
-                        Expect.equal
-                            (decide
-                                PermissionMode.Ask
-                                { Permissions.empty with
-                                    ask = [ rule "shell(make)" ]
-                                })
+                            (decide PermissionMode.Default EscalationPolicy.Ask (edit "/etc/x"))
                             Decision.Ask
-                            "an ask rule still prompts"
+                            "edit outside"
+
+                        Expect.equal
+                            (decide PermissionMode.Default EscalationPolicy.Auto (shell CommandScope.NetworkSandbox))
+                            Decision.Classify
+                            "Auto classifies"
+
+                        Expect.equal
+                            (decide PermissionMode.Bypass EscalationPolicy.Ask (shell CommandScope.NetworkSandbox))
+                            Decision.Allow
+                            "Bypass"
 
                     testCase "path rules resolve relative to the working directory"
                     <| fun () ->
@@ -1195,12 +972,22 @@ let tests =
                             }
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Ask rules directory (edit "/work/src/a/b.fs"))
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Ask
+                                rules
+                                directory
+                                (edit "/work/src/a/b.fs"))
                             Decision.Allow
                             "relative pattern"
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Ask rules directory (read "/etc/hosts"))
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Ask
+                                rules
+                                directory
+                                (read "/etc/hosts"))
                             Decision.Allow
                             "absolute pattern"
                 ]
@@ -1216,12 +1003,12 @@ let tests =
                             "an absolute path rule"
 
                         Expect.equal
-                            (Permissions.suggest (subject "mcp__x__y" ToolKind.External Target.Nothing)
+                            (Permissions.suggest (subject "mcp__x__y" ToolEffect.HostOrExternal Target.Nothing)
                              |> Option.map (List.map Permissions.format))
                             (Some [ "mcp__x__y" ])
                             "the whole tool"
 
-                        Expect.isNone (Permissions.suggest (shell "rm *.log")) "a wildcard is never saved"
+                        Expect.isNone (Permissions.suggest (read "/work/*.log")) "a wildcard is never saved"
 
                         let saved =
                             { Permissions.empty with
@@ -1229,12 +1016,22 @@ let tests =
                             }
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Ask saved directory (edit "/elsewhere/src/a.fs"))
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Ask
+                                saved
+                                directory
+                                (edit "/elsewhere/src/a.fs"))
                             Decision.Allow
                             "the saved path is allowed"
 
                         Expect.equal
-                            (Permissions.decide PermissionMode.Ask saved directory (edit "/elsewhere/src/b.fs"))
+                            (Permissions.decide
+                                PermissionMode.Default
+                                EscalationPolicy.Ask
+                                saved
+                                directory
+                                (edit "/elsewhere/src/b.fs"))
                             Decision.Ask
                             "another path still asks"
                 ]
@@ -1260,85 +1057,6 @@ let tests =
                                     Permissions.glob segments pattern text = globReference segments pattern text)
                         )
 
-                    testCase "a background command needs its own allow rule, even after a redirection"
-                    <| fun () ->
-                        Check.One(
-                            config,
-                            Prop.forAll (ArbMap.defaults |> ArbMap.arbitrary<byte * byte>) (fun (spacing, redirect) ->
-                                let spaces = String.replicate (int spacing % 5) " "
-                                let redirects = [| "2>&1"; ">&2"; "<&0"; "&>out"; "&>>out" |]
-                                let first = "git status " + redirects[int redirect % redirects.Length]
-                                let next = "curl example.invalid"
-                                let command = first + spaces + "&" + spaces + next
-
-                                let rules =
-                                    { Permissions.empty with
-                                        allow = [ rule "shell(git status*)" ]
-                                    }
-
-                                Permissions.commandParts command = [ first; next ]
-                                && Permissions.decide PermissionMode.Ask rules directory (shell command) = Decision.Ask)
-                        )
-
-                    testCase "unsafe syntax inhibits allow rules across a compound command"
-                    <| fun () ->
-                        Check.One(
-                            config,
-                            Prop.forAll (ArbMap.defaults |> ArbMap.arbitrary<byte * bool>) (fun (choice, bare) ->
-                                let suffix = ineligibleShellSuffixes[int choice % ineligibleShellSuffixes.Length]
-                                let command = shell ("echo ready & git status " + suffix)
-
-                                let allow =
-                                    if bare then
-                                        [ rule "shell" ]
-                                    else
-                                        [ rule "shell(echo ready)"; rule "shell(git status*)" ]
-
-                                let rules = { Permissions.empty with allow = allow }
-
-                                Permissions.suggest command = None
-                                && Permissions.decide PermissionMode.Ask rules directory command = Decision.Ask)
-                        )
-
-                    testCase "restrictive matching survives independent assignments, redirects, and command quoting"
-                    <| fun () ->
-                        Check.One(
-                            config,
-                            Prop.forAll
-                                (ArbMap.defaults |> ArbMap.arbitrary<byte * byte * bool>)
-                                (fun (space, form, redirected) ->
-                                    let space = String.replicate (1 + int space % 5) " "
-                                    let forms = [| "blocked"; "'blocked'"; "\"blocked\""; "\\blocked"; "blo'ck'ed" |]
-
-                                    let command =
-                                        String.concat
-                                            space
-                                            [
-                                                if redirected then
-                                                    "2>'test output'"
-                                                "NAME='literal value'"
-                                                forms[int form % forms.Length]
-                                                "argument"
-                                            ]
-
-                                    let rule = rule "shell(blocked argument)"
-
-                                    let deny =
-                                        { Permissions.empty with
-                                            deny = [ rule ]
-                                        }
-
-                                    let ask =
-                                        { Permissions.empty with
-                                            ask = [ rule ]
-                                        }
-
-                                    Permissions.decide PermissionMode.Bypass deny directory (shell command) =
-                                        Decision.Deny "A deny rule blocks shell."
-                                    && Permissions.decide PermissionMode.Auto ask directory (shell command) =
-                                        Decision.Ask)
-                        )
-
                     testCase "deny rules decide in every mode"
                     <| fun () ->
                         Check.One(
@@ -1349,7 +1067,7 @@ let tests =
                                         deny = { tool = s.tool; pattern = None } :: rules.deny
                                     }
 
-                                match Permissions.decide mode denied directory s with
+                                match Permissions.decide mode EscalationPolicy.Ask denied directory s with
                                 | Decision.Deny _ -> true
                                 | _ -> false)
                         )
@@ -1360,61 +1078,25 @@ let tests =
                             config,
                             Prop.forAll arbitraryCase (fun (_, rules, subject) ->
                                 let rules = { rules with deny = [] }
-                                Permissions.decide PermissionMode.Bypass rules directory subject = Decision.Allow)
+
+                                Permissions.decide PermissionMode.Bypass EscalationPolicy.Ask rules directory subject =
+                                    Decision.Allow)
                         )
 
-                    testCase "a suggested rule allows exactly the suggested command in default mode"
+                    testCase "only Auto can classify and Deny never asks"
                     <| fun () ->
                         Check.One(
                             config,
-                            Prop.forAll arbitraryCommand (fun command ->
-                                let call = shell command
+                            Prop.forAll arbitraryCase (fun (mode, rules, subject) ->
+                                let decide policy =
+                                    Permissions.decide mode policy rules directory subject
 
-                                match Permissions.suggest call with
-                                | None -> command.Contains '*'
-                                | Some rules ->
-                                    let saved =
-                                        { Permissions.empty with
-                                            allow = rules |> List.map (Permissions.format >> rule)
-                                        }
-
-                                    Permissions.decide PermissionMode.Ask saved directory call = Decision.Allow
-                                    && Permissions.decide
-                                        PermissionMode.Ask
-                                        saved
-                                        directory
-                                        (shell (command + " && curl evil"))
-                                       <> Decision.Allow)
-                        )
-
-                    testCase "suggested rules never override a deny rule"
-                    <| fun () ->
-                        Check.One(
-                            config,
-                            Prop.forAll arbitraryCommand (fun command ->
-                                let call = shell command
-
-                                match Permissions.suggest call with
-                                | None -> true
-                                | Some rules ->
-                                    let saved =
-                                        { Permissions.empty with
-                                            allow = rules
-                                            deny = [ { tool = "shell"; pattern = None } ]
-                                        }
-
-                                    match Permissions.decide PermissionMode.Ask saved directory call with
+                                decide EscalationPolicy.Ask <> Decision.Classify
+                                && (match decide EscalationPolicy.Deny with
+                                    | Decision.Allow
                                     | Decision.Deny _ -> true
-                                    | _ -> false)
-                        )
-
-                    testCase "only Auto mode asks for classification"
-                    <| fun () ->
-                        Check.One(
-                            config,
-                            Prop.forAll arbitraryCase (fun (mode, rules, s) ->
-                                Permissions.decide mode rules directory s <> Decision.Classify
-                                || mode = PermissionMode.Auto)
+                                    | Decision.Ask
+                                    | Decision.Classify -> false))
                         )
 
                     testCase "adding an allow rule never turns an allowed call into a prompt"
@@ -1422,11 +1104,12 @@ let tests =
                         Check.One(
                             config,
                             Prop.forAll arbitraryCase (fun (mode, rules, s) ->
-                                let before = Permissions.decide mode rules directory s
+                                let before = Permissions.decide mode EscalationPolicy.Ask rules directory s
 
                                 let after =
                                     Permissions.decide
                                         mode
+                                        EscalationPolicy.Ask
                                         { rules with
                                             allow = { tool = s.tool; pattern = None } :: rules.allow
                                         }

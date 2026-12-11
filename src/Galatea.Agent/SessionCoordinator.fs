@@ -70,13 +70,6 @@ type private ActiveTurn =
     | Client of ClientTurn
     | Group of ActiveGroupTurn
 
-[<NoEquality; NoComparison>]
-type private Step =
-    {
-        cancellation: OperationCancellation option
-        rerun: bool
-    }
-
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
 type internal SessionLifecycle =
@@ -93,6 +86,19 @@ type internal InstructionSnapshot =
     | Deferred
     | PreparedLength of int
     | Rendered of string
+
+[<RequireQualifiedAccess>]
+type private TurnMode =
+    | Interactive
+    | NonInteractive of instructions: (InstructionKey * InstructionSnapshot) option
+
+[<NoEquality; NoComparison>]
+type private Step =
+    {
+        cancellation: OperationCancellation option
+        rerun: bool
+        mode: TurnMode
+    }
 
 [<RequireQualifiedAccess>]
 type internal TokenCostDetail =
@@ -249,7 +255,53 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let changeStep id change =
         edit id (fun state -> { state with step = change state.step })
 
-    let startStep = { cancellation = None; rerun = false }
+    let startStep =
+        {
+            cancellation = None
+            rerun = false
+            mode = TurnMode.Interactive
+        }
+
+    let withoutAnchor =
+        function
+        | ContextView.Full _ -> ContextView.Full None
+        | ContextView.Microcompacted _ as view -> view
+
+    let activateNonInteractive id =
+        edit id (fun state ->
+            match state.step with
+            | Some({ mode = TurnMode.Interactive } as step) ->
+                { state with
+                    step =
+                        Some
+                            { step with
+                                mode = TurnMode.NonInteractive None
+                            }
+                    context = withoutAnchor state.context
+                }
+            | Some { mode = TurnMode.NonInteractive _ } -> state
+            | None -> invalidOp "Non-interactive input requires an active step.")
+
+    let nonInteractive state =
+        match state.step with
+        | Some { mode = TurnMode.NonInteractive _ } -> true
+        | Some { mode = TurnMode.Interactive }
+        | None -> false
+
+    // A binding refresh or full compaction also retires the current turn's rendered prefix.
+    let clearTemporaryInstructions state =
+        match state.step with
+        | Some({
+                   mode = TurnMode.NonInteractive(Some _)
+               } as step) ->
+            { state with
+                step =
+                    Some
+                        { step with
+                            mode = TurnMode.NonInteractive None
+                        }
+            }
+        | _ -> state
 
     let tryStart id rerun =
         let state = live id
@@ -614,6 +666,11 @@ type internal SessionCoordinator(publish: Event -> unit) =
                 id
                 { state with
                     step = if again then Some startStep else None
+                    context =
+                        if nonInteractive state then
+                            withoutAnchor state.context
+                        else
+                            state.context
                     turnSteps = if again then state.turnSteps else 0
                 }
 
@@ -776,6 +833,12 @@ type internal SessionCoordinator(publish: Event -> unit) =
     member _.HasClientTurn(id) =
         owner.ReadOrChange(fun () -> (live id |> clientTurn).IsSome)
 
+    member _.NonInteractive(id) =
+        owner.ReadOrChange(fun () -> nonInteractive (live id))
+
+    member _.ActivateNonInteractive(id) =
+        owner.ReadOrChange(fun () -> activateNonInteractive id)
+
     member _.ResponseSchema(id) =
         owner.ReadOrChange(fun () -> live id |> clientTurn |> Option.bind _.responseSchema)
 
@@ -794,7 +857,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
                 true
             | _ -> false)
 
-    member _.StartClientTurn(id, receipt, responseSchema) =
+    member _.StartClientTurn(id, receipt, responseSchema, nonInteractive) =
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
                 { state with
@@ -811,7 +874,10 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     stopBlocks = 0
                 })
 
-            tryStart id true |> ignore)
+            tryStart id true |> ignore
+
+            if nonInteractive then
+                activateNonInteractive id)
 
     member _.ReleaseClientTurn(id) =
         owner.Settle(fun () ->
@@ -912,8 +978,16 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | Some(SessionLifecycle.Deleting _) -> true
             | _ -> false)
 
-    member _.ContextView(id) =
-        owner.ReadOrChange(fun () -> (live id).context)
+    member _.ContextView(id, ?tools) =
+        owner.ReadOrChange(fun () ->
+            let state = live id
+
+            match state.context, tools with
+            | ContextView.Full(Some(_, previous)), Some offered when previous <> offered ->
+                let view = ContextView.Full None
+                replace id { state with context = view }
+                view
+            | _ -> state.context)
 
     member _.SetMicrocompaction(id, plan) =
         owner.ReadOrChange(fun () ->
@@ -922,34 +996,28 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     context = ContextView.Microcompacted plan
                 }))
 
-    member _.RecordReportedInput(id, message) =
+    member _.RecordReportedInput(id, message, tools) =
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
                 match state.context with
                 | ContextView.Microcompacted _ -> state
                 | ContextView.Full _ ->
                     { state with
-                        context = ContextView.Full(Some message)
+                        context = ContextView.Full(Some(message, tools))
                     }))
 
     member _.InvalidateBinding(id, ?refreshInstructions) =
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
-                let instructions =
-                    if defaultArg refreshInstructions false then
-                        None
-                    else
-                        state.instructions
+                let state =
+                    { state with
+                        context = withoutAnchor state.context
+                    }
 
-                let context =
-                    match state.context with
-                    | ContextView.Microcompacted _ -> state.context
-                    | ContextView.Full _ -> ContextView.Full None
-
-                { state with
-                    instructions = instructions
-                    context = context
-                }))
+                if defaultArg refreshInstructions false then
+                    clearTemporaryInstructions { state with instructions = None }
+                else
+                    state))
 
     member _.ClearContext(id) =
         owner.ReadOrChange(fun () ->
@@ -961,7 +1029,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
                             key, InstructionSnapshot.PreparedLength rendered.Length
                         | other -> other)
 
-                { state with
+                { clearTemporaryInstructions state with
                     instructions = instructions
                     observation = None
                     observationTicket = None
@@ -994,12 +1062,21 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     member _.Instructions(id, key) =
         owner.ReadOrChange(fun () ->
-            (live id).instructions
+            let state = live id
+
+            match state.step with
+            | Some {
+                       mode = TurnMode.NonInteractive instructions
+                   } -> instructions
+            | Some { mode = TurnMode.Interactive }
+            | None -> state.instructions
             |> Option.bind (fun (prior, snapshot) -> if key = prior then Some snapshot else None))
 
     member _.CacheInstructions(id, key, snapshot) =
         owner.ReadOrChange(fun () ->
-            if (live id).instructions.IsNone then
+            let current = live id
+
+            if current.instructions.IsNone && not (nonInteractive current) then
                 let cached =
                     forSessions (fun id state ->
                         if state.instructions.IsSome then
@@ -1010,12 +1087,26 @@ type internal SessionCoordinator(publish: Event -> unit) =
                 if cached.Length >= 256 then
                     for id, step in cached do
                         if step.IsNone then
-                            edit id (fun state -> { state with instructions = None })
+                            edit id (fun state ->
+                                { state with
+                                    instructions = None
+                                    context = withoutAnchor state.context
+                                })
 
             edit id (fun state ->
-                { state with
-                    instructions = Some(key, snapshot)
-                }))
+                let cached = Some(key, snapshot)
+
+                match state.step with
+                | Some({ mode = TurnMode.NonInteractive _ } as step) ->
+                    { state with
+                        step =
+                            Some
+                                { step with
+                                    mode = TurnMode.NonInteractive cached
+                                }
+                    }
+                | Some { mode = TurnMode.Interactive }
+                | None -> { state with instructions = cached }))
 
     member _.Observation(id) =
         owner.ReadOrChange(fun () -> (live id).observation)

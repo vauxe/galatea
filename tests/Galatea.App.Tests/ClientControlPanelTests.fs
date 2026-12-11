@@ -1,5 +1,6 @@
 module Galatea.App.ClientControlPanelTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text.Json
@@ -22,7 +23,7 @@ let private session id parent =
         binding.model = "fixture"
         binding.tools = [ "file.read" ]
         root = "root"
-        workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite)
+        workspace = WorkspaceSnapshot.Dir("/report", WorkspaceAccess.ReadWrite)
         budget_limit = Some 1000L
         tokens_charged = 600L
         context.estimated_tokens = Some 123L
@@ -510,7 +511,7 @@ let private existingTests =
                                     let key = PanelList.SettingsFields.terminalKey
 
                                     do! presentation.TabToMetric(key, token)
-                                    presentation.Push(String.replicate 5 "\u001b[B")
+                                    presentation.Push(String.replicate 6 "\u001b[B")
 
                                     let! selected =
                                         TestWait.Until(
@@ -801,7 +802,7 @@ let private existingTests =
                     let child =
                         { session "child" (Some "root") with
                             profile = Some "reviewer"
-                            workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite)
+                            workspace = WorkspaceSnapshot.Dir("/report", WorkspaceAccess.ReadWrite)
                         }
 
                     let arguments = """{"path":"retained-arguments.txt"}"""
@@ -1621,7 +1622,7 @@ let private existingTests =
                                         "priority", box (0)
                                         "activity", box ("Needs resolution: check")
                                         "last_activity", box (1)
-                                        "workspace", box (WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite))
+                                        "workspace", box (WorkspaceSnapshot.Dir("/report", WorkspaceAccess.ReadWrite))
                                     ]
                             )
 
@@ -2016,10 +2017,13 @@ let private panelInteractionTests =
                         (Some(state.panel.Value.ControlKey(main PanelKind.Profiles)))
                         "profile list first"
 
-                    let next, _ = routeFocused key state
+                    let next, effects = routeFocused key state
 
                     match expected with
                     | DetailAction.StartProfileNamed(_, false) ->
+                        let next = resolveProfile (next, effects)
+                        Expect.equal (ClientChrome.permissionLabel next) "bypass · auto" "saved profile permissions"
+
                         Expect.equal
                             (ClientState.conversation next).setup.profile
                             (Some "reviewer")
@@ -2039,7 +2043,9 @@ let private panelInteractionTests =
                                 0L
                                 (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
                                 next
-                            |> fst
+                            |> resolveProfile
+
+                        Expect.equal (ClientChrome.permissionLabel picked) "bypass · auto" "folder keeps permissions"
 
                         Expect.equal
                             (ClientState.conversation picked).setup.profile
@@ -2075,7 +2081,7 @@ let private panelInteractionTests =
                 let edited =
                     listed
                     |> PanelRouter.openPanel (
-                        PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                        PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None, None)))
                     )
                     |> setField (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
 
@@ -2169,7 +2175,7 @@ let private panelInteractionTests =
                     let edited =
                         profiles ()
                         |> PanelRouter.openPanel (
-                            PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                            PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None, None)))
                         )
                         |> setField (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved"
 
@@ -2214,7 +2220,7 @@ let private panelInteractionTests =
                             (fun panel ->
                                 match panel.state with
                                 | PanelPage.ProfileDetail {
-                                                              mode = ProfileDetail.Edit("reviewer", _)
+                                                              mode = ProfileDetail.Edit("reviewer", _, _)
                                                           } -> true
                                 | _ -> false)
                             deleted)

@@ -1,5 +1,6 @@
 module Galatea.App.TerminalPtyTests
 
+open Galatea.Core
 open System
 open System.Diagnostics
 open System.Collections.Concurrent
@@ -777,7 +778,7 @@ let private run setupOnly () =
                                         head = Some "i"
                                         stepping = true
                                         binding = { snapshot.binding with model = "fake" }
-                                        workspace = WorkspaceSnapshot.Dir(repository, SnapshotAccess.ReadWrite)
+                                        workspace = WorkspaceSnapshot.Dir(repository, WorkspaceAccess.ReadWrite)
                                         context =
                                             {
                                                 estimated_tokens = Some 10L
@@ -1433,7 +1434,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 { QueryResponseFixtures.snapshot workflowSession with
                     selector = selector
                     binding.model = "custom-model"
-                    workspace = WorkspaceSnapshot.Dir(workspace, SnapshotAccess.ReadWrite)
+                    workspace = WorkspaceSnapshot.Dir(workspace, WorkspaceAccess.ReadWrite)
                     instance = "00112233445566778899aabbccddeeff"
                     context.window_tokens = 10000L
                 }
@@ -1737,7 +1738,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                                 head = Some "a1"
                                 binding =
                                     { child.binding with
-                                        permission_mode = SessionPermissionMode.Plan
+                                        permission_mode = PermissionMode.Plan
                                     }
                             }
                     )
@@ -1763,10 +1764,9 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             for mode, label in
                 [
-                    SessionPermissionMode.Auto, "auto"
-                    SessionPermissionMode.Ask, "ask"
-                    SessionPermissionMode.Bypass, "bypass"
-                    SessionPermissionMode.Plan, "plan"
+                    PermissionMode.Default, "default"
+                    PermissionMode.Bypass, "bypass"
+                    PermissionMode.Plan, "plan"
                 ] do
                 do!
                     send (
@@ -1795,7 +1795,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 Expect.isFalse (screen.Contains "Plan · read-only") "PTY has no duplicate Plan badge"
                 modeColors <- modeColor :: modeColors
 
-            Expect.equal (List.distinct modeColors |> List.length) 4 "PTY displays all four semantic colors"
+            Expect.equal (List.distinct modeColors |> List.length) 3 "PTY displays all three semantic colors"
 
             write "\t"
             settle ()

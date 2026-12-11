@@ -308,6 +308,7 @@ module internal ClientDrafts =
                                     tools = draft.setup.tools
                                     instructions = draft.setup.instructions
                                     permission_mode = draft.setup.permissionMode
+                                    escalation = draft.setup.escalation
                                     max_budget = None
                                     extra_dirs = draft.setup.extraDirs
                                     title = draft.setup.title
@@ -321,6 +322,7 @@ module internal ClientDrafts =
                             (view.attachments |> List.map _.path)
                     admission = MessageAdmission.Default
                     context_only = contextOnly
+                    non_interactive = false
                     json_schema = None
                 }
 

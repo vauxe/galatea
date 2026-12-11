@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open Galatea.Core
 open System
 open System.Threading
 open System.Threading.Tasks
@@ -16,10 +17,11 @@ type SessionSetup =
         profile: string option
         raw_prompt: bool option
         tools: string list option
-        permission_mode: SessionPermissionMode option
+        permission_mode: PermissionMode option
+        escalation: EscalationPolicy option
         max_budget: int64 option
         worktree: bool option
-        extra_dirs: ExtraDirDto list option
+        extra_dirs: ExtraDir list option
         title: string option
     }
 
@@ -35,6 +37,7 @@ module SessionSetup =
             raw_prompt = None
             tools = None
             permission_mode = None
+            escalation = None
             max_budget = None
             worktree = None
             extra_dirs = None
@@ -65,6 +68,7 @@ type Message =
         text: string
         attachments: string list
         context_only: bool
+        non_interactive: bool
         admission: MessageAdmission
         target: MessageTarget
         json_schema: string option

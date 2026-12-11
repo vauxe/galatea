@@ -1,5 +1,6 @@
 module Galatea.App.ClientDetailTests
 
+open Galatea.Core
 open System
 open System.IO
 open Expecto
@@ -87,11 +88,11 @@ let private session id parent root state =
         parent = parent
         root = root
         profile = Some "reviewer"
-        workspace = WorkspaceSnapshot.Dir("/work", SnapshotAccess.ReadWrite)
+        workspace = WorkspaceSnapshot.Dir("/work", WorkspaceAccess.ReadWrite)
         state = state
         binding.provider = Some "openai"
         binding.model = "echo"
-        binding.permission_mode = SessionPermissionMode.Auto
+        binding.permission_mode = PermissionMode.Default
         context.window_tokens = 4096L
     }
 
@@ -465,9 +466,10 @@ let private existingTests =
                 <| fun () ->
                     let initial =
                         { PermissionsDto.empty with
-                            mode = Some SessionPermissionMode.Ask
+                            mode = Some PermissionMode.Default
+                            escalation = Some EscalationPolicy.Ask
                             allow_unsandboxed = Some false
-                            deny = Some [ "shell(rm *)" ]
+                            deny = Some [ "shell(unsandboxed)" ]
                             classifier_block = Some [ "retain this\nas one item" ]
                         }
 
@@ -501,10 +503,10 @@ let private existingTests =
                         let _, (_, _, patch) =
                             settings
                             |> openDetail SettingsDetail.Rules
-                            |> field (ConfigFieldId.Rules group) "read(/work/*)\r\n\r\nshell(git status)"
+                            |> field (ConfigFieldId.Rules group) "read(/work/*)\r\n\r\nread(src/**)"
                             |> save
 
-                        let entries = Some [ "read(/work/*)"; "shell(git status)" ]
+                        let entries = Some [ "read(/work/*)"; "read(src/**)" ]
 
                         let expected =
                             match group with
@@ -598,7 +600,7 @@ let private existingTests =
                             (Some [ retained; "new first"; literal; "new second" ])
                             "decodes the JSON string and keeps ordinary text with quotes as typed"
 
-                        host.AllowAlways [ "shell(git status)" ] |> Fixtures.requireOk "always allow"
+                        host.AllowAlways [ "read(src/**)" ] |> Fixtures.requireOk "always allow"
                         let saved = host.Get(None, []) |> Fixtures.requireOk "reload saved guidance"
 
                         Expect.equal
@@ -617,6 +619,7 @@ let private existingTests =
                         |> fields
                             [
                                 (ConfigFieldId.Mount MountField.Prefix), "local"
+                                (ConfigFieldId.Mount MountField.ReadOnly), "true"
                                 (ConfigFieldId.Mount MountField.Command), "/work/server"
                                 (ConfigFieldId.Mount MountField.Arguments), "--flag\n\"\"\n\"two\\nlines\""
                                 (ConfigFieldId.Mount MountField.Environment), "SERVER_KEY"
@@ -626,6 +629,7 @@ let private existingTests =
                     let saving, (id, _, patch) = save stdio
                     let snapshot = snapshotWith patch example
                     let mount = List.exactlyOne snapshot.config.mcp.Value
+                    Expect.equal mount.read_only (Some true) "explicit read-only trust"
                     Expect.equal mount.command (Some "/work/server") "stdio command"
                     Expect.equal mount.args (Some [ "--flag"; ""; "two\nlines" ]) "argument lines round trip exactly"
                     Expect.equal mount.env (Some [ "SERVER_KEY" ]) "stdio environment whitelist"
@@ -668,7 +672,7 @@ let private existingTests =
 
                         Expect.equal
                             mount
-                            (McpMountDto.Http("local", Some true, "https://example.test/mcp", auth, None))
+                            (McpMountDto.Http("local", Some true, Some true, "https://example.test/mcp", auth, None))
                             "HTTP sends one authentication shape and no stdio fields"
 
                     let saving, effects =
@@ -712,7 +716,7 @@ let private existingTests =
                             ]
 
                     let mount =
-                        McpMountDto.Http("remote", Some false, "https://example.test/mcp", None, headers)
+                        McpMountDto.Http("remote", Some false, Some true, "https://example.test/mcp", None, headers)
 
                     let state =
                         snapshotWith [ ConfigurationSection.Mcp(Some [ mount ]) ] example
@@ -728,19 +732,19 @@ let private existingTests =
                         state |> field (ConfigFieldId.Mount MountField.Required) "true" |> save
 
                     let expected =
-                        McpMountDto.Http("remote", Some true, "https://example.test/mcp", None, headers)
+                        McpMountDto.Http("remote", Some true, Some true, "https://example.test/mcp", None, headers)
 
                     Expect.equal patch [ ConfigurationSection.Mcp(Some [ expected ]) ] "saving keeps the full settings"
 
                 testCase "deleting the last of two MCP mounts selects the previous mount"
                 <| fun () ->
-                    let mount = McpMountDto.Stdio("first", None, "/work/server", None, None)
+                    let mount = McpMountDto.Stdio("first", None, None, "/work/server", None, None)
 
                     let snapshot =
                         snapshotWith
                             [
                                 ConfigurationSection.Mcp(
-                                    Some [ mount; McpMountDto.Stdio("last", None, "/work/server", None, None) ]
+                                    Some [ mount; McpMountDto.Stdio("last", None, None, "/work/server", None, None) ]
                                 )
                             ]
                             example
@@ -906,7 +910,7 @@ let private existingTests =
                 <| fun () ->
                     let group = HookGroup.Stop
 
-                    let mount = McpMountDto.Stdio("local", None, "server", None, None)
+                    let mount = McpMountDto.Stdio("local", None, None, "server", None, None)
 
                     let hook =
                         {
@@ -1031,11 +1035,37 @@ let private existingTests =
                     let choosing, _ =
                         receive (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [ "reviewer" ]))) profiles
 
-                    let ready, _ = detail (DetailAction.SetSessionProfile(Some "reviewer")) choosing
+                    let select state =
+                        detail (DetailAction.SetSessionProfile(Some "reviewer")) state |> resolveProfile
+
+                    let explicit =
+                        ClientConversations.change
+                            choosing.selected
+                            (fun view ->
+                                ConversationState.setup
+                                    { view.setup with
+                                        permissionMode = Some PermissionMode.Plan
+                                        escalation = Some EscalationPolicy.Ask
+                                    }
+                                    view)
+                            choosing
+
+                    Expect.equal
+                        (ClientChrome.permissionLabel (select explicit))
+                        "plan · ask"
+                        "explicit overrides survive"
+
+                    let ready = select choosing
+
+                    Expect.equal
+                        (ClientChrome.permissionLabel ready)
+                        "bypass · auto"
+                        "selector inherits saved permissions"
+
                     let ready, _ = detail DetailAction.ToggleRawPrompt ready
 
                     let saving, effects =
-                        detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) ready
+                        detail (DetailAction.SetSessionPermission PermissionMode.Bypass) ready
 
                     let id, _, patch = settingsUpdate effects
 
@@ -1128,7 +1158,7 @@ let private existingTests =
                                 profile = Some "reviewer"
                                 raw_prompt = Some true
                                 instructions = Some instructions
-                                permission_mode = Some SessionPermissionMode.Bypass
+                                permission_mode = Some PermissionMode.Bypass
                                 tools = Some [ "probe"; "run" ]
                             }
                             "every creation-only selection reaches the wire"
@@ -1507,7 +1537,7 @@ let private existingTests =
                         ClientState.create "/work" "original"
                         |> PanelRouter.openPanel (
                             PanelPage.ProfileDetail(
-                                ProfileForm.Create(ProfileDetail.Edit("reviewer", Some SessionPermissionMode.Bypass))
+                                ProfileForm.Create(ProfileDetail.Edit("reviewer", Some PermissionMode.Bypass, None))
                             )
                         )
 
@@ -1532,7 +1562,7 @@ let private existingTests =
 
                     Expect.equal
                         (ClientState.permissionMode None created)
-                        SessionPermissionMode.Bypass
+                        PermissionMode.Bypass
                         "reflects the known profile mode"
 
                     Expect.isNone draft.setup.permissionMode "displaying the inherited mode leaves the draft inheriting"
@@ -1551,14 +1581,14 @@ let private existingTests =
                         PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)) settings
 
                     let _, effects =
-                        detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) settings
+                        detail (DetailAction.SetSessionPermission PermissionMode.Bypass) settings
 
                     match sent effects with
                     | [ Request.Control(_, ControlRequest.Bind("root", binding)) ] ->
                         Expect.equal
                             binding
                             { BindingRequest.empty with
-                                permission_mode = Some SessionPermissionMode.Bypass
+                                permission_mode = Some PermissionMode.Bypass
                             }
                             "only the Permission mode binding changes"
                     | actual -> failtestf "Expected permission mode bind, got %O" actual
@@ -1593,7 +1623,7 @@ let private existingTests =
                         PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)) closed
 
                     let _, effects =
-                        detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) settings
+                        detail (DetailAction.SetSessionPermission PermissionMode.Bypass) settings
 
                     Expect.isEmpty (sent effects) "direct Config action sends no binding"
 

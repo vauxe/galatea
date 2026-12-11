@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.Buffers
 open System.Text.Json
@@ -152,10 +153,8 @@ module internal Controls =
                             | Some path, _ -> Workspace.Dir(path, WorkspaceAccess.ReadWrite)
                         extraDirs = defaultArg extraDirs settings.extraDirs
                         tools = tools |> Option.defaultValue settings.tools
-                        mode =
-                            change.permission_mode
-                            |> Option.map PermissionModes.toCore
-                            |> Option.defaultValue settings.mode
+                        mode = defaultArg change.permission_mode settings.mode
+                        escalation = defaultArg change.escalation settings.escalation
                     }
         }
 

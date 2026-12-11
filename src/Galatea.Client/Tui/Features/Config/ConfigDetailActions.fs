@@ -5,22 +5,6 @@ open Galatea.Protocol
 module internal ConfigDetailActions =
     open ClientState
 
-    let private setSetup update (state: ClientSnapshot) =
-        ClientConversations.change
-            state.selected
-            (fun view -> (view |> ConversationState.setup (update view.setup)))
-            state
-
-    let private submitSetup update state =
-        match (conversation state).session with
-        | Some _ -> state, []
-        | None ->
-            let value: DraftSetup = update (conversation state).setup
-
-            match SessionSetup.validateDetails value.instructions value.profile value.tools with
-            | Ok() -> setSetup (fun _ -> value) state |> closePanel
-            | Error reason -> PanelRouter.attention reason state
-
     let private openSettings detail settings (state: ClientSnapshot) =
         let next =
             let openPanel =
@@ -233,20 +217,16 @@ module internal ConfigDetailActions =
             SettingsActions.actStepSetting (FormField.SettingsRow SettingsRowId.SessionRawPrompt) 1 state
         | DetailAction.SetSessionProfile name,
           PanelPage.SettingsDetail {
-                                       detail = SettingsDetail.SessionProfile _
+                                       detail = SettingsDetail.SessionProfile names
                                    },
-          _ when (PanelRouter.activeRequest state panel).IsNone ->
-            submitSetup
-                (fun setup ->
-                    { setup with
-                        profile = name
-                        profilePermissionMode =
-                            if setup.profile = name then
-                                setup.profilePermissionMode
-                            else
-                                None
-                    })
-                state
+          _ when
+            (PanelRouter.activeRequest state panel).IsNone
+            && (conversation state).session.IsNone
+            ->
+            match name with
+            | None -> submitSetup (DraftSetup.withProfile None None None) state
+            | Some name when List.contains name names -> requestProfile RequestContext.SelectProfile name state
+            | Some _ -> state, []
         | _, _, _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | _, PanelPage.SettingsDetail local, settings ->
             match local.baseVersion, settings with

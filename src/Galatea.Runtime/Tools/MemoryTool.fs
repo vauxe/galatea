@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
@@ -70,7 +71,8 @@ module internal MemoryTool =
                         """{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["read","write","append","clear"]},"content":{"type":"string","description":"Required for write and append. Omit for read and clear."}},"required":["action"]}"""
                 }
             source = ToolSource.Local "Galatea"
-            kind = ToolKind.Edit
+            effect = ToolEffect.IsolatedWrite
+            requiresWorkspace = true
             inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
             target =
                 fun scope arguments ->

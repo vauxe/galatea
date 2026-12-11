@@ -69,29 +69,6 @@ type SessionRunState =
         | "closed" -> Some SessionRunState.Closed
         | _ -> None
 
-/// How a Session's tool calls are permitted: the same modes as the agent core and `permissions.mode`.
-[<RequireQualifiedAccess>]
-type SessionPermissionMode =
-    | Auto
-    | Ask
-    | Plan
-    | Bypass
-
-    member this.key =
-        match this with
-        | SessionPermissionMode.Auto -> "auto"
-        | SessionPermissionMode.Ask -> "ask"
-        | SessionPermissionMode.Plan -> "plan"
-        | SessionPermissionMode.Bypass -> "bypass"
-
-    static member tryOfKey value =
-        match value with
-        | "auto" -> Some SessionPermissionMode.Auto
-        | "ask" -> Some SessionPermissionMode.Ask
-        | "plan" -> Some SessionPermissionMode.Plan
-        | "bypass" -> Some SessionPermissionMode.Bypass
-        | _ -> None
-
 [<Struct>]
 type PartIndex =
     private

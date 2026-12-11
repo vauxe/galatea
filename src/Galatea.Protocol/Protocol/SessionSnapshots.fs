@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open Galatea.Core
 open System
 open Galatea.App.Common
 
@@ -11,7 +12,8 @@ type BindingSnapshot =
         model: string
         reasoning_effort: string option
         tools: string list
-        permission_mode: SessionPermissionMode
+        permission_mode: PermissionMode
+        escalation: EscalationPolicy
     }
 
 type ContextSnapshot =
@@ -132,7 +134,7 @@ type SnapshotWorktreeState =
 [<RequireQualifiedAccess>]
 type WorkspaceSnapshot =
     | None
-    | Dir of path: string * access: SnapshotAccess
+    | Dir of path: string * access: WorkspaceAccess
     | Worktree of
         path: string *
         worktree_id: string *
@@ -140,7 +142,7 @@ type WorkspaceSnapshot =
         base_commit: string *
         state: SnapshotWorktreeState *
         diff_summary: string option *
-        access: SnapshotAccess
+        access: WorkspaceAccess
 
 module WorkspaceSnapshot =
     let directory =
@@ -162,7 +164,7 @@ type SessionDetail =
         root: string
         profile: string option
         workspace: WorkspaceSnapshot
-        extra_dirs: ExtraDirDto list
+        extra_dirs: ExtraDir list
         /// The newest message on the active path; a rewind moves it to an earlier message.
         head: string option
         state: SessionRunState

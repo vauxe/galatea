@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.Runtime.ExceptionServices
 open System.Text
@@ -228,6 +229,7 @@ module internal HostBuiltIns =
                         workspace = workspace
                         extraDirs = []
                         mode = mode
+                        escalation = EscalationPolicy.restrict parent.settings.escalation resolved.escalation
                     }
 
                 let childBuiltIns = Set.difference HostTools.builtInNames BuiltInTool.rootOnly
@@ -254,6 +256,7 @@ module internal HostBuiltIns =
                     host.config.clock (),
                     fork,
                     childId,
+                    nonInteractive = host.runtime.NonInteractive parent.id,
                     ?reviewedMount = reviewed
                 )
                 |> Result.map (fun child ->
@@ -371,33 +374,46 @@ module internal HostBuiltIns =
             host.runtime.Run(fun () ->
                 cancellation.ThrowIfCancellationRequested()
 
-                match host.store.Session target with
-                | Some child when
-                    child.parent = Some current.id
-                    && Workspace.isWritable child.settings.workspace
-                    && (host.store.Session current.id
-                        |> Option.exists (fun parent -> parent.settings.mode = PermissionMode.Plan))
-                    ->
-                    Outcome.Failed "Plan mode cannot send work to a writable child Session."
-                | Some child when
-                    child.parent = Some current.id
-                    && Loop.rootBudgetSpent host.store.Session current
-                    ->
-                    Outcome.Failed "The Session budget is spent."
-                | Some child when
-                    child.parent = Some current.id
+                match host.store.Session current.id, host.store.Session target with
+                | Some parent, Some child when
+                    child.parent = Some parent.id
                     && not child.closed
-                    && host.store.IsOpenOnBranch(current.id, origin)
+                    && host.store.IsOpenOnBranch(parent.id, origin)
                     ->
-                    host.store.QueueFromAgent(child.id, origin, current.id, message, host.config.clock ())
-                    |> ignore
+                    if
+                        parent.settings.mode = PermissionMode.Plan
+                        && Workspace.isWritable child.settings.workspace
+                    then
+                        Outcome.Failed "Plan mode cannot send work to a writable child Session."
+                    elif
+                        PermissionMode.restrict parent.settings.mode child.settings.mode
+                        <> child.settings.mode
+                    then
+                        Outcome.Failed "The child Session has a broader permission mode than its parent."
+                    elif
+                        EscalationPolicy.restrict parent.settings.escalation child.settings.escalation
+                        <> child.settings.escalation
+                    then
+                        Outcome.Failed "The child Session has a broader escalation policy than its parent."
+                    elif Loop.rootBudgetSpent host.store.Session parent then
+                        Outcome.Failed "The Session budget is spent."
+                    else
+                        host.store.QueueFromAgent(
+                            child.id,
+                            origin,
+                            parent.id,
+                            message,
+                            host.config.clock (),
+                            nonInteractive = host.runtime.NonInteractive parent.id
+                        )
+                        |> ignore
 
-                    host.wake child.id
+                        host.wake child.id
 
-                    if wait then
-                        yieldPrivateTurn host.runtime current.id yieldTurn
+                        if wait then
+                            yieldPrivateTurn host.runtime parent.id yieldTurn
 
-                    Outcome.Returned [ Part.Text "Sent." ]
+                        Outcome.Returned [ Part.Text "Sent." ]
                 | _ -> Outcome.Failed "No open child Session has that ID.")
             |> Task.FromResult
 

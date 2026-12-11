@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.IO
 open Galatea.Agent
@@ -205,7 +206,7 @@ module internal AgentInstructions =
             |> String.concat separator
 
     let forMode mode instructions =
-        if mode = Galatea.Agent.PermissionMode.Plan then
+        if mode = PermissionMode.Plan then
             instructions + "\n\n## plan_mode\n\n" + operating.Value["plan_mode"]
         else
             instructions

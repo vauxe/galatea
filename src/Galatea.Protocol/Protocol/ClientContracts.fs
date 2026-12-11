@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open Galatea.Core
 open System
 open System.Buffers
 open System.Text
@@ -284,24 +285,6 @@ module Change =
         | Change.Clear -> Some None
         | Change.Set value -> Some(Some value)
 
-[<RequireQualifiedAccess>]
-type SnapshotAccess =
-    | ReadOnly
-    | ReadWrite
-
-    member this.key =
-        match this with
-        | SnapshotAccess.ReadOnly -> "read_only"
-        | SnapshotAccess.ReadWrite -> "read_write"
-
-type WorkspaceAccessDto = SnapshotAccess
-
-type ExtraDirDto =
-    {
-        path: AbsolutePath
-        access: WorkspaceAccessDto
-    }
-
 type BindingRequest =
     {
         provider: string option
@@ -309,8 +292,9 @@ type BindingRequest =
         reasoning_effort: Change<string>
         workdir: AbsolutePath option
         tools: string list option
-        permission_mode: SessionPermissionMode option
-        extra_dirs: ExtraDirDto list option
+        permission_mode: PermissionMode option
+        escalation: EscalationPolicy option
+        extra_dirs: ExtraDir list option
     }
 
 module BindingRequest =
@@ -322,6 +306,7 @@ module BindingRequest =
             workdir = None
             tools = None
             permission_mode = None
+            escalation = None
             extra_dirs = None
         }
 

@@ -795,7 +795,7 @@ let tests =
 
                 match editor.state with
                 | PanelPage.ProfileDetail {
-                                              mode = ProfileDetail.Edit("second", _)
+                                              mode = ProfileDetail.Edit("second", _, _)
                                           } ->
                     Expect.isNone (PanelRouter.activeRequest saved editor) "the saved editor settles while covered"
 

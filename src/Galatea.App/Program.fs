@@ -171,7 +171,7 @@ let private finish (outcome: Result<unit, string>) =
         2
 
 /// Opens the terminal client on the selected Session in the background host, starting it if needed.
-let private attachTerminal setupLaunch (selection: SessionSelection) (initialSetup: SessionSetup) =
+let private attachTerminal setupLaunch (selection: SessionSelection) (initialSetup: SessionSetup) binding =
     let directory = AgentDirectory.defaultPath ()
 
     let workdir =
@@ -186,7 +186,16 @@ let private attachTerminal setupLaunch (selection: SessionSelection) (initialSet
                     withShutdownAsync (fun cancellation ->
                         PrintClient.resolveWith observe connection cancellation selection)
 
-                return selected |> Result.map (Option.map _.session)
+                match selected with
+                | Ok(Some detail) when binding <> BindingRequest.empty ->
+                    let request =
+                        Request.Control(CliRequest.id (), ControlRequest.Bind(detail.session, binding))
+
+                    match! withShutdownAsync (fun ct -> CliRequest.exchange connection ct ct observe request) with
+                    | Ok(ServerFrame.Reply(_, HostReply.Accepted _)) -> return Ok(Some detail.session)
+                    | Ok _ -> return Error Response.mismatch
+                    | Error reason -> return Error reason
+                | _ -> return selected |> Result.map (Option.map _.session)
             })
 
     TerminalClient.runWithStartup
@@ -510,6 +519,9 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "    Relative paths use the launch directory. With headless --continue or --resume, the flags replace all extra directories. Omit both flags to keep the saved directories."
 
+    output.WriteLine "  Interactive and print options"
+    output.WriteLine "    --permission-mode plan|default|bypass  --escalation auto|ask|deny"
+
     output.WriteLine "  galatea -p, --print [prompt]  Run one turn on the shared host. Reads redirected UTF-8 input."
 
     output.WriteLine
@@ -524,9 +536,7 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "    --worktree      Create a managed Git worktree for a new Session. Requires starting without -c or -r."
 
-    output.WriteLine "    --provider <name>  --model <id>  --effort <level>"
-
-    output.WriteLine "    --permission-mode auto|ask|plan|bypass  --max-budget <tokens>"
+    output.WriteLine "    --provider <name>  --model <id>  --effort <level>  --max-budget <tokens>"
 
     output.WriteLine "    --profile <name>  Use a saved profile for the new Session."
 
@@ -641,11 +651,11 @@ let private printMigration directory (report: WorkspaceMigrationReport) =
             Console.WriteLine($"  permissions.{reminder.section}: {reminder.rule}")
 
 let private run arguments =
-    let attach setupLaunch selection initialSetup =
+    let attach setupLaunch selection initialSetup binding =
         if Console.IsInputRedirected || Console.IsOutputRedirected then
             finish (Error "Use galatea -p for non-interactive runs.")
         else
-            attachTerminal setupLaunch selection initialSetup
+            attachTerminal setupLaunch selection initialSetup binding
 
     match CliArgs.command arguments with
     | Error detail -> finish (Error detail)
@@ -655,9 +665,10 @@ let private run arguments =
     | Ok CliInvocation.Usage ->
         usage Console.Error
         1
-    | Ok(CliInvocation.Open setup) -> attach SetupLaunch.WhenUnconfigured SessionSelection.New setup
-    | Ok CliInvocation.Setup -> attach SetupLaunch.Always SessionSelection.New SessionSetup.empty
-    | Ok(CliInvocation.Attach selection) -> attach SetupLaunch.Manual selection SessionSetup.empty
+    | Ok(CliInvocation.Open setup) ->
+        attach SetupLaunch.WhenUnconfigured SessionSelection.New setup BindingRequest.empty
+    | Ok CliInvocation.Setup -> attach SetupLaunch.Always SessionSelection.New SessionSetup.empty BindingRequest.empty
+    | Ok(CliInvocation.Attach(selection, binding)) -> attach SetupLaunch.Manual selection SessionSetup.empty binding
     | Ok(CliInvocation.Print options) -> print options
     | Ok(CliInvocation.Auth(action, path)) -> AuthCommands.run action path |> finish
     | Ok(CliInvocation.Backup destination) ->

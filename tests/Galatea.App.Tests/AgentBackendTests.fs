@@ -1,5 +1,6 @@
 module Galatea.App.AgentBackendTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -49,7 +50,7 @@ let private properties =
 let private at = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
-    ModelFixture.settings "fake" [ "probe"; "run" ] PermissionMode.Ask
+    ModelFixture.settings "fake" [ "probe"; "run" ] PermissionMode.Default
 
 let private instructionsFor data work tools raw instructions =
     { settings with
@@ -95,7 +96,7 @@ let private context: ProjectionContext =
         group = None
         instance = "instance"
         inlineToolFacts = fun _ _ -> None
-        toolKind = fun _ -> None
+        isExternal = fun _ -> false
         suggest = fun _ _ _ -> None
         providerName = fun _ -> None
         contextWindow = fun _ -> 1000L
@@ -122,6 +123,7 @@ let private linear (bodies: MessageBody list) =
         |> List.mapi (fun index body ->
             {
                 sequence = int64 (index + 1)
+                nonInteractive = false
                 queued = false
                 message =
                     {
@@ -1003,7 +1005,7 @@ let private projectionTests =
 
                 let projection =
                     { context with
-                        toolKind = fun _ -> Some ToolKind.External
+                        isExternal = fun _ -> true
                         suggest = fun _ name _ -> Some [ name ]
                     }
 
@@ -1043,7 +1045,7 @@ let private projectionTests =
                     "one-time approval remains available"
 
                 Expect.contains
-                    (question PermissionMode.Ask).options
+                    (question PermissionMode.Default).options
                     QuestionSnapshot.alwaysAnswer
                     "Ask still offers a persistent rule"
 
@@ -1204,21 +1206,31 @@ let private projectionTests =
                     (Ok(FieldText.Inline "answer"))
                     "ordinary text has its own field"
 
-            testCase "a bind changes the permission mode and the snapshot reports it"
+            testCase "a bind changes mode and escalation and the snapshot reports both"
             <| fun () ->
                 let applyBinding =
                     Controls.bind
                         settings.tools
                         { BindingRequest.empty with
-                            permission_mode = Some SessionPermissionMode.Ask
+                            permission_mode = Some PermissionMode.Default
+                            escalation = Some EscalationPolicy.Ask
                         }
                         None
                         None
                     |> Result.defaultWith failtest
 
-                let latest = { settings with model = "new model" }
+                let latest =
+                    { settings with
+                        model = "new model"
+                        mode = PermissionMode.Plan
+                    }
+
                 let changed = applyBinding latest
-                Expect.equal changed.mode PermissionMode.Ask "the mode changes"
+
+                Expect.equal
+                    (changed.mode, changed.escalation)
+                    (PermissionMode.Default, EscalationPolicy.Ask)
+                    "both choices change"
 
                 Expect.equal
                     changed.model
@@ -1234,7 +1246,10 @@ let private projectionTests =
 
                 let snapshot = bound |> observe false |> BackendProjection.snapshot context
 
-                Expect.equal snapshot.binding.permission_mode SessionPermissionMode.Ask "snapshot mode"
+                Expect.equal
+                    (snapshot.binding.permission_mode, snapshot.binding.escalation)
+                    (PermissionMode.Default, EscalationPolicy.Ask)
+                    "snapshot permissions"
 
             testCaseTask "history cursors keep a frozen tip across appends and refuse immediate or repeated rewinds"
             <| fun () ->
@@ -1797,6 +1812,7 @@ let private projectionTests =
                 let entry =
                     {
                         sequence = 42L
+                        nonInteractive = false
                         queued = false
                         message = message
                     }
@@ -1881,7 +1897,8 @@ let private tool name kind (target: string -> Target) =
                 schema = "{}"
             }
         source = ToolSource.Local "Test adapter"
-        kind = kind
+        effect = kind
+        requiresWorkspace = true
         inlineWait = fun _ -> ToolInlineWait.milliseconds 5000u
         target = fun _ arguments -> Ok(target arguments)
         run = fun _ arguments _ -> Task.FromResult(ToolResult.ofOutcome (toolText (name + " " + arguments)))
@@ -1988,6 +2005,7 @@ let private message id selector workdir text =
             text = text
             attachments = []
             admission = MessageAdmission.Default
+            non_interactive = false
             context_only = false
             json_schema = None
         }
@@ -2000,6 +2018,7 @@ let private toSession id session text =
             text = text
             attachments = []
             admission = MessageAdmission.Default
+            non_interactive = false
             context_only = false
             json_schema = None
         }
@@ -2084,8 +2103,10 @@ let private backendWithWorkspace configure directory workdir (model: FakeModel) 
 
         let tools =
             [
-                tool "probe" ToolKind.Read (fun arguments -> Target.Path(Path.Combine(workdir, arguments)))
-                tool "run" ToolKind.External (fun command -> Target.Command(CommandScope.OfflineSandbox, command))
+                tool "probe" ToolEffect.ReadOnly (fun arguments -> Target.Path(Path.Combine(workdir, arguments)))
+                { tool "run" ToolEffect.HostOrExternal (fun _ -> Target.Nothing) with
+                    source = ToolSource.External("fixture", "Test adapter")
+                }
             ]
 
         let factory: ServiceFactory =
@@ -2569,7 +2590,7 @@ let private e2eTests =
                 let expected = header + String.replicate 1_200 "+😀 new line\n"
 
                 let adapter =
-                    { tool "fixture_diff" ToolKind.Harness (fun _ -> Target.Nothing) with
+                    { tool "fixture_diff" ToolEffect.ReadOnly (fun _ -> Target.Nothing) with
                         run =
                             fun context _ _ ->
                                 let saved = context.save "diff.patch" (Text.Encoding.UTF8.GetBytes expected)
@@ -2795,7 +2816,8 @@ let private e2eTests =
                         field (ConfigFieldId.Profile ProfileField.DisplayName) "Reviewer"
                         field (ConfigFieldId.Profile ProfileField.SystemPrompt) "One line\nAnother line"
                         field (ConfigFieldId.ProfileTools ToolSelectionField.Mode) "list"
-                        field (ConfigFieldId.Profile ProfileField.PermissionMode) "ask"
+                        field (ConfigFieldId.Profile ProfileField.PermissionMode) "bypass"
+                        field (ConfigFieldId.Profile ProfileField.Escalation) "ask"
                         field (ConfigFieldId.Profile ProfileField.RawPrompt) "true"
                         let! saved = detail DetailAction.Save |> roundTrip
 
@@ -2840,9 +2862,9 @@ let private e2eTests =
                         Expect.isEmpty idle.binding.tools "chat-only profile disables tools"
 
                         Expect.equal
-                            idle.binding.permission_mode
-                            SessionPermissionMode.Ask
-                            "profile permission mode applies"
+                            (idle.binding.permission_mode, idle.binding.escalation)
+                            (PermissionMode.Bypass, EscalationPolicy.Ask)
+                            "profile permissions apply"
 
                         let! status = act (ClientAction.OpenPanel PanelKind.Status) |> roundTrip
 
@@ -2957,7 +2979,7 @@ let private e2eTests =
                             """{"providers":{"openai":{"kind":"openai","key_env":"OLD_KEY"}},"model":{"provider":"openai","model":"first","reasoning_effort":"low","context_window":32000,"max_tokens":2000}}"""
 
                         let updated =
-                            """{"providers":{"openai-compat":{"kind":"openai-compat","key_env":"NEW_KEY"}},"model":{"provider":"openai-compat","model":"second","reasoning_effort":"high","context_window":64000,"max_tokens":4000},"permissions":{"mode":"ask"}}"""
+                            """{"providers":{"openai-compat":{"kind":"openai-compat","key_env":"NEW_KEY"}},"model":{"provider":"openai-compat","model":"second","reasoning_effort":"high","context_window":64000,"max_tokens":4000},"permissions":{"mode":"default","escalation":"ask"}}"""
 
                         File.WriteAllText(path, initial)
                         let model = FakeModel()
@@ -2996,13 +3018,13 @@ let private e2eTests =
                             (Config.ModelBindings().Read settings |> Result.defaultWith failtest).Value
 
                         Expect.equal
-                            (previous.model, previous.effort, previous.mode)
-                            ("first", Some "low", PermissionMode.Auto)
+                            (previous.model, previous.effort, previous.mode, previous.escalation)
+                            ("first", Some "low", PermissionMode.Default, EscalationPolicy.Auto)
                             "the old binding is persisted"
 
                         Expect.equal
-                            (next.model, next.effort, next.mode)
-                            ("second", Some "high", PermissionMode.Ask)
+                            (next.model, next.effort, next.mode, next.escalation)
+                            ("second", Some "high", PermissionMode.Default, EscalationPolicy.Ask)
                             "the new binding uses current defaults"
 
                         Expect.equal
@@ -3145,7 +3167,8 @@ let private e2eTests =
                                                     ConfigurationSection.Permissions(
                                                         Some
                                                             { guidance with
-                                                                mode = Some SessionPermissionMode.Ask
+                                                                mode = Some PermissionMode.Default
+                                                                escalation = Some EscalationPolicy.Ask
                                                                 deny = Some [ "run" ]
                                                             }
                                                     )
@@ -3159,9 +3182,9 @@ let private e2eTests =
                                     let! idle = client.Idle(session, position + 1L)
 
                                     Expect.equal
-                                        idle.binding.permission_mode
-                                        SessionPermissionMode.Auto
-                                        "old Session retains its mode"
+                                        (idle.binding.permission_mode, idle.binding.escalation)
+                                        (PermissionMode.Default, EscalationPolicy.Auto)
+                                        "old Session retains its permissions"
 
                                     Expect.equal
                                         (model.Requests.Length - before)
@@ -3300,6 +3323,7 @@ let private e2eTests =
                                                     text = "create with another provider"
                                                     attachments = []
                                                     admission = MessageAdmission.Default
+                                                    non_interactive = false
                                                     context_only = false
                                                     json_schema = None
                                                 }
@@ -3353,6 +3377,7 @@ let private e2eTests =
                                                 )
                                             text = "check history"
                                             admission = MessageAdmission.Default
+                                            non_interactive = false
                                             context_only = true
                                             json_schema = None
                                             attachments = []
@@ -3602,6 +3627,7 @@ let private e2eTests =
                                 text = "命令"
                                 attachments = []
                                 admission = MessageAdmission.Default
+                                non_interactive = false
                                 context_only = true
                                 json_schema = None
                             }
@@ -3715,7 +3741,7 @@ let private e2eTests =
                 let model = FakeModel()
 
                 let adapter (name: string) source =
-                    { tool name ToolKind.Read (fun _ -> Target.Path "/ignored") with
+                    { tool name ToolEffect.ReadOnly (fun _ -> Target.Path "/ignored") with
                         source = source
                         run = fun _ _ _ -> failtest "Catalog lookup must not execute a tool."
                     }
@@ -3784,7 +3810,8 @@ let private e2eTests =
                                     provider = None
                                     model = None
                                     reasoning_effort = None
-                                    permission_mode = Some SessionPermissionMode.Plan
+                                    permission_mode = Some PermissionMode.Plan
+                                    escalation = None
                                     tools = Some [ "files_lookup"; "skill" ]
                                     raw_prompt = None
                                     system_prompt = "Review changes."
@@ -3926,7 +3953,8 @@ let private e2eTests =
                             let bound =
                                 { settings with
                                     workspace = Workspace.Dir(workdir, WorkspaceAccess.ReadWrite)
-                                    mode = PermissionMode.Auto
+                                    mode = PermissionMode.Default
+                                    escalation = EscalationPolicy.Auto
                                     tools = Set.singleton BuiltInTool.AgentManage
                                 }
 
@@ -4028,8 +4056,7 @@ let private e2eTests =
 
                         let selected =
                             { settings with
-                                workspace =
-                                    Galatea.Agent.Workspace.Dir(workdir, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                workspace = Galatea.Agent.Workspace.Dir(workdir, WorkspaceAccess.ReadWrite)
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.ofList (BuiltInTool.Todo :: delegation)
@@ -4143,7 +4170,7 @@ let private e2eTests =
                         Expect.equal waiting.state SessionRunState.Waiting "waiting for the user"
                         Expect.equal question.options [ "Deny"; "Approve once"; "Always allow" ] "approval choices"
                         Expect.stringContains question.text ("Working directory: " + workdir) "the Session's directory"
-                        Expect.stringContains question.text "Always allow adds: run(make)" "the rule is named"
+                        Expect.stringContains question.text "Always allow adds: run" "the rule is named"
 
                         let! blocked =
                             client.WaitFor(
@@ -4273,7 +4300,7 @@ let private e2eTests =
                             acceptedOf answered |> ignore
 
                             let config = File.ReadAllText(Path.Combine(directory, "config.json"))
-                            Expect.stringContains config "run(make)" "the rule is saved in the user configuration"
+                            Expect.stringContains config "\"run\"" "the rule is saved in the user configuration"
 
                             let returned count =
                                 waitUntil
@@ -4310,15 +4337,8 @@ let private e2eTests =
                 let executedIn = tcs<string>()
 
                 let run =
-                    { tool "run" ToolKind.External (fun command -> Target.Command(CommandScope.OfflineSandbox, command)) with
-                        target =
-                            fun scope arguments ->
-                                Ok(
-                                    Target.Command(
-                                        CommandScope.OfflineSandbox,
-                                        arguments + " " + Path.GetFileName scope.directory.Value
-                                    )
-                                )
+                    { tool "run" ToolEffect.HostOrExternal (fun _ -> Target.Nothing) with
+                        target = fun scope _ -> Ok(Target.Path(Path.Combine(scope.directory.Value, "run")))
                         run =
                             fun ctx _ _ ->
                                 executedIn.SetResult ctx.directory.Value
@@ -4384,8 +4404,8 @@ let private e2eTests =
 
                                 Expect.stringContains
                                     config
-                                    ("run(make " + Path.GetFileName workdir + ")")
-                                    "only the reviewed rule is saved"
+                                    ($"run(/{workdir}/run)")
+                                    "only the reviewed path rule is saved"
 
                                 let! _ =
                                     client.WaitFor(
@@ -5181,7 +5201,7 @@ let private summaryTests =
 
                     let settings =
                         { settings with
-                            workspace = Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                            workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                             profile = None
                             rawPrompt = false
                             tools = settings.tools.Add "ask_user"
@@ -5275,11 +5295,7 @@ let private summaryTests =
                             tools =
                                 Fixtures.fixedToolCatalog
                                     {
-                                        adapters =
-                                            [
-                                                tool "run" ToolKind.External (fun command ->
-                                                    Target.Command(CommandScope.OfflineSandbox, command))
-                                            ]
+                                        adapters = [ tool "run" ToolEffect.HostOrExternal (fun _ -> Target.Nothing) ]
                                         shell = None
                                     }
                             stop = HookRunner.stop config.hooks
@@ -5397,8 +5413,7 @@ let private summaryTests =
 
                         let workerSettings =
                             { settings with
-                                workspace =
-                                    Galatea.Agent.Workspace.Worktree(tree, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                workspace = Galatea.Agent.Workspace.Worktree(tree, WorkspaceAccess.ReadWrite)
                             }
 
                         let worker =
@@ -5457,7 +5472,7 @@ let private summaryTests =
                                     tree.baseCommit,
                                     SnapshotWorktreeState.Active,
                                     None,
-                                    SnapshotAccess.ReadWrite
+                                    WorkspaceAccess.ReadWrite
                                 ))
                                 "page includes the managed worktree identity and state"
 
@@ -5889,13 +5904,13 @@ let private configTests =
                         let suggesting = tcs<unit>()
 
                         let run =
-                            tool "run" ToolKind.External (fun arguments ->
+                            tool "run" ToolEffect.HostOrExternal (fun _ ->
                                 suggesting.SetResult()
 
                                 if not (resume.Wait within) then
                                     failtest "approval lookup did not resume"
 
-                                Target.Command(CommandScope.OfflineSandbox, arguments))
+                                Target.Nothing)
 
                         let services = fakeServices config [ run ] (fun _ _ -> FakeModel().Adapter)
                         use! service = openService directory config store transport services
@@ -5949,7 +5964,7 @@ let private configTests =
             <| fun () ->
                 match
                     Config.parse
-                        """{"permissions":{"mode":"plan","allow":["shell(npm *)"],"deny":["edit(//etc/**)"]}}"""
+                        """{"permissions":{"mode":"plan","allow":["read(src/**)"],"deny":["edit(//etc/**)"]}}"""
                 with
                 | Error reason -> failtest reason
                 | Ok config ->
@@ -5959,8 +5974,8 @@ let private configTests =
                         config.permissions.rules.allow
                         [
                             {
-                                tool = "shell"
-                                pattern = Some "npm *"
+                                tool = "read"
+                                pattern = Some "src/**"
                             }
                         ]
                         "allow rules"
@@ -6076,7 +6091,7 @@ let private configTests =
                 match Config.parse """{}""" with
                 | Error reason -> failtest reason
                 | Ok config ->
-                    Expect.equal config.permissions.mode PermissionMode.Auto "Auto is the default"
+                    Expect.equal config.permissions.mode PermissionMode.Default "Auto is the default"
                     Expect.equal config.permissions.rules Permissions.empty "rules start empty"
 
             testCase "an unknown mode or malformed rule is refused"
@@ -6501,12 +6516,13 @@ let private instructionTests =
 
                     let decide scope tool kind =
                         Permissions.decide
-                            PermissionMode.Ask
+                            PermissionMode.Default
+                            EscalationPolicy.Ask
                             Permissions.empty
                             scope
                             {
                                 tool = tool
-                                kind = kind
+                                effect = kind
                                 target = Target.Path path
                             }
 
@@ -6516,12 +6532,12 @@ let private instructionTests =
                         }
 
                     Expect.equal
-                        (decide outside "read" ToolKind.Read)
+                        (decide outside "read" ToolEffect.ReadOnly)
                         Decision.Allow
                         "explicit workspace memory read scope"
 
                     Expect.equal
-                        (decide scope "agent_manage" ToolKind.Edit)
+                        (decide scope "agent_manage" ToolEffect.IsolatedWrite)
                         Decision.Ask
                         "the memory read scope does not grant edit permission")
         ]
@@ -7006,7 +7022,8 @@ let private asyncDeletionTests =
                         let entered = tcs<unit>()
 
                         let slow =
-                            { tool "probe" ToolKind.Read (fun _ -> Target.Path(Path.Combine(directory, "probe.txt"))) with
+                            { tool "probe" ToolEffect.ReadOnly (fun _ ->
+                                  Target.Path(Path.Combine(directory, "probe.txt"))) with
                                 run =
                                     fun _ _ cancellation ->
                                         task {
@@ -7028,10 +7045,7 @@ let private asyncDeletionTests =
                                         service.Store,
                                         { settings with
                                             workspace =
-                                                Galatea.Agent.Workspace.Dir(
-                                                    directory,
-                                                    Galatea.Agent.WorkspaceAccess.ReadWrite
-                                                )
+                                                Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                             profile = None
                                             rawPrompt = false
                                             tools = set [ "probe" ]
@@ -7626,8 +7640,7 @@ let private subscriptionTests =
                             let create selector =
                                 store.CreateSession(
                                     { settings with
-                                        workspace =
-                                            Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                        workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
                                     },
                                     SessionLineage.Root(Some selector),
                                     None,
@@ -7656,7 +7669,7 @@ let private subscriptionTests =
                                                 {
                                                     adapters =
                                                         [
-                                                            tool "probe" ToolKind.Read (fun _ ->
+                                                            tool "probe" ToolEffect.ReadOnly (fun _ ->
                                                                 Target.Path(Path.Combine(root, "file")))
                                                         ]
                                                     shell = None
@@ -8210,7 +8223,7 @@ let private shellHostTests =
                         let! session =
                             checkTurn (message "first" "main" work "hello") true "initial instructions"
 
-                        let broken = McpMountDto.Stdio("broken", Some true, "/bin/false", None, None)
+                        let broken = McpMountDto.Stdio("broken", Some true, None, "/bin/false", None, None)
 
                         File.WriteAllText(guide, "after failed update")
 
@@ -8259,7 +8272,7 @@ let private shellHostTests =
                     let model = FakeModel()
 
                     let config =
-                        """{"permissions":{"mode":"ask"},"hooks":{"pre_tool_use":[{"matcher":"shell","command":"touch pre-ran"}],"post_tool_use":[{"matcher":"shell","command":"touch post-ran; echo reviewed"}]}}"""
+                        """{"permissions":{"mode":"default","escalation":"ask"},"hooks":{"pre_tool_use":[{"matcher":"shell","command":"touch pre-ran"}],"post_tool_use":[{"matcher":"shell","command":"touch post-ran; echo reviewed"}]}}"""
 
                     withShellHost model config (fun data work client ->
                         task {
@@ -8429,7 +8442,7 @@ let private planModeTests =
                                     let setup =
                                         { SessionSetup.empty with
                                             workdir = Some(AbsolutePath.create workdir)
-                                            permission_mode = Some SessionPermissionMode.Plan
+                                            permission_mode = Some PermissionMode.Plan
                                         }
 
                                     let! _ = client.Subscribe(Some "planning")
@@ -8443,6 +8456,7 @@ let private planModeTests =
                                                     text = "plan"
                                                     attachments = []
                                                     admission = MessageAdmission.Default
+                                                    non_interactive = false
                                                     context_only = false
                                                     json_schema = None
                                                 }
@@ -8570,7 +8584,7 @@ let private planModeTests =
                                                 )
                                             )
 
-                                        let! bound = bind "plan" SessionPermissionMode.Plan
+                                        let! bound = bind "plan" PermissionMode.Plan
                                         acceptedOf bound |> ignore
                                         let! planned = client.Ask(toSession "planned" session "plan")
                                         let _, _, planSequence = acceptedOf planned
@@ -8578,7 +8592,7 @@ let private planModeTests =
 
                                         Expect.equal
                                             snapshot.binding.permission_mode
-                                            SessionPermissionMode.Plan
+                                            PermissionMode.Plan
                                             "Plan binding is projected"
 
                                         let request = model.Requests[2]
@@ -8627,7 +8641,7 @@ let private planModeTests =
                                             (File.Exists(Path.Combine(workdir, "forbidden")))
                                             "the Plan shell cannot create the file"
 
-                                        let! rebound = bind "auto" SessionPermissionMode.Auto
+                                        let! rebound = bind "auto" PermissionMode.Default
                                         acceptedOf rebound |> ignore
 
                                         model.Reply(
@@ -8724,6 +8738,7 @@ let private rootWorktreeTests =
                 text = "Inspect the baseline."
                 attachments = attachments
                 admission = MessageAdmission.Default
+                non_interactive = false
                 context_only = true
                 json_schema = None
             }
@@ -8748,8 +8763,8 @@ let private rootWorktreeTests =
                                     Some
                                         [
                                             {
-                                                path = AbsolutePath.create subdir
-                                                access = SnapshotAccess.ReadOnly
+                                                path = subdir
+                                                access = WorkspaceAccess.ReadOnly
                                             }
                                         ]
                             }
@@ -8777,11 +8792,8 @@ let private rootWorktreeTests =
                             (service.ReadDetail id).Value.extra_dirs
                             [
                                 {
-                                    path =
-                                        HostFilePath.resolveRealPath subdir
-                                        |> Result.defaultWith failtest
-                                        |> AbsolutePath.create
-                                    access = SnapshotAccess.ReadOnly
+                                    path = HostFilePath.resolveRealPath subdir |> Result.defaultWith failtest
+                                    access = WorkspaceAccess.ReadOnly
                                 }
                             ]
                             "the original source is an explicit read-only extra for the actual checkout"
@@ -8893,7 +8905,7 @@ let private rootWorktreeTests =
                         let! explicitPlan =
                             attempt
                                 { setup repo with
-                                    permission_mode = Some SessionPermissionMode.Plan
+                                    permission_mode = Some PermissionMode.Plan
                                 }
 
                         Expect.stringContains (problemOf explicitPlan) "Plan mode" "explicit Plan is refused"
@@ -8910,7 +8922,7 @@ let private rootWorktreeTests =
                         let! overridePlan =
                             attempt
                                 { setup repo with
-                                    permission_mode = Some SessionPermissionMode.Auto
+                                    permission_mode = Some PermissionMode.Default
                                 }
 
                         acceptedOf overridePlan |> ignore
@@ -9104,11 +9116,7 @@ let private rootWorktreeTests =
         ]
 
 let private extraDirectoryTests =
-    let mount access path : ExtraDirDto =
-        {
-            path = AbsolutePath.create path
-            access = access
-        }
+    let mount access path : ExtraDir = { path = path; access = access }
 
     let createDirectory root name =
         Directory.CreateDirectory(Path.Combine(root, name)).FullName
@@ -9149,6 +9157,7 @@ let private extraDirectoryTests =
                 text = "Read the mounted reference."
                 attachments = []
                 admission = MessageAdmission.Default
+                non_interactive = false
                 context_only = contextOnly
                 json_schema = None
             }
@@ -9156,7 +9165,7 @@ let private extraDirectoryTests =
     let create primary extras = opening primary extras None true
 
     let openInAskMode primary extras =
-        opening primary extras (Some SessionPermissionMode.Ask) false
+        opening primary extras (Some PermissionMode.Default) false
 
     let denyPaths (service: AgentService) (send: Request -> Task<ServerFrame>) session (paths: string list) check =
         task {
@@ -9181,7 +9190,7 @@ let private extraDirectoryTests =
             testCaseTask "broad workspaces allow system and owned reads but require one-time approval for private data"
             <| fun () ->
                 let model = FakeModel()
-                let probe = tool "probe" ToolKind.Read Target.Path
+                let probe = tool "probe" ToolEffect.ReadOnly Target.Path
 
                 withExtraDirectoryTools [ probe ] model (fun root data _ _ store service send ->
                     task {
@@ -9221,7 +9230,7 @@ let private extraDirectoryTests =
             testCaseTask "Git config on the primary and a writable extra needs approval even before it exists"
             <| fun () ->
                 let model = FakeModel()
-                let edit = tool "edit_fixture" ToolKind.Edit Target.Path
+                let edit = tool "edit_fixture" ToolEffect.IsolatedWrite Target.Path
 
                 withExtraDirectoryTools [ edit ] model (fun _ _ primary extra _ service send ->
                     task {
@@ -9233,7 +9242,7 @@ let private extraDirectoryTests =
                         model.Reply("extra", [ call "extra" edit.spec.name absent ])
                         model.Reply("Done", [])
 
-                        let! opened = send (openInAskMode primary [ mount SnapshotAccess.ReadWrite extra ])
+                        let! opened = send (openInAskMode primary [ mount WorkspaceAccess.ReadWrite extra ])
                         let session, _, _ = acceptedOf opened
 
                         do! denyPaths service send session [ existing; absent ] ignore
@@ -9260,7 +9269,7 @@ let private extraDirectoryTests =
                         let regularFile = Path.Combine(extra, "reference.txt")
                         File.WriteAllText(regularFile, "reference")
 
-                        let ro = mount SnapshotAccess.ReadOnly
+                        let ro = mount WorkspaceAccess.ReadOnly
 
                         for invalid in
                             [
@@ -9319,7 +9328,7 @@ let private extraDirectoryTests =
             <| fun () ->
                 withExtraDirectories (fun _ _ primary extra store service send ->
                     task {
-                        let rw = mount SnapshotAccess.ReadWrite extra
+                        let rw = mount WorkspaceAccess.ReadWrite extra
                         let! created = send (create primary [ rw ])
                         let root, _, _ = acceptedOf created
                         let id = SessionId root
@@ -9343,7 +9352,7 @@ let private extraDirectoryTests =
                                 "workdir-collision"
                                 root
                                 { BindingRequest.empty with
-                                    workdir = Some rw.path
+                                    workdir = Some(AbsolutePath.create rw.path)
                                 }
 
                         Expect.stringContains
@@ -9387,6 +9396,7 @@ let private extraDirectoryTests =
                                                         max_budget = None
                                                     }
                                             )
+                                        non_interactive = false
                                         context_only = true
                                         json_schema = None
                                     }
@@ -9420,7 +9430,7 @@ let private extraDirectoryTests =
                             let! _ = client.Subscribe(Some "extra-directories")
 
                             let! opened =
-                                client.Ask(openInAskMode primary [ mount SnapshotAccess.ReadOnly extra ])
+                                client.Ask(openInAskMode primary [ mount WorkspaceAccess.ReadOnly extra ])
 
                             let session, _, sequence = acceptedOf opened
                             let! _ = client.Idle(session, sequence + 3L)
@@ -9475,7 +9485,7 @@ let private extraDirectoryTests =
                     let editName = "edit_fixture"
 
                     let edit =
-                        { tool editName ToolKind.Edit Target.Path with
+                        { tool editName ToolEffect.IsolatedWrite Target.Path with
                             target = fun _ raw -> HostFilePath.resolveRealPath raw |> Result.map Target.Path
                         }
 
@@ -9485,7 +9495,7 @@ let private extraDirectoryTests =
                         task {
                             let parent, parentGrants =
                                 if insideExtra then
-                                    writableExtra, [ mount SnapshotAccess.ReadWrite writableExtra ]
+                                    writableExtra, [ mount WorkspaceAccess.ReadWrite writableExtra ]
                                 else
                                     primary, []
 
@@ -9493,7 +9503,7 @@ let private extraDirectoryTests =
                             let destination = createDirectory parent "destination"
                             let protectedFile = Path.Combine(extra, "reference.txt")
                             let writableFile = Path.Combine(parent, "writable.txt")
-                            let grants = mount SnapshotAccess.ReadOnly extra :: parentGrants
+                            let grants = mount WorkspaceAccess.ReadOnly extra :: parentGrants
 
                             model.Reply("Ready", [])
                             let! opened = send (openInAskMode primary grants)
@@ -9549,7 +9559,7 @@ let private extraDirectoryTests =
             <| fun () ->
                 withExtraDirectories (fun _ _ primary extra store service send ->
                     task {
-                        let grant = mount SnapshotAccess.ReadWrite extra
+                        let grant = mount WorkspaceAccess.ReadWrite extra
                         let! opened = send (create primary [ grant ])
                         let session, _, _ = acceptedOf opened
 
@@ -9642,8 +9652,7 @@ let private batchStorageTests =
                             service.Host.CreateSession(
                                 service.Store,
                                 { settings with
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 },
                                 budget = 500L
                             )
@@ -9777,8 +9786,7 @@ let private batchStorageTests =
                             service.Host.CreateSession(
                                 service.Store,
                                 { settings with
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 }
                             )
                             |> Result.defaultWith failtest
@@ -9789,6 +9797,7 @@ let private batchStorageTests =
                             match toSession "context" session "shell output" with
                             | Request.Message request ->
                                 { request with
+                                    non_interactive = false
                                     context_only = true
                                     admission = MessageAdmission.RequireIdle None
                                 }
@@ -9829,8 +9838,7 @@ let private batchStorageTests =
                         let root =
                             store.CreateSession(
                                 { settings with
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 },
                                 SessionLineage.Root None,
                                 None,
@@ -9874,8 +9882,7 @@ let private batchStorageTests =
                             service.Host.CreateSession(
                                 service.Store,
                                 { settings with
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 }
                             )
                             |> Result.defaultWith failtest
@@ -10093,6 +10100,7 @@ let private batchStorageTests =
                                         text = ""
                                         attachments = attachments
                                         admission = MessageAdmission.Default
+                                        non_interactive = false
                                         context_only = true
                                         json_schema = None
                                     }
@@ -10140,6 +10148,7 @@ let private batchStorageTests =
                                     text = ""
                                     attachments = [ attachment ]
                                     admission = MessageAdmission.Default
+                                    non_interactive = false
                                     context_only = false
                                     json_schema = None
                                 }
@@ -10179,8 +10188,7 @@ let private batchStorageTests =
                         let existing =
                             store.CreateSession(
                                 { settings with
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 },
                                 SessionLineage.Root None,
                                 None,
@@ -10195,6 +10203,7 @@ let private batchStorageTests =
                                 at,
                                 {
                                     id = string<int> n
+                                    nonInteractive = false
                                     digest = "digest"
                                 }
                             )
@@ -10210,6 +10219,7 @@ let private batchStorageTests =
                                         text = ""
                                         attachments = [ attachment ]
                                         admission = MessageAdmission.Default
+                                        non_interactive = false
                                         context_only = false
                                         json_schema = None
                                     }

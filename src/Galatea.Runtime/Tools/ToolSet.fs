@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System
 open System.IO
 open System.Runtime.ExceptionServices
@@ -65,7 +66,7 @@ module internal ToolSet =
         let caps =
             {
                 isChild = false
-                mode = PermissionMode.Ask
+                mode = PermissionMode.Default
                 workspace = Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                 allowUnsandboxed = allowUnsandboxed
             }

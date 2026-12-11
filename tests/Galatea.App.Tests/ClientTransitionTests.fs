@@ -1,5 +1,6 @@
 module Galatea.App.ClientTransitionTests
 
+open Galatea.Core
 open System
 open System.Text.Json
 open Expecto
@@ -71,11 +72,7 @@ let private session =
 let private attachSession snapshot =
     receive (ServerFrame.Event(HostEvent.Session snapshot))
 
-let private extraDirectory path access : ExtraDirDto =
-    {
-        path = AbsolutePath.create path
-        access = access
-    }
+let private extraDirectory path access : ExtraDir = { path = path; access = access }
 
 let private resolvingDirectory effects =
     effects
@@ -224,7 +221,7 @@ let private existingTests =
 
                         Expect.equal
                             (baseDir, path, access)
-                            (workdir, "alias with spaces", SnapshotAccess.ReadOnly)
+                            (workdir, "alias with spaces", WorkspaceAccess.ReadOnly)
                             "relative path and access reach the effect"
 
                         let waiting, waitingEffects =
@@ -237,7 +234,7 @@ let private existingTests =
                             "first message"
                             "first message stays editable"
 
-                        let expected = extraDirectory docs SnapshotAccess.ReadOnly
+                        let expected = extraDirectory docs WorkspaceAccess.ReadOnly
                         let resolved = LocalPaths.resolveExtraDirectory baseDir path access
                         Expect.equal resolved (Ok expected) "the symbolic link resolves to the canonical directory"
 
@@ -269,7 +266,7 @@ let private existingTests =
                             updated |> act (ClientAction.AddDirectory docs)
 
                         let duplicateId, _, _, duplicateAccess = resolvingDirectory duplicateEffects
-                        Expect.equal duplicateAccess SnapshotAccess.ReadWrite "access defaults to read-write"
+                        Expect.equal duplicateAccess WorkspaceAccess.ReadWrite "access defaults to read-write"
 
                         let deduped =
                             duplicateRead
@@ -306,13 +303,13 @@ let private existingTests =
                 testCase "add-dir binds once using the latest details for the originating Session"
                 <| fun () ->
                     let path name = absolutePath ("/extra/" + name)
-                    let kept = extraDirectory (path "kept") SnapshotAccess.ReadOnly
-                    let added = extraDirectory (path "added") SnapshotAccess.ReadWrite
-                    let later = extraDirectory (path "later") SnapshotAccess.ReadOnly
+                    let kept = extraDirectory (path "kept") WorkspaceAccess.ReadOnly
+                    let added = extraDirectory (path "added") WorkspaceAccess.ReadWrite
+                    let later = extraDirectory (path "later") WorkspaceAccess.ReadOnly
 
-                    let start (directory: ExtraDirDto) state =
+                    let start (directory: ExtraDir) state =
                         let path = directory.path
-                        let reading, effects = act (ClientAction.AddDirectory path.value) state
+                        let reading, effects = act (ClientAction.AddDirectory path) state
                         let id, _, _, _ = resolvingDirectory effects
                         reading, ClientEvent.ExtraDirectoryResolved(id, Ok directory)
 
@@ -546,7 +543,7 @@ let private existingTests =
                     let moved =
                         { session with
                             revision = 1L
-                            workspace = WorkspaceSnapshot.Dir(absolutePath "/elsewhere", SnapshotAccess.ReadWrite)
+                            workspace = WorkspaceSnapshot.Dir(absolutePath "/elsewhere", WorkspaceAccess.ReadWrite)
                         }
 
                     let refused, effects =
@@ -634,7 +631,7 @@ let private existingTests =
                                     "base",
                                     SnapshotWorktreeState.Sealed,
                                     None,
-                                    SnapshotAccess.ReadOnly
+                                    WorkspaceAccess.ReadOnly
                                 )
                         }
 
@@ -690,7 +687,7 @@ let private existingTests =
 
                     let existing =
                         List.init ClientLimits.maxExtraDirs (fun index ->
-                            extraDirectory (absolutePath $"/extra/{index}") SnapshotAccess.ReadWrite)
+                            extraDirectory (absolutePath $"/extra/{index}") WorkspaceAccess.ReadWrite)
 
                     let full =
                         ClientConversations.change
@@ -1276,7 +1273,7 @@ let private existingTests =
                                 externalEditorAvailable = true
                             }
 
-                        let dir = WorkspaceSnapshot.Dir(checkout, SnapshotAccess.ReadWrite)
+                        let dir = WorkspaceSnapshot.Dir(checkout, WorkspaceAccess.ReadWrite)
 
                         let commonGitDirectory =
                             Directory.CreateDirectory(Path.Combine(directory, ".git")).FullName
@@ -1298,7 +1295,7 @@ let private existingTests =
                             worktree
                                 (Path.Combine(directory, "reclaimed"))
                                 SnapshotWorktreeState.Reclaimed
-                                SnapshotAccess.ReadWrite
+                                WorkspaceAccess.ReadWrite
 
                         let bound workspace =
                             draft |> attachSession { session with workspace = workspace } |> fst
@@ -1307,8 +1304,9 @@ let private existingTests =
                             [
                                 draft, ProjectMemoryWorkspace.Draft directory
                                 bound dir, ProjectMemoryWorkspace.Bound checkout
-                                bound (activeWorktree SnapshotAccess.ReadWrite), ProjectMemoryWorkspace.Bound directory
-                                bound (activeWorktree SnapshotAccess.ReadOnly), ProjectMemoryWorkspace.Bound checkout
+                                bound (activeWorktree WorkspaceAccess.ReadWrite),
+                                ProjectMemoryWorkspace.Bound directory
+                                bound (activeWorktree WorkspaceAccess.ReadOnly), ProjectMemoryWorkspace.Bound checkout
                                 bound reclaimedWorktree, ProjectMemoryWorkspace.Bound directory
                             ] do
                             Expect.isNone
@@ -1343,7 +1341,7 @@ let private existingTests =
                             }
 
                         let missing =
-                            WorkspaceSnapshot.Dir(Path.Combine(directory, "missing"), SnapshotAccess.ReadOnly)
+                            WorkspaceSnapshot.Dir(Path.Combine(directory, "missing"), WorkspaceAccess.ReadOnly)
 
                         let worktreeDraft =
                             ClientConversations.change
@@ -1562,10 +1560,7 @@ let private existingTests =
 
                     match (message effects).target with
                     | MessageTarget.Selector(_, setup) ->
-                        Expect.equal
-                            setup.permission_mode
-                            (Some SessionPermissionMode.Plan)
-                            "Plan goes with the first message"
+                        Expect.equal setup.permission_mode (Some PermissionMode.Plan) "Plan goes with the first message"
                     | _ -> failtest "expected the draft target"
 
                     let accepted, _ =
@@ -1580,7 +1575,7 @@ let private existingTests =
 
                     Expect.equal
                         (ClientState.permissionMode None accepted)
-                        SessionPermissionMode.Plan
+                        PermissionMode.Plan
                         "accepted draft still displays Plan"
 
                     let observed, _ = attachSession session accepted
@@ -3400,7 +3395,8 @@ let private existingTests =
                             session = "archived"
                             selector = "archived"
                             state = SessionRunState.Closed
-                            workspace = WorkspaceSnapshot.Dir((absolutePath "/archived-work"), SnapshotAccess.ReadWrite)
+                            workspace =
+                                WorkspaceSnapshot.Dir((absolutePath "/archived-work"), WorkspaceAccess.ReadWrite)
                         }
 
 
@@ -3537,7 +3533,7 @@ let private existingTests =
                                 "base",
                                 SnapshotWorktreeState.Sealed,
                                 None,
-                                SnapshotAccess.ReadWrite
+                                WorkspaceAccess.ReadWrite
                             )
                         ] do
                         let initial, _ =

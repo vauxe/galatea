@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.Globalization
 open System.IO
@@ -192,11 +193,8 @@ type internal AgentService
                         SessionBindings.fromProfile profile request.tools (fun role ->
                             role.tools |> Option.map Set.ofList)
                         |> Option.defaultValue parent.tools
-                    mode =
-                        profile
-                        |> Option.bind _.permission_mode
-                        |> Option.map PermissionModes.toCore
-                        |> Option.defaultValue parent.mode
+                    mode = profile |> Option.bind _.permission_mode |> Option.defaultValue parent.mode
+                    escalation = profile |> Option.bind _.escalation |> Option.defaultValue parent.escalation
                 }
         }
 
@@ -408,7 +406,7 @@ type internal AgentService
                 arguments
             |> Result.toOption
             |> Option.filter (function
-                | Target.Path path when adapter.kind = ToolKind.Read ->
+                | Target.Path path when adapter.effect = ToolEffect.ReadOnly ->
                     match readScope hostConfig.home sessionDirectory session.settings.workspace with
                     | Error _ -> false
                     | Ok(tempRoot, credentials, files, memory) ->
@@ -418,7 +416,7 @@ type internal AgentService
                 Permissions.suggest
                     {
                         tool = name
-                        kind = adapter.kind
+                        effect = adapter.effect
                         target = target
                     }))
         |> Option.map (List.map Permissions.format)
@@ -429,12 +427,11 @@ type internal AgentService
             group = None
             worktree = None
             inlineToolFacts = fun stored call -> store.InlineToolFacts(stored, call)
-            toolKind =
+            isExternal =
                 fun name ->
-                    HostTools.find
-                        (ToolSet.rootAdapters directory (configuration.AllowUnsandboxed()) (currentTools ()))
-                        name
-                    |> Option.map fst
+                    ToolSet.rootAdapters directory (configuration.AllowUnsandboxed()) (currentTools ())
+                    |> Map.tryFind name
+                    |> Option.exists (fun adapter -> adapter.source.Group.IsSome)
             suggest = fun session name arguments -> suggest agent.Value.SessionAdapters session name arguments
             // Compaction runs when the request plus the reserved output reaches the window, so clients
             // measure context against the input budget that remains.
@@ -716,7 +713,7 @@ type internal AgentService
                     do! PathPolicy.validateExtra denied directory (Some root) tempRoot extra.path
         }
 
-    member this.NormalizeExtraDirs(requested: ExtraDirDto list) =
+    member this.NormalizeExtraDirs(requested: ExtraDir list) =
         result {
             do!
                 check
@@ -727,8 +724,7 @@ type internal AgentService
                 requested
                 |> traverse (fun requested ->
                     result {
-                        let requestedPath = requested.path
-                        let spelling = requestedPath.value
+                        let spelling = requested.path
                         let! path = HostFilePath.resolveRealPath spelling
 
                         do!
@@ -738,14 +734,7 @@ type internal AgentService
 
                         let! _ = AbsolutePath.tryCreate path
 
-                        return
-                            {
-                                path = path
-                                access =
-                                    match requested.access with
-                                    | SnapshotAccess.ReadOnly -> WorkspaceAccess.ReadOnly
-                                    | SnapshotAccess.ReadWrite -> WorkspaceAccess.ReadWrite
-                            }
+                        return { requested with path = path }
                     })
 
             do! this.ValidateExtraDirs extras

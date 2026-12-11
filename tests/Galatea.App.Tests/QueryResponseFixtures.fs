@@ -1,5 +1,6 @@
 module Galatea.App.QueryResponseFixtures
 
+open Galatea.Core
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
@@ -49,13 +50,14 @@ let snapshot session : SessionDetail =
                 model = "test"
                 reasoning_effort = None
                 tools = []
-                permission_mode = SessionPermissionMode.Ask
+                permission_mode = PermissionMode.Default
+                escalation = EscalationPolicy.Ask
             }
         todos = None
         question = None
         root = session
         profile = None
-        workspace = WorkspaceSnapshot.Dir(TestPaths.absolutePath "/project", SnapshotAccess.ReadWrite)
+        workspace = WorkspaceSnapshot.Dir(TestPaths.absolutePath "/project", WorkspaceAccess.ReadWrite)
         extra_dirs = []
         head = None
         budget_limit = None

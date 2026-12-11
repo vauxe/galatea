@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -186,11 +187,11 @@ module internal Composition =
                                         let subject =
                                             {
                                                 tool = "web_fetch"
-                                                kind = ToolKind.ReadWithoutWorkspace
+                                                effect = ToolEffect.ControlledNetwork
                                                 target = Target.Url uri.AbsoluteUri
                                             }
 
-                                        Permissions.decide binding.mode rules scope subject
+                                        Permissions.decide binding.mode binding.escalation rules scope subject
                             prepareImage =
                                 ImagePreparation.tryPrepareHigh
                                 >> Result.map (fun image -> image.mediaType, image.bytes)

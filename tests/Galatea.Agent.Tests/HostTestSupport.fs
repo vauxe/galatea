@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostTestSupport
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -35,6 +36,11 @@ let settings mode =
             "session_query"
         ]
         mode
+
+let askSettings =
+    { settings PermissionMode.Default with
+        escalation = EscalationPolicy.Ask
+    }
 
 let turn text calls =
     ModelFixture.turn
@@ -73,13 +79,15 @@ let tool name kind inlineWait (run: string -> CancellationToken -> Task<Outcome>
                 schema = "{}"
             }
         source = ToolSource.Local "Test adapter"
-        kind = kind
+        effect = kind
+        requiresWorkspace = kind <> ToolEffect.ControlledNetwork
         inlineWait = fun _ -> toolWait inlineWait
         target =
-            fun _ arguments ->
-                match kind with
-                | ToolKind.External -> Ok(Target.Command(CommandScope.OfflineSandbox, arguments))
-                | _ -> Ok(Target.Path "/work/file")
+            fun _ _ ->
+                if kind = ToolEffect.HostOrExternal then
+                    Ok Target.Nothing
+                else
+                    Ok(Target.Path "/work/file")
         run =
             fun context arguments cancellation ->
                 context.write "output line\n"
@@ -134,16 +142,18 @@ let fixtureWithStore (change: Store -> HostConfig -> HostConfig) =
 
     let tools =
         [
-            pathTool "fixture_read" ToolKind.Read
-            pathTool "fixture_edit" ToolKind.Edit
-            tool "probe" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun arguments _ -> returned ("probed " + arguments))
-            tool "slow" ToolKind.Read (TimeSpan.FromMilliseconds 50.) (fun _ cancellation ->
+            pathTool "fixture_read" ToolEffect.ReadOnly
+            pathTool "fixture_edit" ToolEffect.IsolatedWrite
+            tool "probe" ToolEffect.ReadOnly (TimeSpan.FromSeconds 5.) (fun arguments _ ->
+                returned ("probed " + arguments))
+            tool "slow" ToolEffect.ReadOnly (TimeSpan.FromMilliseconds 50.) (fun _ cancellation ->
                 task {
                     do! release.Task.WaitAsync cancellation
                     return Outcome.Returned [ Part.Text "slow done" ]
                 })
-            tool "run" ToolKind.External (TimeSpan.FromSeconds 5.) (fun arguments _ -> returned ("ran " + arguments))
-            tool "big" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun _ _ -> returned (String('x', 50_000)))
+            tool "run" ToolEffect.HostOrExternal (TimeSpan.FromSeconds 5.) (fun arguments _ ->
+                returned ("ran " + arguments))
+            tool "big" ToolEffect.ReadOnly (TimeSpan.FromSeconds 5.) (fun _ _ -> returned (String('x', 50_000)))
         ]
 
     let config =
@@ -386,7 +396,11 @@ let sendWhenIdle (f: Fixture) id text =
         id,
         Source.User,
         [ Part.Text text ],
-        { id = text; digest = "digest:" + text },
+        {
+            id = text
+            nonInteractive = false
+            digest = "digest:" + text
+        },
         None,
         (None: int64 option)
     )

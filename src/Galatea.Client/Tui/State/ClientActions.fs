@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.Text
 open Galatea.Protocol
@@ -763,30 +764,12 @@ module internal ClientActions =
         else
             sendControl create state
 
-    let actCyclePermissionMode (state: ClientSnapshot) =
-        let mode = permissionMode None state
-
-        let next =
-            match mode with
-            | SessionPermissionMode.Auto
-            | SessionPermissionMode.Bypass -> SessionPermissionMode.Ask
-            | SessionPermissionMode.Ask -> SessionPermissionMode.Plan
-            | SessionPermissionMode.Plan -> SessionPermissionMode.Auto
-
-        SettingsActions.setSessionPermission next state
-
     let actTogglePlanMode (state: ClientSnapshot) =
         let next =
             match permissionMode None state with
-            | SessionPermissionMode.Plan ->
-                (conversation state).previousPermissionMode
-                |> Option.orElseWith (fun () ->
-                    state.conversationDefaults
-                    |> Option.bind _.config.permissions
-                    |> Option.bind _.mode)
-                |> Option.filter (fun mode -> mode = SessionPermissionMode.Auto || mode = SessionPermissionMode.Ask)
-                |> Option.defaultValue SessionPermissionMode.Auto
-            | _ -> SessionPermissionMode.Plan
+            | PermissionMode.Plan -> PermissionMode.Default
+            | PermissionMode.Default
+            | PermissionMode.Bypass -> PermissionMode.Plan
 
         SettingsActions.setSessionPermission next state
 

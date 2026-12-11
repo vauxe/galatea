@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text.Json
@@ -66,25 +67,14 @@ module internal StoreJson =
     let strings values = items text values |> render
     let readStrings json = read (list stringValue) json
 
-    let workspaceAccessKey =
-        function
-        | WorkspaceAccess.ReadOnly -> "read_only"
-        | WorkspaceAccess.ReadWrite -> "read_write"
-
-    let readWorkspaceAccess =
-        function
-        | "read_only" -> WorkspaceAccess.ReadOnly
-        | "read_write" -> WorkspaceAccess.ReadWrite
-        | value -> raise (InvalidDataException $"Invalid workspace access '{value}'.")
+    let readWorkspaceAccess value =
+        WorkspaceAccess.tryOfKey value
+        |> Option.defaultWith (fun () -> raise (InvalidDataException $"Invalid workspace access '{value}'."))
 
     let encodeExtraDirs extraDirs =
         extraDirs
         |> items (fun (directory: ExtraDir) ->
-            fields
-                [
-                    "path", text directory.path
-                    "access", text (workspaceAccessKey directory.access)
-                ])
+            fields [ "path", text directory.path; "access", text directory.access.key ])
         |> render
 
     let decodeExtraDirs json =
@@ -385,21 +375,6 @@ module internal StoreJson =
         | OneField("Notice", value) -> MessageBody.Notice(stringValue value)
         | _ -> invalid "MessageBody"
 
-    let private mode =
-        function
-        | PermissionMode.Plan -> text "Plan"
-        | PermissionMode.Auto -> text "Auto"
-        | PermissionMode.Ask -> text "Ask"
-        | PermissionMode.Bypass -> text "Bypass"
-
-    let private readMode e =
-        match stringValue e with
-        | "Plan" -> PermissionMode.Plan
-        | "Auto" -> PermissionMode.Auto
-        | "Ask" -> PermissionMode.Ask
-        | "Bypass" -> PermissionMode.Bypass
-        | _ -> invalid "PermissionMode"
-
     let private settings (value: Settings) =
         fields
             [
@@ -410,7 +385,8 @@ module internal StoreJson =
                 "profile", optional text value.profile
                 "rawPrompt", boolean value.rawPrompt
                 "tools", items text value.tools
-                "mode", mode value.mode
+                "mode", text value.mode.key
+                "escalation", text value.escalation.key
             ]
 
     let private readSettings workspace extraDirs (e: JsonElement) : Settings =
@@ -422,6 +398,7 @@ module internal StoreJson =
         let mutable rawPrompt = ValueNone
         let mutable tools = ValueNone
         let mutable mode = ValueNone
+        let mutable escalation = ValueNone
 
         for prop in e.EnumerateObject() do
             match prop.Name with
@@ -432,7 +409,8 @@ module internal StoreJson =
             | "profile" -> profile <- ValueSome(option stringValue prop.Value)
             | "rawPrompt" -> rawPrompt <- ValueSome(prop.Value.GetBoolean())
             | "tools" -> tools <- ValueSome(list stringValue prop.Value |> Set.ofList)
-            | "mode" -> mode <- ValueSome(readMode prop.Value)
+            | "mode" -> mode <- PermissionMode.tryOfKey (stringValue prop.Value) |> ValueOption.ofOption
+            | "escalation" -> escalation <- EscalationPolicy.tryOfKey (stringValue prop.Value) |> ValueOption.ofOption
             | _ -> ()
 
         {
@@ -446,6 +424,7 @@ module internal StoreJson =
             rawPrompt = required "rawPrompt" rawPrompt
             tools = required "tools" tools
             mode = required "mode" mode
+            escalation = required "escalation" escalation
         }
 
     let groupPost (GroupId id) sender content dispatch =

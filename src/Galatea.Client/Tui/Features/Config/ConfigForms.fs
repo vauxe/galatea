@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.Globalization
 open System.IO
@@ -31,12 +32,14 @@ module internal SettingChoices =
     let describe themes =
         function
         | SettingChoice.Effort value -> value, ReasoningEffort.description value
-        | SettingChoice.Permission SessionPermissionMode.Auto ->
-            "Auto", "Use rules and classify tool calls outside the permitted scope."
-        | SettingChoice.Permission SessionPermissionMode.Ask ->
-            "Ask", "Allow routine in-scope work and ask before other tool calls."
-        | SettingChoice.Permission SessionPermissionMode.Plan -> "Plan", "Allow read-only work while planning."
-        | SettingChoice.Permission SessionPermissionMode.Bypass ->
+        | SettingChoice.Permission PermissionMode.Default -> "Default", "Allow routine work inside the workspace."
+        | SettingChoice.Escalation EscalationPolicy.Auto ->
+            "Auto", "Classify out-of-scope calls and ask when uncertain."
+        | SettingChoice.Escalation EscalationPolicy.Ask -> "Ask", "Ask before out-of-scope calls."
+        | SettingChoice.Escalation EscalationPolicy.Deny ->
+            "Deny", "Deny requests that need approval and disable questions."
+        | SettingChoice.Permission PermissionMode.Plan -> "Plan", "Allow read-only work while planning."
+        | SettingChoice.Permission PermissionMode.Bypass ->
             "Bypass", "Allow tool calls within deny rules and tool limits."
         | SettingChoice.RawPrompt None -> "From profile", "Inherit raw prompt behavior from the selected profile."
         | SettingChoice.RawPrompt(Some true) -> "true", "Start the chat without the bundled operating instructions."
@@ -280,6 +283,7 @@ module internal ConfigForms =
                 text (mount MountField.Prefix) "Prefix"
                 choice (mount MountField.Transport) "Transport" (options [ "stdio"; "http" ])
                 toggle (mount MountField.Required) "Required"
+                toggle (mount MountField.ReadOnly) "Trust as read-only"
                 text (mount MountField.Command) "Command"
                 multiline (mount MountField.Arguments) "Arguments · one per line"
                 multiline (mount MountField.Environment) "Environment names · one per line"
@@ -441,6 +445,7 @@ module internal ConfigForms =
                 mount MountField.Prefix, mapRaw saved _.prefix
                 mount MountField.Transport, transport
                 mount MountField.Required, (saved |> Option.bind _.required |> Option.defaultValue false |> boolText)
+                mount MountField.ReadOnly, (saved |> Option.bind _.read_only |> Option.defaultValue false |> boolText)
                 mount MountField.Command, readText _.command
                 mount MountField.Arguments, (saved |> Option.bind _.args |> quotedLinesText)
                 mount MountField.Environment, (saved |> Option.bind _.env |> listText)
@@ -480,6 +485,7 @@ module internal ConfigForms =
         let field = read << mount
         let prefix = field MountField.Prefix
         let required = Some(field MountField.Required = "true")
+        let readOnly = Some(field MountField.ReadOnly = "true")
 
         match field MountField.Transport with
         | "http" ->
@@ -490,7 +496,7 @@ module internal ConfigForms =
                 | _ -> None
 
             let headers = saved |> Option.bind _.headers
-            Ok(McpMountDto.Http(prefix, required, field MountField.Url, auth, headers))
+            Ok(McpMountDto.Http(prefix, required, readOnly, field MountField.Url, auth, headers))
         | _ ->
             let args = field MountField.Arguments
             let args = if args = "" then [] else lines args
@@ -500,6 +506,7 @@ module internal ConfigForms =
                 McpMountDto.Stdio(
                     prefix,
                     required,
+                    readOnly,
                     field MountField.Command,
                     Some args,
                     Some(entries (field MountField.Environment))

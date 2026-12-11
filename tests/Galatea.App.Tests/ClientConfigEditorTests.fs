@@ -134,7 +134,7 @@ let private formTests =
                     (fun () ->
                         initial ()
                         |> PanelRouter.openPanel (
-                            PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                            PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None, None)))
                         )),
                     ClientAction.Detail DetailAction.Save
                 ] do
@@ -972,8 +972,7 @@ let private externalTests =
             <| fun () ->
                 let key = field (ConfigFieldId.Rules RuleGroup.Allow)
 
-                let state =
-                    config () |> detail SettingsDetail.Rules |> setField key "shell(git status)"
+                let state = config () |> detail SettingsDetail.Rules |> setField key "read(src/**)"
 
                 let pending, effects = act (ClientAction.Detail DetailAction.Save) state
                 let id, _, _ = defaultSave effects
@@ -999,8 +998,7 @@ let private externalTests =
             <| fun () ->
                 let key = field (ConfigFieldId.Rules RuleGroup.Allow)
 
-                let state =
-                    config () |> detail SettingsDetail.Rules |> setField key "shell(git status)"
+                let state = config () |> detail SettingsDetail.Rules |> setField key "read(src/**)"
 
                 let editing, effects = act (ClientAction.OpenPanelExternalEditor key) state
 
@@ -1021,7 +1019,7 @@ let private externalTests =
                     update (ClientEvent.ExternalEditFinished(target, version, Ok "edited rules")) saving
 
                 Expect.isEmpty effects "return never writes pending form"
-                Expect.equal recovered.panel.Value.editors[key].Text "shell(git status)" "pending payload stays intact"
+                Expect.equal recovered.panel.Value.editors[key].Text "read(src/**)" "pending payload stays intact"
 
                 Expect.equal
                     recovered.notice

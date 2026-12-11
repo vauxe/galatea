@@ -1,5 +1,6 @@
 module Galatea.App.SocketInputTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Net.Sockets
@@ -469,13 +470,13 @@ let private integration =
                                 instructions = None
                                 model = "fake"
                                 effort = None
-                                workspace =
-                                    Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
-                                mode = PermissionMode.Ask
+                                mode = PermissionMode.Default
+                                escalation = EscalationPolicy.Ask
                             }
 
                         let session =
@@ -1465,13 +1466,13 @@ let private integration =
                                     instructions = None
                                     model = "fixture"
                                     effort = None
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
                                     extraDirs = []
                                     profile = None
                                     rawPrompt = false
                                     tools = Set.empty
-                                    mode = PermissionMode.Ask
+                                    mode = PermissionMode.Default
+                                    escalation = EscalationPolicy.Ask
                                 }
 
                             store.CreateSession(

@@ -433,7 +433,7 @@ module internal TranscriptPane =
                             Ui.span value (TerminalTheme.reasoningEffortStyle palette value)
                         | _ -> ()
                         separator
-                        span palette.Foreground (ClientState.permissionMode None snapshot).key
+                        span palette.Foreground (ClientChrome.permissionLabel snapshot)
                     ]
                 | None when ClientState.modelUnconfigured snapshot ->
                     [ span palette.Attention "No model configured. …standing by." ]

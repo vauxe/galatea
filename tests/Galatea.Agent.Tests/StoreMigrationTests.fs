@@ -1,5 +1,6 @@
 module Galatea.Agent.StoreMigrationTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Security.Cryptography
@@ -20,7 +21,8 @@ let private settingsFor workspace =
         workspace = workspace
         extraDirs = []
         tools = Set.ofList [ "read"; "shell" ]
-        mode = PermissionMode.Ask
+        mode = PermissionMode.Default
+        escalation = EscalationPolicy.Ask
     }
 
 let private withTempDirectory (body: string -> unit) =

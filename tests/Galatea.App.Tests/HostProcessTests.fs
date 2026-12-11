@@ -1,5 +1,6 @@
 module Galatea.App.HostProcessTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -149,6 +150,7 @@ type private Client(data, work) =
                         id = id
                         text = message
                         attachments = []
+                        non_interactive = false
                         context_only = false
                         json_schema = None
                         admission = MessageAdmission.Default
@@ -537,7 +539,7 @@ let private cliTests =
 
                 for flag in [ "-c"; "--continue" ] do
                     match parsed [ flag; "--workdir"; "." ] with
-                    | CliInvocation.Attach(SessionSelection.ContinueWorkdir workdir) ->
+                    | CliInvocation.Attach(SessionSelection.ContinueWorkdir workdir, _) ->
                         Expect.equal workdir.value (Path.GetFullPath cwd) "target directory is canonical"
                     | _ -> failtest "Expected an interactive continue."
 
@@ -554,8 +556,20 @@ let private cliTests =
                 for flag in [ "-r"; "--resume" ] do
                     Expect.equal
                         (parsed [ flag; "saved" ])
-                        (CliInvocation.Attach(SessionSelection.Resume "saved"))
+                        (CliInvocation.Attach(SessionSelection.Resume "saved", BindingRequest.empty))
                         "interactive resume"
+
+                match parsed [ "--permission-mode"; "default"; "--escalation"; "auto" ] with
+                | CliInvocation.Open setup ->
+                    Expect.equal setup.permission_mode (Some PermissionMode.Default) "interactive mode"
+                    Expect.equal setup.escalation (Some EscalationPolicy.Auto) "interactive escalation"
+                | _ -> failtest "Expected an interactive Session."
+
+                match parsed [ "-r"; "saved"; "--permission-mode"; "plan"; "--escalation"; "deny" ] with
+                | CliInvocation.Attach(SessionSelection.Resume "saved", binding) ->
+                    Expect.equal binding.permission_mode (Some PermissionMode.Plan) "resume mode"
+                    Expect.equal binding.escalation (Some EscalationPolicy.Deny) "resume escalation"
+                | _ -> failtest "Expected an interactive resume."
 
                 match
                     parsed
@@ -589,10 +603,7 @@ let private cliTests =
                     Expect.equal options.binding.model (Some "chosen") "model"
                     Expect.equal options.binding.reasoning_effort (Galatea.Protocol.Change.Set "high") "effort"
 
-                    Expect.equal
-                        options.binding.permission_mode
-                        (Some Galatea.Protocol.SessionPermissionMode.Plan)
-                        "mode"
+                    Expect.equal options.binding.permission_mode (Some PermissionMode.Plan) "mode"
 
                     Expect.equal options.budget (Some 123L) "budget"
                     Expect.equal options.format PrintFormat.Text "default output"
@@ -667,6 +678,8 @@ let private cliTests =
                             "--tools"
                             " read, shell "
                             "--permission-mode"
+                            "default"
+                            "--escalation"
                             "ask"
                             "--"
                             "-prompt"
@@ -681,22 +694,23 @@ let private cliTests =
                     Expect.equal options.creation.instructions (Some "- Stay in scope.") "raw instructions"
                     Expect.equal options.creation.raw_prompt (Some true) "replace the system prompt"
                     Expect.equal options.binding.tools (Some [ "read"; "shell" ]) "trim tool names"
-                    Expect.equal options.binding.permission_mode (Some SessionPermissionMode.Ask) "permission mode"
+                    Expect.equal options.binding.permission_mode (Some PermissionMode.Default) "permission mode"
+                    Expect.equal options.binding.escalation (Some EscalationPolicy.Ask) "print escalation"
                 | _ -> failtest "Expected print execution."
 
                 match parsed [ "-p"; "--append-system-prompt=--help"; "--permission-mode"; "plan" ] with
                 | CliInvocation.Print options ->
                     Expect.equal options.creation.instructions (Some "--help") "additional instructions"
                     Expect.equal options.creation.raw_prompt (Some false) "keep the standard system instructions"
-                    Expect.equal options.binding.permission_mode (Some SessionPermissionMode.Plan) "permission mode"
+                    Expect.equal options.binding.permission_mode (Some PermissionMode.Plan) "permission mode"
                 | _ -> failtest "Expected print execution."
 
-                match parsed [ "-p"; "-r"; "saved"; "--tools"; ""; "--permission-mode"; "auto" ] with
+                match parsed [ "-p"; "-r"; "saved"; "--tools"; ""; "--permission-mode"; "default" ] with
                 | CliInvocation.Print options ->
                     Expect.equal options.selection (SessionSelection.Resume "saved") "reuse a stored Session"
                     Expect.equal options.format PrintFormat.Text "default output format"
                     Expect.equal options.binding.tools (Some []) "explicitly disable every tool"
-                    Expect.equal options.binding.permission_mode (Some SessionPermissionMode.Auto) "permission mode"
+                    Expect.equal options.binding.permission_mode (Some PermissionMode.Default) "permission mode"
                 | _ -> failtest "Expected print execution."
 
                 for flag in [ "-w"; "--worktree" ] do
@@ -758,7 +772,10 @@ let private cliTests =
 
                 Expect.equal
                     (parsed [ "--resume"; "saved"; "--fork" ])
-                    (CliInvocation.Attach(SessionSelection.Fork(SessionSelection.Resume "saved", None)))
+                    (CliInvocation.Attach(
+                        SessionSelection.Fork(SessionSelection.Resume "saved", None),
+                        BindingRequest.empty
+                    ))
                     "interactive resume attaches to the fork"
 
                 for bad in
@@ -784,9 +801,7 @@ let private cliTests =
                     Directory.CreateSymbolicLink(Path.Combine(launch, "alias"), readOnly) |> ignore
 
                     let canonical path =
-                        HostFilePath.resolveRealPath path
-                        |> Result.defaultWith failtest
-                        |> AbsolutePath.create
+                        HostFilePath.resolveRealPath path |> Result.defaultWith failtest
 
                     let parse args =
                         CliArgs.parse launch (Array.ofList args)
@@ -796,20 +811,20 @@ let private cliTests =
 
                     let flags = [ "--add-dir=../writable/."; "--add-dir-ro=alias"; "--add-dir"; other ]
 
-                    let expected: ExtraDirDto list option =
+                    let expected: ExtraDir list option =
                         Some
                             [
                                 {
                                     path = canonical writable
-                                    access = WorkspaceAccessDto.ReadWrite
+                                    access = WorkspaceAccess.ReadWrite
                                 }
                                 {
                                     path = canonical readOnly
-                                    access = WorkspaceAccessDto.ReadOnly
+                                    access = WorkspaceAccess.ReadOnly
                                 }
                                 {
                                     path = canonical other
-                                    access = WorkspaceAccessDto.ReadWrite
+                                    access = WorkspaceAccess.ReadWrite
                                 }
                             ]
 
@@ -1416,7 +1431,7 @@ let private printOutputTests =
 
                     let root =
                         { snapshot with
-                            workspace = WorkspaceSnapshot.Dir(workdir, SnapshotAccess.ReadWrite)
+                            workspace = WorkspaceSnapshot.Dir(workdir, WorkspaceAccess.ReadWrite)
                         }
 
                     let connection, requests =
@@ -1435,7 +1450,7 @@ let private printOutputTests =
                                 workspace =
                                     WorkspaceSnapshot.Dir(
                                         Path.GetPathRoot(workdir) |> nonNull,
-                                        SnapshotAccess.ReadWrite
+                                        WorkspaceAccess.ReadWrite
                                     )
                             }
                             { root with
@@ -2081,7 +2096,7 @@ let private printProcessTests =
 
                         File.WriteAllText(
                             Path.Combine(profiles.FullName, "reviewer.md"),
-                            "---\nname: reviewer\npermission_mode: ask\ntools: [shell]\n---\nReview the proposed change."
+                            "---\nname: reviewer\npermission_mode: default\nescalation: ask\ntools: [shell]\n---\nReview the proposed change."
                         )
 
                         let! code, body, errors =
@@ -2118,7 +2133,8 @@ let private printProcessTests =
                             (Some "Review the proposed change.")
                             "profile prompt"
 
-                        Expect.equal session.settings.mode PermissionMode.Ask "profile permission inherited"
+                        Expect.equal session.settings.mode PermissionMode.Default "profile permission inherited"
+                        Expect.equal session.settings.escalation EscalationPolicy.Ask "profile policy inherited"
                         Expect.equal session.settings.tools (set [ "read"; "todo" ]) "CLI whitelist takes precedence"
 
                         Expect.equal
@@ -2659,6 +2675,7 @@ let private printProcessTests =
                                     id = "ordinary"
                                     text = "other client's prompt"
                                     attachments = []
+                                    non_interactive = false
                                     context_only = false
                                     json_schema = None
                                     admission = MessageAdmission.Default
@@ -2740,72 +2757,95 @@ let private printProcessTests =
                             "reads the full committed text beyond its preview"
                     })
 
-            testCaseTask "print cancels permissions and user questions before disconnecting"
+            testCaseTask "print resumes an interactive Session without prompting or changing its escalation policy"
             <| fun () ->
                 Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
-                        for name, args, blocked in
+                        let shell = """{"command":"printf blocked > outside","network":true}"""
+
+                        for policy, name, args in
                             [
-                                "ask_user", """{"question":"Continue processing?"}""", "Continue processing?"
-                                "shell", """{"command":"printf blocked > outside","network":true}""", "Authorize shell"
+                                EscalationPolicy.Auto, "shell", shell
+                                EscalationPolicy.Ask, "shell", shell
+                                EscalationPolicy.Ask, "ask_user", """{"question":"Continue processing?"}"""
                             ] do
-                            let data = Path.Combine(root, name)
-                            let work = Directory.CreateDirectory(Path.Combine(root, "work-" + name)).FullName
+                            let data = Directory.CreateDirectory(Path.Combine(root, policy.key + name)).FullName
+
+                            let work =
+                                Directory.CreateDirectory(Path.Combine(root, "work-" + policy.key + name)).FullName
+
+                            let schemas = ConcurrentQueue<bool>()
 
                             use provider =
                                 new MockProviderServer(
+                                    toolCallAt = 2,
                                     toolCall =
                                         {
-                                            id = "pause"
+                                            id = "gate"
                                             name = name
                                             arguments = args
-                                        }
+                                        },
+                                    observeRequest =
+                                        (fun request ->
+                                            match request.TryGetProperty "tools" with
+                                            | true, tools when tools.GetArrayLength() > 0 ->
+                                                schemas.Enqueue(
+                                                    tools.EnumerateArray()
+                                                    |> Seq.exists (fun tool -> text "name" tool = "ask_user")
+                                                )
+                                            | _ -> ())
                                 )
 
-                            provider.Configure data
+                            File.WriteAllText(
+                                Config.configurationPath data,
+                                TestJson.text (
+                                    TestJson.objectValue
+                                        [
+                                            "providers", box provider.Providers
+                                            "model", box provider.ModelConfig
+                                            "permissions", box (TestJson.objectValue [ "escalation", box policy.key ])
+                                        ]
+                                )
+                            )
+
                             use host = start data work [ "host" ]
-
                             use _shutdown = stopHostOnExit host
-
                             do! waitForHost host
-
-                            let! code, body, errors =
-                                command
-                                    data
-                                    work
-                                    [ "-p"; "--permission-mode"; "ask"; "--output-format"; "json"; "gate" ]
-
-                            Expect.equal code 2 errors
-                            Expect.stringContains errors blocked "stderr identifies the prompt"
-                            let json = parse body
-                            Expect.equal (text "status" json) "error" body
-
-                            Expect.stringContains
-                                (text "error" json |> nonNull)
-                                blocked
-                                "JSON carries the blocked prompt"
-
                             use client = new Client(data, work)
+                            let! _ = client.Message "initial" "shared" "interactive"
+                            use store = agentStore data
+                            let session = store.OpenRootSessions() |> List.exactlyOne
+                            do! Fixtures.eventually 15. "interactive reply" (fun () -> answered store session)
+                            Expect.equal session.settings.escalation policy "interactive binding"
+                            Expect.equal (schemas.ToArray()) [| true |] "interactive schema"
 
-                            client.Send(Request.Sessions("settled-list", SessionsQuery.empty))
+                            let! code, body, errors = command data work [ "-p"; "-r"; "shared"; "gate" ]
+                            Expect.equal code 0 (errors + body)
+                            let record = store.Tasks session.id |> List.exactlyOne
 
-                            let! listed = client.Until(hasId "settled-list")
+                            match record.state with
+                            | TaskState.Done(Outcome.Denied reason) ->
+                                Expect.stringContains reason "Non-interactive" "no suspension"
+                            | state -> failtestf "Expected a denied call, got %O" state
 
-                            let entries = (TestJson.payload listed).GetProperty("items").GetProperty("entries")
+                            Expect.equal
+                                (store.Session session.id).Value.settings.escalation
+                                policy
+                                "unchanged binding"
 
-                            let settled = entries[0].GetProperty("summary")
-
-                            Expect.equal (text "state" settled) "idle" "the turn settles before disconnect"
-
-                            let! snapshot = client.Detail "settled" (text "session" settled |> nonNull)
-
-                            Expect.isFalse
-                                (snapshot.TryGetProperty("question") |> fst)
-                                "shared host has no orphan prompt"
-
-                            Expect.equal provider.RequestCount 1 "interruption never resumes model execution"
-
+                            Expect.equal (schemas.ToArray()) [| true; false; false |] "print omits ask_user throughout"
                             Expect.isFalse (File.Exists(Path.Combine(work, "outside"))) "approval did not run"
+                            let! _ = client.Message "followup" "shared" "interactive again"
+                            do! Fixtures.eventually 15. "interactive schema restored" (fun () -> schemas.Count = 4)
+                            Expect.isTrue (schemas.ToArray()[3]) "override ends with the print turn"
+
+                            let isolated =
+                                store.Log session.id |> List.filter _.nonInteractive |> List.exactlyOne
+
+                            Expect.equal
+                                isolated.message.body
+                                (MessageBody.Input(Source.User, [ Part.Text "gate" ]))
+                                "only print is non-interactive"
                     })
 
             testCaseTask "SIGTERM cancels a live print turn and leaves the host available"
@@ -3009,7 +3049,7 @@ let private suspendedRetirementTest =
                             [
                                 "providers", box (provider.Providers)
                                 "model", box (provider.ModelConfig)
-                                "permissions", box ((TestJson.objectValue [ "mode", box ("ask") ]))
+                                "permissions", box ((TestJson.objectValue [ "escalation", box ("ask") ]))
                                 "mcp",
                                 box (
                                     [
@@ -3089,6 +3129,7 @@ let private forcedRetirementTest =
                     {
                         prefix = "fixture"
                         required = true
+                        readOnly = false
                         discoveryTimeout = TimeSpan.FromSeconds 3.
                         callTimeout = TimeSpan.FromSeconds 30.
                         transport =
@@ -3136,17 +3177,19 @@ let private forcedRetirementTest =
                                 instructions = None
                                 model = "fixture"
                                 effort = None
-                                workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
                                 extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
                                 mode = PermissionMode.Bypass
+                                escalation = EscalationPolicy.Auto
                             }
                         directory = Some root
                         sessionDirectory = root
                         worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
                         reviewedPath = None
+                        offeredTools = fun () -> []
                         commitObservation = fun commit -> commit ()
                         yieldTurn = ignore
                         write = ignore
@@ -3291,6 +3334,7 @@ let private reloadProcessTests =
                                             id = selector
                                             text = "setup"
                                             attachments = []
+                                            non_interactive = false
                                             context_only = true
                                             json_schema = None
                                             admission = MessageAdmission.Default
@@ -3557,8 +3601,17 @@ let private guideTest =
         withHostDirectory (fun root data ->
             task {
 
+                let offers = ConcurrentQueue<string list>()
+
                 use provider =
                     new MockProviderServer(
+                        observeRequest =
+                            (fun request ->
+                                request.GetProperty("tools").EnumerateArray()
+                                |> Seq.map (fun tool -> text "name" tool |> nonNull)
+                                |> Seq.sort
+                                |> Seq.toList
+                                |> offers.Enqueue),
                         toolCall =
                             {
                                 id = "guide-call"
@@ -3637,6 +3690,10 @@ let private guideTest =
                             Some guide
                         | _ -> None)
 
+                let offered = Seq.head offers
+                Expect.contains session.settings.tools "ask_user" "selected for the Session"
+                Expect.isFalse (List.contains "ask_user" offered) "omitted on the print turn"
+
                 for expected in
                     [
                         "# Galatea guide"
@@ -3644,7 +3701,9 @@ let private guideTest =
                         "Model: mock-model"
                         "Provider profile: mock"
                         "Permission mode: Bypass"
-                        "Enabled tools: " + String.concat ", " session.settings.tools
+                        "Escalation policy: " + string session.settings.escalation
+                        "Selected tools: " + String.concat ", " session.settings.tools
+                        "Offered tools: " + String.concat ", " offered + "\n"
                         "Mounted MCP servers: sample"
                         "Installed user Skills: review"
                         "Available Profiles: reader"
@@ -3973,7 +4032,8 @@ let tests =
                                             profile = None
                                             rawPrompt = false
                                             tools = Set.empty
-                                            mode = PermissionMode.Ask
+                                            mode = PermissionMode.Default
+                                            escalation = EscalationPolicy.Ask
                                         }
 
                                     store.CreateSession(
@@ -4934,16 +4994,13 @@ let tests =
                                             instructions = Some "Existing role"
                                             model = ""
                                             effort = None
-                                            workspace =
-                                                Galatea.Agent.Workspace.Dir(
-                                                    root,
-                                                    Galatea.Agent.WorkspaceAccess.ReadWrite
-                                                )
+                                            workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
                                             extraDirs = []
                                             profile = Some "editor"
                                             rawPrompt = true
                                             tools = Set.empty
-                                            mode = PermissionMode.Ask
+                                            mode = PermissionMode.Default
+                                            escalation = EscalationPolicy.Ask
                                         }
 
                                     store.CreateSession(
@@ -5061,16 +5118,13 @@ let tests =
                                             instructions = None
                                             model = "echo"
                                             effort = None
-                                            workspace =
-                                                Galatea.Agent.Workspace.Dir(
-                                                    root,
-                                                    Galatea.Agent.WorkspaceAccess.ReadWrite
-                                                )
+                                            workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
                                             extraDirs = []
                                             profile = None
                                             rawPrompt = false
                                             tools = Set.empty
-                                            mode = PermissionMode.Ask
+                                            mode = PermissionMode.Default
+                                            escalation = EscalationPolicy.Ask
                                         }
 
                                     for selector in selectors do
@@ -5196,16 +5250,13 @@ let tests =
                                             instructions = None
                                             model = "stored-model"
                                             effort = None
-                                            workspace =
-                                                Galatea.Agent.Workspace.Dir(
-                                                    root,
-                                                    Galatea.Agent.WorkspaceAccess.ReadWrite
-                                                )
+                                            workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
                                             extraDirs = []
                                             profile = None
                                             rawPrompt = false
                                             tools = Set.empty
-                                            mode = PermissionMode.Ask
+                                            mode = PermissionMode.Default
+                                            escalation = EscalationPolicy.Ask
                                         }
 
                                     let create (selector: string) parent =

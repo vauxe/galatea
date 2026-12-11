@@ -1,5 +1,6 @@
 module Galatea.App.ClientChromeTests
 
+open Galatea.Core
 open System.Collections.Immutable
 open Expecto
 open Galatea.Protocol
@@ -123,7 +124,7 @@ let private existingTests =
                                     "commit",
                                     SnapshotWorktreeState.Sealed,
                                     Some "A candidate.fs",
-                                    SnapshotAccess.ReadWrite
+                                    WorkspaceAccess.ReadWrite
                                 )
                         }
 
@@ -518,7 +519,7 @@ let private existingTests =
                                         workspace =
                                             WorkspaceSnapshot.Dir(
                                                 "/项目/" + System.String('界', 80),
-                                                SnapshotAccess.ReadWrite
+                                                WorkspaceAccess.ReadWrite
                                             )
                                     }
                         }
@@ -1075,10 +1076,9 @@ let private existingTests =
 
                     for mode, label in
                         [
-                            SessionPermissionMode.Ask, "ask"
-                            SessionPermissionMode.Auto, "auto"
-                            SessionPermissionMode.Plan, "plan"
-                            SessionPermissionMode.Bypass, "bypass"
+                            PermissionMode.Default, "default"
+                            PermissionMode.Plan, "plan"
+                            PermissionMode.Bypass, "bypass"
                         ] do
                         let footer = BottomChrome.supporting 120 (withMode mode)
                         Expect.stringContains footer.context label "permission mode has a footer label"
@@ -1110,7 +1110,10 @@ let private existingTests =
                                     ({ (original.sessions.detail "abcd-one").Value with
                                         title = Some "Investigate a very long project issue"
                                         workspace =
-                                            WorkspaceSnapshot.Dir("/very/long/nested/project", SnapshotAccess.ReadWrite)
+                                            WorkspaceSnapshot.Dir(
+                                                "/very/long/nested/project",
+                                                WorkspaceAccess.ReadWrite
+                                            )
                                         binding =
                                             { (original.sessions.detail "abcd-one").Value.binding with
                                                 model = fullModel
@@ -1201,10 +1204,9 @@ let private presentationTests =
             <| fun () ->
                 for mode, label, color in
                     [
-                        SessionPermissionMode.Auto, "auto", palette.Accent
-                        SessionPermissionMode.Ask, "ask", palette.SecondaryAccent
-                        SessionPermissionMode.Plan, "plan", palette.Attention
-                        SessionPermissionMode.Bypass, "bypass", palette.Error
+                        PermissionMode.Default, "default", palette.Accent
+                        PermissionMode.Plan, "plan", palette.Attention
+                        PermissionMode.Bypass, "bypass", palette.Error
                     ] do
                     for runState, stepping in
                         [

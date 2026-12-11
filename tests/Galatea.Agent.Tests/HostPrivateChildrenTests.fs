@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostPrivateChildrenTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -25,7 +26,8 @@ let privateChildTests =
                 use f =
                     fixtureWithStore (fun store cfg ->
                         let writer =
-                            { tool "write" ToolKind.Edit Timeout.InfiniteTimeSpan (fun _ _ -> returned "written") with
+                            { tool "write" ToolEffect.IsolatedWrite Timeout.InfiniteTimeSpan (fun _ _ ->
+                                  returned "written") with
                                 target = fun _ _ -> Ok Target.Nothing
                                 run =
                                     fun ctx args _ ->
@@ -630,6 +632,152 @@ let privateChildTests =
                             "apply admitted immediately"
                 }
 
+        testCaseTask "print turns delegate non-interactive work through spawn and send without rebinding the child"
+        <| fun () ->
+            task {
+                let worker = FakeModel()
+                let parentModel = commandModel ignore
+
+                use f =
+                    fixture (fun c ->
+                        { c with
+                            model =
+                                fun settings ->
+                                    if settings.model = "worker" then
+                                        worker.Adapter
+                                    else
+                                        parentModel
+                        })
+
+                let parent =
+                    createdIn
+                        f
+                        { askSettings with
+                            tools = askSettings.tools.Add "fixture_read"
+                        }
+
+                let delegateWork id name arguments =
+                    task {
+                        worker.Reply(fun _ ->
+                            turn
+                                ""
+                                [
+                                    call (id + "-ask") "ask_user" """{"question":"Continue?"}"""
+                                    call (id + "-read") "fixture_read" "/outside/file"
+                                ])
+
+                        worker.Reply(fun _ -> turn "finished" [])
+
+                        f.host.SendWhenIdle(
+                            parent.id,
+                            Source.User,
+                            [ Part.Text(encodeCalls [ call id name arguments ]) ],
+                            {
+                                id = id
+                                digest = id
+                                nonInteractive = true
+                            },
+                            None,
+                            None
+                        )
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        do! settle f
+                        let child = f.store.DirectChildren parent.id |> List.exactlyOne
+
+                        Expect.equal
+                            child.settings.escalation
+                            EscalationPolicy.Ask
+                            "the child's saved policy is unchanged"
+
+                        Expect.contains child.settings.tools "ask_user" "the tool remains selected"
+                        Expect.isFalse (f.host.Runtime.HasSuspendedTurn child.id) "the child did not park"
+                        let input, _ = f.store.AgentInputs child.id |> List.last
+                        Expect.isTrue input.nonInteractive "the attached peer input retains the flag"
+                        Expect.isFalse input.queued "the child consumed the input"
+
+                        for suffix in [ "-ask"; "-read" ] do
+                            match outcomeOf f child (id + suffix) with
+                            | Outcome.Denied reason -> Expect.stringContains reason "Non-interactive" "prompt refused"
+                            | other -> failtestf "Expected immediate refusal, got %O" other
+
+                        return child
+                    }
+
+                let! child =
+                    delegateWork "first" "agent_spawn" """{"prompt":"start","model":"worker","auto_close":false}"""
+
+                let args =
+                    J.objectText [ "message", J.text "continue"; "session", J.text (sessionText child.id) ]
+
+                let! _ = delegateWork "second" "agent_send" args
+                Expect.hasLength worker.Requests 4 "both delegated turns continued after the denials"
+
+                for request in worker.Requests do
+                    let tools = request.tools |> List.map _.name
+                    Expect.contains tools "fixture_read" "the read tool is offered"
+                    Expect.isFalse (List.contains "ask_user" tools) "no question schema during delegation"
+
+                Expect.equal
+                    (f.store.RequireSession parent.id).settings.escalation
+                    EscalationPolicy.Ask
+                    "parent still interactive"
+
+                worker.Reply(fun _ -> turn "interactive" [])
+                send f child.id "follow up"
+                do! settle f
+
+                Expect.exists
+                    (List.last worker.Requests).tools
+                    (fun tool -> tool.name = "ask_user")
+                    "interactive tools restored"
+            }
+
+        for initial, mode, policy, reason in
+            [
+                PermissionMode.Default, PermissionMode.Default, EscalationPolicy.Deny, "escalation policy"
+                PermissionMode.Bypass, PermissionMode.Default, EscalationPolicy.Auto, "permission mode"
+            ] do
+            testCaseTask $"agent_send refuses a child with a broader {reason} after parent rebind"
+            <| fun () ->
+                task {
+                    use f =
+                        fixture (fun c ->
+                            { c with
+                                model = fun _ -> commandModel ignore
+                            })
+
+                    let parent = createdIn f (settings initial)
+                    invoke f parent [ call "open" "agent_spawn" """{"prompt":"work","auto_close":false}""" ]
+                    do! settle f
+                    let child = f.store.DirectChildren parent.id |> List.exactlyOne
+                    let before = f.store.AgentInputs child.id
+
+                    f.host.Bind(
+                        parent.id,
+                        fun previous ->
+                            Ok
+                                { previous with
+                                    mode = mode
+                                    escalation = policy
+                                }
+                    )
+                    |> Result.defaultWith failtest
+
+                    let args =
+                        J.objectText [ "message", J.text "more"; "session", J.text (sessionText child.id) ]
+
+                    invoke f parent [ call "follow" "agent_send" args ]
+                    do! settle f
+
+                    match outcomeOf f parent "follow" with
+                    | Outcome.Failed error -> Expect.stringContains error reason "the refused dimension is clear"
+                    | other -> failtestf "Expected refusal, got %O" other
+
+                    Expect.equal (f.store.AgentInputs child.id) before "no child input was queued"
+                }
+
         for name in [ "agent_spawn"; "agent_send" ] do
             testCaseTask $"an isolated receipt publishes a visible reply before finishing after %s{name}(wait=true)"
             <| fun () ->
@@ -1011,7 +1159,7 @@ let privateChildTests =
                                     )
                         })
 
-                let root = createdIn f (settings PermissionMode.Ask)
+                let root = createdIn f askSettings
 
                 let wt =
                     acquireWorktree f.store (SessionId "writer") "/repo" None CancellationToken.None

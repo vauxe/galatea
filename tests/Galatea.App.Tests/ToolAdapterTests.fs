@@ -1,5 +1,6 @@
 module Galatea.App.ToolAdapterTests
 
+open Galatea.Core
 open Galatea.App.Common
 open System
 open System.Diagnostics
@@ -150,7 +151,7 @@ let private capabilities child access =
     {
         workspace = Workspace.Dir("/fixture", access)
         isChild = child
-        mode = PermissionMode.Ask
+        mode = PermissionMode.Default
         allowUnsandboxed = true
     }
 
@@ -177,17 +178,19 @@ let private harness (root: string) =
                     instructions = None
                     model = ""
                     effort = None
-                    workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
+                    workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), WorkspaceAccess.ReadWrite)
                     extraDirs = []
                     profile = None
                     rawPrompt = false
                     tools = Set.empty
-                    mode = PermissionMode.Auto
+                    mode = PermissionMode.Default
+                    escalation = EscalationPolicy.Auto
                 }
             directory = Some directory
             sessionDirectory = sessionDirectory
             worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
             reviewedPath = None
+            offeredTools = fun () -> []
             commitObservation = fun commit -> commit ()
             yieldTurn = ignore
             write = fun text -> lock buffer (fun () -> buffer.Append text |> ignore)
@@ -530,12 +533,13 @@ let private readTests =
                         instructions = None
                         model = ""
                         effort = None
-                        workspace = Galatea.Agent.Workspace.Dir(h.directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                        workspace = Galatea.Agent.Workspace.Dir(h.directory, WorkspaceAccess.ReadWrite)
                         extraDirs = []
                         profile = None
                         rawPrompt = false
                         tools = Set.empty
-                        mode = PermissionMode.Ask
+                        mode = PermissionMode.Default
+                        escalation = EscalationPolicy.Ask
                     }
 
                 let! unconfigured =
@@ -657,7 +661,7 @@ let private targetTests =
                         true
                         (ShellAccess.Workspace NetworkAccess.Offline)
                         (args (TestJson.objectValue [ "command", box ("git status && ls") ])))
-                    (Ok(Target.Command(CommandScope.OfflineSandbox, "git status && ls")))
+                    (Ok(Target.Scope CommandScope.OfflineSandbox))
                     "shell targets the command"
 
                 Expect.isError
@@ -830,12 +834,17 @@ let private sandboxTests =
                     let subject =
                         {
                             tool = "read"
-                            kind = ToolKind.Read
+                            effect = ToolEffect.ReadOnly
                             target = target
                         }
 
                     Expect.equal
-                        (Permissions.decide PermissionMode.Auto Permissions.empty permissions subject)
+                        (Permissions.decide
+                            PermissionMode.Default
+                            EscalationPolicy.Auto
+                            Permissions.empty
+                            permissions
+                            subject)
                         Decision.Ask
                         "protected reads skip the classifier"
 
@@ -1889,18 +1898,19 @@ let private pathPermissionTests =
                     Expect.equal
                         (Permissions.decide
                             mode
+                            EscalationPolicy.Ask
                             Permissions.empty
                             permissions
                             {
                                 tool = adapter.spec.name
-                                kind = adapter.kind
+                                effect = adapter.effect
                                 target = target
                             })
                         decision
                         adapter.spec.name
 
                 check
-                    PermissionMode.Ask
+                    PermissionMode.Default
                     Composition.readFile
                     (TestJson.objectValue [ "path", box ("linked-file") ])
                     outside
@@ -1991,7 +2001,7 @@ let private skillTests =
 
                 let adapter, notices = createSkill skills |> requireOk "Skill activation"
                 Expect.isEmpty notices "no notices"
-                Expect.equal adapter.kind ToolKind.Harness "skill is a harness tool"
+                Expect.equal adapter.effect ToolEffect.ReadOnly "skill is a harness tool"
 
                 Expect.stringContains adapter.spec.description "demo: Demonstrates Skills." "the catalog is described"
 
@@ -2065,6 +2075,7 @@ let private skillTests =
                         "sessions(id, parent_id"
                         "parent_reported_id, auto_close, activated_tools)"
                         "messages(seq, id"
+                        "client_digest, non_interactive, origin_id"
                         "messages_fts(body_text)"
                         "tasks(id, session_id"
                         "worktrees(id, owner_session_id"
@@ -2138,17 +2149,26 @@ let private skillTests =
                 let settings =
                     { h.context.settings with
                         model = "next-model"
-                        tools = set [ "read"; "skill" ]
+                        tools = set [ "ask_user"; "read"; "skill" ]
+                        escalation = EscalationPolicy.Deny
                         instructions = Some "private-instructions"
                     }
 
-                let! next = load { h.context with settings = settings }
+                let! next =
+                    load
+                        { h.context with
+                            settings = settings
+                            offeredTools = fun () -> [ "read"; "skill" ]
+                        }
+
                 let text = returnedText next
 
                 for line in
                     [
                         "Available Profiles: editor"
-                        "Enabled tools: read, skill"
+                        "Escalation policy: Deny"
+                        "Selected tools: ask_user, read, skill"
+                        "Offered tools: read, skill"
                         "Model: next-model"
                         "Session storage directory: " + h.sessionDirectory
                     ] do
@@ -2179,6 +2199,7 @@ let private mountPolicyTests =
                     {
                         prefix = "fixture"
                         required = false
+                        readOnly = false
                         discoveryTimeout = TimeSpan.FromSeconds 3.
                         callTimeout = TimeSpan.FromSeconds 3.
                         transport = McpMountTransport.Stdio(4_194_304, "/bin/sh", [ "-c"; "exit 1" ], Set.empty)
@@ -2326,13 +2347,13 @@ let private optionalToolTests =
                         "required tools"
 
                     Expect.equal
-                        (selected tools false WorkspaceAccess.ReadWrite |> List.map _.kind)
+                        (selected tools false WorkspaceAccess.ReadWrite |> List.map _.effect)
                         [
-                            ToolKind.Edit
-                            ToolKind.Read
-                            ToolKind.Shell
-                            ToolKind.Harness
-                            ToolKind.ReadWithoutWorkspace
+                            ToolEffect.IsolatedWrite
+                            ToolEffect.ReadOnly
+                            ToolEffect.IsolatedWrite
+                            ToolEffect.ReadOnly
+                            ToolEffect.ControlledNetwork
                         ]
                         "required tool kinds"
 
@@ -3676,7 +3697,7 @@ git status --porcelain"""
                                 (fun () -> true)
                                 (ShellAccess.Workspace NetworkAccess.Offline)
 
-                        Expect.equal shell.kind ToolKind.Shell "shell is always sandboxed"
+                        Expect.equal shell.effect ToolEffect.IsolatedWrite "shell is always sandboxed"
 
                         let probe =
                             UnixPty.testCommand [ "--sandbox-probe"; config; hostSocket ]
@@ -3976,7 +3997,7 @@ let private propertyTests =
 
                     Expect.equal
                         (ShellTool.target true access input)
-                        (Ok(Target.Command(CommandScope.Unsandboxed, "pwd")))
+                        (Ok(Target.Scope CommandScope.Unsandboxed))
                         "host target"
 
                     Expect.equal (adapter.inlineWait input) ToolInlineWait.Background "background host command"
@@ -3988,7 +4009,7 @@ let private propertyTests =
 
                     Expect.equal
                         (ShellTool.target false access """{"command":"pwd","unsandboxed":false}""")
-                        (Ok(Target.Command(CommandScope.OfflineSandbox, "pwd")))
+                        (Ok(Target.Scope CommandScope.OfflineSandbox))
                         "explicit sandbox"
 
             for fields in
@@ -4613,11 +4634,12 @@ let private webTests =
                         let decide (settings: Settings) (uri: Uri) =
                             Permissions.decide
                                 settings.mode
+                                settings.escalation
                                 rules
                                 scope
                                 {
                                     tool = "web_fetch"
-                                    kind = ToolKind.Read
+                                    effect = ToolEffect.ControlledNetwork
                                     target = Target.Url uri.AbsoluteUri
                                 }
 
@@ -4626,7 +4648,10 @@ let private webTests =
 
                         let context =
                             { h.context with
-                                settings = { h.context.settings with mode = mode }
+                                settings =
+                                    { h.context.settings with
+                                        escalation = mode
+                                    }
                             }
 
                         let! outcome =
@@ -4653,12 +4678,12 @@ let private webTests =
 
                 for mode, rules, location in
                     [
-                        PermissionMode.Ask, ask, "//example.com//admin/users"
-                        PermissionMode.Auto, ask, "/admin/users"
-                        PermissionMode.Ask, allow, "/other"
-                        PermissionMode.Auto, allow, "/other"
-                        PermissionMode.Auto, Permissions.empty, "/other"
-                        PermissionMode.Auto, Permissions.empty, "?section=2"
+                        EscalationPolicy.Ask, ask, "//example.com//admin/users"
+                        EscalationPolicy.Auto, ask, "/admin/users"
+                        EscalationPolicy.Ask, allow, "/other"
+                        EscalationPolicy.Auto, allow, "/other"
+                        EscalationPolicy.Auto, Permissions.empty, "/other"
+                        EscalationPolicy.Auto, Permissions.empty, "?section=2"
                     ] do
                     let! outcome, seen = fetch mode rules start location
                     Expect.stringContains (failedText outcome) "requires permission approval" location
@@ -4666,10 +4691,10 @@ let private webTests =
 
                 for mode, rules, initial, location in
                     [
-                        PermissionMode.Ask, Permissions.empty, start, "/docs/start/"
-                        PermissionMode.Auto, Permissions.empty, start, "/docs/start/"
-                        PermissionMode.Auto, Permissions.empty, "http://example.com/docs/start", start
-                        PermissionMode.Auto, allow, start, "/docs/other"
+                        EscalationPolicy.Ask, Permissions.empty, start, "/docs/start/"
+                        EscalationPolicy.Auto, Permissions.empty, start, "/docs/start/"
+                        EscalationPolicy.Auto, Permissions.empty, "http://example.com/docs/start", start
+                        EscalationPolicy.Auto, allow, start, "/docs/other"
                     ] do
                     let! outcome, seen = fetch mode rules initial location
                     Expect.stringEnds (returnedText outcome) "ok" location

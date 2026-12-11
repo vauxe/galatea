@@ -1,5 +1,6 @@
 module internal Galatea.App.ClientAvatarFixture
 
+open Galatea.Core
 open Galatea.App.AvatarDirectorFixture
 open System
 open System.Collections.Concurrent
@@ -24,7 +25,7 @@ let interaction = AvatarInteraction.initial
 
 let session stepping =
     { QueryResponseFixtures.snapshot "main" with
-        workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
+        workspace = WorkspaceSnapshot.Dir("/tmp", WorkspaceAccess.ReadWrite)
         state =
             if stepping then
                 SessionRunState.Running
@@ -33,7 +34,7 @@ let session stepping =
         stepping = stepping
         binding.provider = Some "test"
         binding.model = "deepseek-reasoner"
-        binding.permission_mode = SessionPermissionMode.Auto
+        binding.permission_mode = PermissionMode.Default
         context.estimated_tokens = Some 0L
     }
 

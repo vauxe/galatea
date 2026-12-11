@@ -97,6 +97,7 @@ type MountField =
     | Prefix
     | Transport
     | Required
+    | ReadOnly
     | Command
     | Arguments
     | Environment
@@ -121,6 +122,7 @@ type ProfileField =
     | Model
     | ReasoningEffort
     | PermissionMode
+    | Escalation
     | RawPrompt
     | SystemPrompt
 
@@ -180,6 +182,7 @@ type ConfigFieldId =
         | ConfigFieldId.Model ModelField.MaxTokens -> "model:max-tokens"
         | ConfigFieldId.Mount MountField.Prefix -> "mount:prefix"
         | ConfigFieldId.Mount MountField.Transport -> "mount:transport"
+        | ConfigFieldId.Mount MountField.ReadOnly -> "mount:read-only"
         | ConfigFieldId.Mount MountField.Required -> "mount:required"
         | ConfigFieldId.Mount MountField.Command -> "mount:command"
         | ConfigFieldId.Mount MountField.Arguments -> "mount:args"
@@ -196,6 +199,7 @@ type ConfigFieldId =
         | ConfigFieldId.Profile ProfileField.Provider -> "profile:provider"
         | ConfigFieldId.Profile ProfileField.Model -> "profile:model"
         | ConfigFieldId.Profile ProfileField.ReasoningEffort -> "profile:reasoning-effort"
+        | ConfigFieldId.Profile ProfileField.Escalation -> "profile:escalation"
         | ConfigFieldId.Profile ProfileField.PermissionMode -> "profile:permission-mode"
         | ConfigFieldId.Profile ProfileField.RawPrompt -> "profile:raw-prompt"
         | ConfigFieldId.Profile ProfileField.SystemPrompt -> "profile:system-prompt"
@@ -218,7 +222,8 @@ type SettingsRowId =
     | AllowUnsandboxed
     | ClassifierModel
     | ShellPassEnv
-    | SessionPermissionMode
+    | PermissionMode
+    | Escalation
     | SessionProfile
     | SessionRawPrompt
     | SessionInstructions
@@ -234,7 +239,8 @@ type SettingsRowId =
         | SettingsRowId.AllowUnsandboxed -> "allow-unsandboxed"
         | SettingsRowId.ClassifierModel -> "classifier-model"
         | SettingsRowId.ShellPassEnv -> "shell-pass-env"
-        | SettingsRowId.SessionPermissionMode -> "session-permission-mode"
+        | SettingsRowId.Escalation -> "session-escalation"
+        | SettingsRowId.PermissionMode -> "session-permission-mode"
         | SettingsRowId.SessionProfile -> "session-profile"
         | SettingsRowId.SessionRawPrompt -> "session-raw-prompt"
         | SettingsRowId.SessionInstructions -> "session-instructions"

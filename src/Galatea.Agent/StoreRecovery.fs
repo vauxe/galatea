@@ -103,7 +103,9 @@ module internal StoreRecovery =
 
                     parentForReport tx child
                     |> Option.map (fun parent ->
-                        queueMessage tx parent.id 1L None None (childReport childId parts) now |> ignore
+                        queueMessage tx parent.id 1L (Admission.Internal None) (childReport childId parts) now
+                        |> ignore
+
                         parent.id))
             | None -> None
         | _ -> None

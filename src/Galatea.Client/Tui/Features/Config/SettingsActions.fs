@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.Globalization
 open Galatea.App.Common
@@ -394,72 +395,70 @@ module internal SettingsActions =
         | _ -> state, []
 
 
-    let sessionPermission
+    let private sessionPolicy
         scope
-        (mode: SessionPermissionMode)
+        (binding: BindingRequest)
         (defaults: SettingsSnapshot option)
         (state: ClientSnapshot)
         =
-        let current = permissionMode (state.conversationDefaults) state
-
         let section =
             defaults
             |> Option.map (fun snapshot ->
                 let permissions = defaultArg snapshot.config.permissions PermissionsDto.empty
 
-                snapshot.version, ConfigurationSection.Permissions(Some { permissions with mode = Some mode }))
+                let updated =
+                    { permissions with
+                        mode = binding.permission_mode |> Option.orElse permissions.mode
+                        escalation = binding.escalation |> Option.orElse permissions.escalation
+                    }
+
+                snapshot.version, ConfigurationSection.Permissions(Some updated))
 
         match selectedSession state with
         | Some session when session.state = SessionRunState.Closed -> state, []
         | Some session when
-            mode = SessionPermissionMode.Plan
-            && current <> SessionPermissionMode.Plan
+            binding.permission_mode = Some PermissionMode.Plan
+            && permissionMode None state <> PermissionMode.Plan
             && (session.stepping || session.state = SessionRunState.Waiting)
             ->
             validationFailed ClientOperation.Binding "Stop the current turn before entering Plan mode." state
+        | Some session when
+            binding.escalation = Some EscalationPolicy.Deny
+            && escalation None state <> EscalationPolicy.Deny
+            && (session.stepping || session.state = SessionRunState.Waiting)
+            ->
+            validationFailed ClientOperation.Binding "Stop the current turn before switching escalation to Deny." state
         | _ ->
-            let remember (view: ConversationState) =
-                if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
-                    { view with
-                        previousPermissionMode =
-                            if current = SessionPermissionMode.Bypass then
-                                None
-                            else
-                                Some current
-                    }
-                else
-                    view
-
             match (conversation state).session with
+            | Some session -> bindWithDefault scope session binding section state
             | None ->
-                let next =
-                    change
-                        state.selected
-                        (fun view ->
-                            remember view
-                            |> ConversationState.setup
-                                { view.setup with
-                                    permissionMode = Some mode
-                                })
-                        state
+                let update (view: ConversationState) =
+                    ConversationState.setup
+                        { view.setup with
+                            permissionMode = binding.permission_mode |> Option.orElse view.setup.permissionMode
+                            escalation = binding.escalation |> Option.orElse view.setup.escalation
+                        }
+                        view
 
-                    |> withFeedback (ClientFeedback.permissionMode mode)
+                let next = change state.selected update state
+
+                let next =
+                    match binding.permission_mode with
+                    | Some mode -> withFeedback (ClientFeedback.permissionMode mode) next
+                    | None -> confirm $"Escalation policy set to {(escalation None next).key}." next
 
                 match section with
                 | Some(version, section) -> saveChatDefault state.selected true version section next
                 | None -> next, []
-            | Some session ->
-                let binding =
-                    { BindingRequest.empty with
-                        permission_mode = Some mode
-                    }
 
-                let next, effects = bindWithDefault scope session binding section state
-
-                if effects.IsEmpty then
-                    next, effects
-                else
-                    change state.selected remember next, effects
+    let sessionPermission scope mode defaults state =
+        sessionPolicy
+            scope
+            { BindingRequest.empty with
+                permission_mode = Some mode
+            }
+            defaults
+            state
 
     let setSessionPermission mode state = sessionPermission None mode None state
 
@@ -497,8 +496,10 @@ module internal SettingsActions =
                 options setup.rawPrompt SettingChoice.RawPrompt [ None; Some true; Some false ]
             else
                 options (Some(defaultArg setup.rawPrompt false)) SettingChoice.RawPrompt [ Some false; Some true ]
-        | FormField.SettingsRow SettingsRowId.SessionPermissionMode ->
+        | FormField.SettingsRow SettingsRowId.PermissionMode ->
             options (permissionMode settings state) SettingChoice.Permission DetailForms.modes
+        | FormField.SettingsRow SettingsRowId.Escalation ->
+            options (escalation settings state) SettingChoice.Escalation DetailForms.policies
         | FormField.SettingsRow SettingsRowId.AllowUnsandboxed ->
             settings
             |> Option.bind (fun snapshot ->
@@ -568,8 +569,16 @@ module internal SettingsActions =
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt, SettingChoice.RawPrompt value ->
             change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
             []
-        | FormField.SettingsRow SettingsRowId.SessionPermissionMode, SettingChoice.Permission mode ->
+        | FormField.SettingsRow SettingsRowId.PermissionMode, SettingChoice.Permission mode ->
             sessionPermission scope mode state.conversationDefaults state
+        | FormField.SettingsRow SettingsRowId.Escalation, SettingChoice.Escalation policy ->
+            sessionPolicy
+                scope
+                { BindingRequest.empty with
+                    escalation = Some policy
+                }
+                state.conversationDefaults
+                state
         | FormField.SettingsRow SettingsRowId.AllowUnsandboxed, SettingChoice.AllowUnsandboxed enabled ->
             match state.conversationDefaults with
             | Some snapshot ->
@@ -746,7 +755,8 @@ module internal SettingsActions =
             let title =
                 match field with
                 | FormField.Session SettingField.ReasoningEffort -> "Reasoning effort"
-                | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> "Permission mode"
+                | FormField.SettingsRow SettingsRowId.PermissionMode -> "Permission mode"
+                | FormField.SettingsRow SettingsRowId.Escalation -> "Escalation policy"
                 | FormField.SettingsRow SettingsRowId.SessionRawPrompt -> "Raw prompt"
                 | FormField.SettingsRow SettingsRowId.AllowUnsandboxed -> "Allow unsandboxed"
                 | FormField.Theme -> "Theme"
@@ -840,6 +850,8 @@ module internal SettingsActions =
 
                     let defaultDiffers =
                         match value, state.conversationDefaults with
+                        | SettingChoice.Escalation policy, Some snapshot ->
+                            snapshot.config.permissions |> Option.bind _.escalation |> (<>) (Some policy)
                         | SettingChoice.Permission mode, Some snapshot ->
                             snapshot.config.permissions |> Option.bind _.mode |> (<>) (Some mode)
                         | SettingChoice.Effort effort, Some snapshot ->
@@ -849,9 +861,11 @@ module internal SettingsActions =
                         | _ -> false
 
                     let pinPermission =
-                        field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
-                        && view.session.IsNone
-                        && view.setup.permissionMode.IsNone
+                        view.session.IsNone
+                        && ((field = FormField.SettingsRow SettingsRowId.PermissionMode
+                             && view.setup.permissionMode.IsNone)
+                            || (field = FormField.SettingsRow SettingsRowId.Escalation
+                                && view.setup.escalation.IsNone))
 
                     let unchanged =
                         match value with

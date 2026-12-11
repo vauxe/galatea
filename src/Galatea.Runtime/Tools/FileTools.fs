@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text
@@ -198,7 +199,8 @@ module FileTools =
                         """{"type":"object","properties":{"path":{"type":"string","description":"Absolute path, path relative to the working directory, or Session file."},"offset":{"type":"integer","minimum":1,"description":"First line to read, from 1."},"limit":{"type":"integer","minimum":1,"description":"Number of lines to read."}},"required":["path"],"additionalProperties":false}"""
                 }
             source = ToolSource.Local "Galatea"
-            kind = ToolKind.Read
+            effect = ToolEffect.ReadOnly
+            requiresWorkspace = true
             inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
             target =
                 fun scope arguments ->

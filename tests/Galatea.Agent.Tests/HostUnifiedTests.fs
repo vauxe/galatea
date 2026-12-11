@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostUnifiedTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -29,7 +30,7 @@ let unifiedHostTests =
                                     Task.FromResult(Ok(Verdict.Allow, Usage.zero)))
                         })
 
-                let s = createdIn f (settings PermissionMode.Auto)
+                let s = createdIn f (settings PermissionMode.Default)
                 let group = GroupId "trusted-boundary-test"
 
                 for source, text in
@@ -86,7 +87,7 @@ let unifiedHostTests =
                 let facts = TaskFacts.Shell(Some 17, false)
 
                 let adapter =
-                    { tool "probe" ToolKind.Read within (fun _ _ -> failtest "unused") with
+                    { tool "probe" ToolEffect.ReadOnly within (fun _ _ -> failtest "unused") with
                         run =
                             fun _ _ _ ->
                                 Task.FromResult
@@ -102,7 +103,7 @@ let unifiedHostTests =
                             toolSnapshot = fun () -> ToolSnapshot.defaults [ adapter ]
                         })
 
-                let parent = createdIn f (settings PermissionMode.Ask)
+                let parent = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "shell" [ call "a" "probe" "{}" ])
                 f.model.Reply(fun _ -> turn "finished" [])
                 send f parent.id "check"
@@ -146,6 +147,7 @@ let unifiedHostTests =
                                             profile = request.profile
                                             rawPrompt = true
                                             mode = PermissionMode.Bypass
+                                            escalation = EscalationPolicy.Auto
                                         }
                             worktrees.acquire =
                                 fun (SessionId id) repo lease _ ->
@@ -184,7 +186,7 @@ let unifiedHostTests =
                                     Task.FromResult(Ok())
                         })
 
-                let parent = createdIn f (settings PermissionMode.Ask)
+                let parent = createdIn f askSettings
 
                 f.model.Reply(fun _ ->
                     turn
@@ -213,9 +215,9 @@ let unifiedHostTests =
                     "resolver output frozen"
 
                 Expect.equal
-                    (child.settings.mode, child.settings.tools)
-                    (PermissionMode.Ask, Set.singleton "probe")
-                    "resolver cannot escalate mode or tools"
+                    (child.settings.mode, child.settings.escalation, child.settings.tools)
+                    (PermissionMode.Default, EscalationPolicy.Ask, Set.singleton "probe")
+                    "resolver cannot relax mode, policy or tools"
 
                 let record = f.store.Tasks parent.id |> List.exactlyOne
 
@@ -355,7 +357,7 @@ let unifiedHostTests =
                     let mutable reentrantReclaim = ignore
 
                     let writer =
-                        tool "writer" ToolKind.Edit TimeSpan.Zero (fun _ token ->
+                        tool "writer" ToolEffect.IsolatedWrite TimeSpan.Zero (fun _ token ->
                             task {
                                 use _cancel =
                                     token.Register(fun () ->
@@ -599,7 +601,7 @@ let unifiedHostTests =
                 for workspace, mode in
                     [
                         Workspace.None, PermissionMode.Bypass
-                        Workspace.Dir("/repo", WorkspaceAccess.ReadOnly), PermissionMode.Ask
+                        Workspace.Dir("/repo", WorkspaceAccess.ReadOnly), PermissionMode.Default
                         Workspace.Dir("/repo", WorkspaceAccess.ReadWrite), PermissionMode.Plan
                     ] do
                     let calls = ConcurrentQueue<SessionId>()
@@ -642,14 +644,13 @@ let unifiedHostTests =
 
             let adapters =
                 [
-                    for kind in
-                        [
-                            ToolKind.Read
-                            ToolKind.ReadWithoutWorkspace
-                            ToolKind.Shell
-                            ToolKind.Edit
-                            ToolKind.Harness
-                        ] -> tool (string kind) kind within (fun _ _ -> returned "ok")
+                    tool "read" ToolEffect.ReadOnly within (fun _ _ -> returned "ok")
+                    tool "web_fetch" ToolEffect.ControlledNetwork within (fun _ _ -> returned "ok")
+                    tool "shell" ToolEffect.IsolatedWrite within (fun _ _ -> returned "ok")
+                    { tool "skill" ToolEffect.ReadOnly within (fun _ _ -> returned "ok") with
+                        requiresWorkspace = false
+                    }
+                    tool "external" ToolEffect.HostOrExternal within (fun _ _ -> returned "ok")
                 ]
 
             let catalog =
@@ -669,7 +670,7 @@ let unifiedHostTests =
 
             Expect.equal
                 (catalog.Adapters root |> Map.keys |> Set.ofSeq)
-                (set [ "ReadWithoutWorkspace"; "Harness" ])
+                (set [ "web_fetch"; "skill" ])
                 "no file or shell adapter"
 
             Expect.equal f.config.worktrees.maxActive 16 "default worktree capacity"

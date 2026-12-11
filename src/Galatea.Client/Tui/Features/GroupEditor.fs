@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -323,7 +324,7 @@ module internal GroupEditor =
                                                                  _,
                                                                  SnapshotWorktreeState.Active,
                                                                  _,
-                                                                 SnapshotAccess.ReadWrite) -> true
+                                                                 WorkspaceAccess.ReadWrite) -> true
                                     | _ -> false)
                             | None -> m.workspace = GroupWorkspace.Worktree && m.worktree_id.IsSome))
                     |> List.length)

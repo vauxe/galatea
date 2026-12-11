@@ -5,6 +5,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../Galatea.Core/Galatea.Core.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />

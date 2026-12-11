@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text
@@ -66,7 +67,8 @@ module SkillTool =
                         """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list available Skills."}},"additionalProperties":false}"""
                 }
             source = ToolSource.Local "Galatea"
-            kind = ToolKind.Harness
+            effect = ToolEffect.ReadOnly
+            requiresWorkspace = false
             inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
             target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)
             run =
@@ -189,12 +191,10 @@ Identify each losing child Session and Worktree explicitly. Once cleanup is auth
                         "Session storage directory: " + context.sessionDirectory
                         "Model: " + settings.model
                         "Provider profile: " + defaultArg (providerName settings) "(none)"
-                        match settings.mode with
-                        | PermissionMode.Plan -> "Permission mode: Plan"
-                        | PermissionMode.Bypass -> "Permission mode: Bypass"
-                        | PermissionMode.Ask -> "Permission mode: Ask"
-                        | PermissionMode.Auto -> "Permission mode: Auto"
-                        "Enabled tools: " + names (Set.toList settings.tools)
+                        $"Permission mode: {settings.mode}"
+                        $"Escalation policy: {settings.escalation}"
+                        "Selected tools: " + names (Set.toList settings.tools)
+                        "Offered tools: " + names (context.offeredTools ())
                         "Mounted MCP servers: " + names prefixes
                         "Installed user Skills: "
                         + names (files |> List.map (fun (skill: ActivatedSkill) -> skill.name))

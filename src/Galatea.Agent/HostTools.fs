@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text
@@ -13,22 +14,22 @@ type internal ToolCatalog(config: HostConfig, activeWorktree: WorktreeRef -> boo
             match snapshot.shell, caps.workspace with
             | Some shell, workspace when workspace <> Workspace.None ->
                 shell caps
-                :: (snapshot.adapters |> List.filter (fun t -> t.kind <> ToolKind.Shell))
+                :: (snapshot.adapters |> List.filter (fun t -> t.spec.name <> "shell"))
             | _ -> snapshot.adapters
 
         tools
         |> List.filter (fun t ->
             not (BuiltInTool.automatic.Contains t.spec.name)
             && (not caps.isChild
-                || (t.kind <> ToolKind.External
-                    && t.source.Group.IsNone
-                    && not (BuiltInTool.rootOnly.Contains t.spec.name)))
-            && (caps.workspace <> Workspace.None
-                || t.kind = ToolKind.Harness
-                || t.kind = ToolKind.ReadWithoutWorkspace)
-            && (Workspace.isWritable caps.workspace
-                || (t.kind <> ToolKind.Edit && t.kind <> ToolKind.External))
-            && (caps.mode <> PermissionMode.Plan || t.kind <> ToolKind.Edit))
+                || (t.source.Group.IsNone && not (BuiltInTool.rootOnly.Contains t.spec.name)))
+            && (caps.workspace <> Workspace.None || not t.requiresWorkspace)
+            && (match t.effect with
+                | ToolEffect.ReadOnly
+                | ToolEffect.ControlledNetwork -> true
+                | ToolEffect.IsolatedWrite ->
+                    t.spec.name = "shell"
+                    || (Workspace.isWritable caps.workspace && caps.mode <> PermissionMode.Plan)
+                | ToolEffect.HostOrExternal -> Workspace.isWritable caps.workspace))
         |> List.map (fun t -> t.spec.name, t)
         |> Map.ofList
 
@@ -66,9 +67,8 @@ type internal ToolCatalog(config: HostConfig, activeWorktree: WorktreeRef -> boo
         this.Select(session.settings, session.parent.IsSome)
 
 module internal HostTools =
-    let private builtInCatalog =
+    let builtins =
         [
-            ToolKind.Agent,
             {
                 name = BuiltInTool.AgentSpawn
                 description =
@@ -76,14 +76,12 @@ module internal HostTools =
                 schema =
                     """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":["string","null"]},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}"""
             }
-            ToolKind.Agent,
             {
                 name = BuiltInTool.AgentSend
                 description = "Send a follow-up to an open private child. Set wait to yield for the reply."
                 schema =
                     """{"type":"object","properties":{"wait":{"type":"boolean"},"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"]}"""
             }
-            ToolKind.Agent,
             {
                 name = BuiltInTool.AgentManage
                 description =
@@ -91,13 +89,11 @@ module internal HostTools =
                 schema =
                     """{"type":"object","additionalProperties":false,"properties":{"action":{"enum":["stop","bind_model","close","apply"]},"reclaim":{"type":"boolean"},"session":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":["string","null"]}},"required":["action","session"]}"""
             }
-            ToolKind.Harness,
             {
                 name = BuiltInTool.TaskStop
                 description = "Stop a background task."
                 schema = """{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"""
             }
-            ToolKind.Harness,
             {
                 name = BuiltInTool.AskUser
                 description =
@@ -105,14 +101,12 @@ module internal HostTools =
                 schema =
                     """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}"""
             }
-            ToolKind.Harness,
             {
                 name = BuiltInTool.Todo
                 description = "Replace the Session checklist."
                 schema =
                     """{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","description":"Replace the whole checklist in order. Supply 0 to 12 items. Use [] to clear it.","items":{"type":"object","additionalProperties":false,"required":["title","status"],"properties":{"title":{"type":"string","description":"A nonblank single-line title of at most 200 UTF-8 bytes."},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"]}}}}}}"""
             }
-            ToolKind.Harness,
             {
                 name = BuiltInTool.GroupPost
                 description =
@@ -120,29 +114,25 @@ module internal HostTools =
                 schema =
                     """{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string"},"wake":{"type":"array","items":{"type":"string"}},"wait":{"type":"boolean"}},"required":["message"]}"""
             }
-            ToolKind.Harness,
             {
                 name = BuiltInTool.GroupRead
                 description = "Read Group history without moving your unread cursor."
                 schema =
                     """{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"seqs":{"type":"array","items":{"type":"integer","minimum":0}}},"required":[]}"""
             }
-            ToolKind.Harness, ToolSearch.spec
-            ToolKind.Harness, SessionQuery.spec
+            ToolSearch.spec
+            SessionQuery.spec
         ]
 
-    let builtins = builtInCatalog |> List.map snd
-
-    let private builtInKinds =
-        builtInCatalog |> List.map (fun (kind, spec) -> spec.name, kind) |> Map.ofList
-
-    let builtInNames = builtInKinds |> Map.keys |> Set.ofSeq
-    let usesLeafSlot name = not (builtInKinds.ContainsKey name)
+    let builtInNames = builtins |> List.map _.name |> Set.ofList
+    let usesLeafSlot name = not (builtInNames.Contains name)
 
     let find (adapters: Map<string, ToolAdapter>) name =
-        match builtInKinds.TryFind name with
-        | Some kind -> Some(kind, None)
-        | None -> adapters.TryFind name |> Option.map (fun adapter -> adapter.kind, Some adapter)
+        if builtInNames.Contains name then
+            Some(ToolEffect.ReadOnly, None)
+        else
+            adapters.TryFind name
+            |> Option.map (fun adapter -> adapter.effect, Some adapter)
 
     let isGroupMutation name = name = BuiltInTool.GroupPost
 
@@ -154,16 +144,13 @@ module internal HostTools =
     let available (member_: GroupMemberRecord option) name =
         not (BuiltInTool.isGroup name) || member_.IsSome
 
-    let offered (config: HostConfig) isChild member_ adapters (settings: Settings) activated =
+    let offered (config: HostConfig) nonInteractive isChild member_ adapters (settings: Settings) activated =
         let deferred = ToolSearch.deferred config.deferredMcpThreshold adapters settings
 
         let tools =
             adapters
             |> Map.values
-            |> Seq.filter (fun a ->
-                deferred.IsNone
-                || a.kind <> ToolKind.External
-                || Set.contains a.spec.name activated)
+            |> Seq.filter (fun a -> deferred.IsNone || a.source.Group.IsNone || Set.contains a.spec.name activated)
             |> Seq.map _.spec
             |> List.ofSeq
 
@@ -172,6 +159,11 @@ module internal HostTools =
             |> List.choose (fun spec ->
                 if spec.name = BuiltInTool.ToolSearch then
                     deferred |> Option.map ToolSearch.describe
+                elif
+                    spec.name = BuiltInTool.AskUser
+                    && (nonInteractive || settings.escalation = EscalationPolicy.Deny)
+                then
+                    None
                 elif available member_ spec.name then
                     Some spec
                 else
@@ -308,6 +300,7 @@ module internal HostTools =
         config
         (current: Session)
         (record: TaskRecord)
+        offeredTools
         sessionDirectory
         write
         commitObservation
@@ -326,6 +319,7 @@ module internal HostTools =
             session = current.id
             turn = record.turn
             settings = current.settings
+            offeredTools = offeredTools
             directory = current.settings.directory
             sessionDirectory = sessionDirectory
             reviewedPath = reviewedPath
@@ -364,7 +358,7 @@ module internal HostTools =
 
     let hostScopeDisabled config target =
         match target with
-        | Target.Command(CommandScope.Unsandboxed, _) -> not (config.allowUnsandboxed ())
+        | Target.Scope CommandScope.Unsandboxed -> not (config.allowUnsandboxed ())
         | _ -> false
 
     let hostScopeDisabledReason =
@@ -398,11 +392,11 @@ module internal HostTools =
                         Ok
                             {
                                 tool = call.name
-                                kind = ToolKind.Edit
+                                effect = ToolEffect.IsolatedWrite
                                 target = Target.Path dir
                             }
                     | _ -> Error "Applying a worktree requires a writable directory workspace."
-                | Some(kind, adapter) ->
+                | Some(effect, adapter) ->
                     let target =
                         match adapter with
                         | Some(adapter: ToolAdapter) ->
@@ -419,7 +413,15 @@ module internal HostTools =
                     |> Result.map (fun target ->
                         {
                             tool = call.name
-                            kind = kind
+                            effect =
+                                match call.name, target with
+                                | "shell", Target.Scope CommandScope.NetworkSandbox -> ToolEffect.ControlledNetwork
+                                | "shell", Target.Scope CommandScope.Unsandboxed -> ToolEffect.HostOrExternal
+                                | "shell", Target.Scope CommandScope.OfflineSandbox when
+                                    current.settings.mode = PermissionMode.Plan
+                                    ->
+                                    ToolEffect.ReadOnly
+                                | _ -> effect
                             target = target
                         })
 
@@ -446,15 +448,15 @@ module internal HostTools =
                 ->
                 return Decision.Deny "This tool is not selected for the Session.", Target.Nothing
             | Ok {
-                     target = Target.Command(CommandScope.Unsandboxed, _)
+                     target = Target.Scope CommandScope.Unsandboxed
                  } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use unsandboxed shell.", Target.Nothing
             | Ok {
-                     target = Target.Command(CommandScope.NetworkSandbox, _)
+                     target = Target.Scope CommandScope.NetworkSandbox
                  } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use network-enabled shell.", Target.Nothing
             | Ok {
-                     target = Target.Path _ | Target.Command _
+                     target = Target.Path _ | Target.Scope _
                  } when current.settings.workspace = Workspace.None ->
                 return Decision.Deny "This Session has no workspace.", Target.Nothing
             | Ok subject when hostScopeDisabled config subject.target ->
@@ -471,10 +473,10 @@ module internal HostTools =
                             |> Result.bind (fun scope ->
                                 match
                                     current.parent.IsSome && Workspace.isWritable current.settings.workspace,
-                                    subject.kind,
+                                    subject.effect,
                                     subject.target
                                 with
-                                | _, ToolKind.Read, Target.Path path when
+                                | _, ToolEffect.ReadOnly, Target.Path path when
                                     Workspace.isBlindReview current.settings.workspace
                                     && not (
                                         scope.directory |> Option.exists (fun root -> Permissions.within root path)
@@ -482,7 +484,7 @@ module internal HostTools =
                                     && not (Permissions.within scope.sessionDirectory path)
                                     ->
                                     Error "Blind reviews can read only their mounted worktree and Session files."
-                                | _, ToolKind.Read, Target.Path path when
+                                | _, ToolEffect.ReadOnly, Target.Path path when
                                     current.parent.IsSome
                                     && Permissions.requiresReadApproval
                                         scope.deniedPaths
@@ -491,7 +493,7 @@ module internal HostTools =
                                         path
                                     ->
                                     Error "Child Sessions cannot read protected data."
-                                | _, ToolKind.Edit, Target.Path path when
+                                | _, ToolEffect.IsolatedWrite, Target.Path path when
                                     scope.worktreeRoot
                                     |> Option.exists (fun root -> Galatea.HostPaths.protects root path)
                                     && not (
@@ -508,7 +510,7 @@ module internal HostTools =
                                     Error "Managed worktree writes require the active owning Session."
                                 | true, _, _ when scope.directory <> current.settings.directory ->
                                     Error "The writable child workdir no longer resolves to its bound path."
-                                | true, ToolKind.Edit, Target.Path path when
+                                | true, ToolEffect.IsolatedWrite, Target.Path path when
                                     not (scope.directory |> Option.exists (fun root -> Permissions.within root path))
                                     || List.exists
                                         (fun root -> Galatea.HostPaths.protects root path)
@@ -517,7 +519,12 @@ module internal HostTools =
                                     Error "Child file writes must stay within its workdir and outside protected paths."
                                 | _ ->
                                     Ok(
-                                        Permissions.decide current.settings.mode (config.rules ()) scope subject,
+                                        Permissions.decide
+                                            current.settings.mode
+                                            current.settings.escalation
+                                            (config.rules ())
+                                            scope
+                                            subject,
                                         scope.extraDirs
                                     )),
                             classifier

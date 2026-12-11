@@ -16,7 +16,6 @@ module internal ClientConversations =
                         model = None
                         effort = Change.Keep
                     }
-            previousPermissionMode = None
             gitBranchCache = None
             gitBranchRequest = None
             timeline = ConversationTimeline.Empty

@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System
 open System.Buffers.Text
 open System.Collections.Generic
@@ -29,6 +30,7 @@ type McpMountOptions =
     {
         prefix: string
         required: bool
+        readOnly: bool
         discoveryTimeout: TimeSpan
         callTimeout: TimeSpan
         transport: McpMountTransport
@@ -519,7 +521,12 @@ module McpToolAdapters =
         {
             spec = spec
             source = ToolSource.External(options.prefix, "MCP (" + options.prefix + ")")
-            kind = ToolKind.External
+            effect =
+                if options.readOnly then
+                    ToolEffect.ReadOnly
+                else
+                    ToolEffect.HostOrExternal
+            requiresWorkspace = not options.readOnly
             inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
             target = fun _ _ -> Ok Target.Nothing
             run =

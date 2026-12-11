@@ -75,6 +75,7 @@
         "type": "Project",
         "dependencies": {
           "FSharp.Core": "[11.0.101, )",
+          "Galatea.Core": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[11.0.0, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
         }
@@ -98,10 +99,14 @@
           "Wcwidth": "[4.0.1, )"
         }
       },
+      "galatea.core": {
+        "type": "Project"
+      },
       "galatea.protocol": {
         "type": "Project",
         "dependencies": {
-          "FSharp.Core": "[11.0.101, )"
+          "FSharp.Core": "[11.0.101, )",
+          "Galatea.Core": "[1.0.0, )"
         }
       },
       "galatea.runtime": {

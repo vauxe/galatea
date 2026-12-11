@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text.Json
@@ -168,15 +169,12 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         budgetSpent current
         || (current.id <> current.root && rootBudgetSpent session current)
 
-    let isConcurrencySafe (kind: ToolKind) : bool =
-        match kind with
-        | ToolKind.Read
-        | ToolKind.ReadWithoutWorkspace
-        | ToolKind.Agent
-        | ToolKind.Harness -> true
-        | ToolKind.Edit
-        | ToolKind.Shell
-        | ToolKind.External -> false
+    let isConcurrencySafe (effect: ToolEffect) : bool =
+        match effect with
+        | ToolEffect.ReadOnly
+        | ToolEffect.ControlledNetwork -> true
+        | ToolEffect.IsolatedWrite
+        | ToolEffect.HostOrExternal -> false
 
     let toolBatches (isSafe: 'a -> bool) (calls: 'a list) : ('a list * bool) list =
         let add call batches =

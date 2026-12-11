@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System.Globalization
 open Galatea.App.Common
 open Galatea.Protocol
@@ -98,7 +99,7 @@ module internal StatusPanel =
                     plain (
                         match snapshot.workspace with
                         | WorkspaceSnapshot.None -> "none"
-                        | WorkspaceSnapshot.Dir(_, SnapshotAccess.ReadOnly) -> "dir ro"
+                        | WorkspaceSnapshot.Dir(_, WorkspaceAccess.ReadOnly) -> "dir ro"
                         | WorkspaceSnapshot.Dir _ -> "dir rw"
                         | WorkspaceSnapshot.Worktree(_, _, _, _, state, _, access) ->
                             "Worktree · " + access.key + " · " + state.key

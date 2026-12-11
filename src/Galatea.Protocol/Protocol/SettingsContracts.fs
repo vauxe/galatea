@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open Galatea.Core
 open System.Text
 open System.Text.Json
 open Galatea.App.Common
@@ -76,59 +77,67 @@ type McpMountDto =
     | Stdio of
         prefix: string *
         required: bool option *
+        read_only: bool option *
         command: string *
         args: string list option *
         env: string list option
     | Http of
         prefix: string *
         required: bool option *
+        read_only: bool option *
         url: string *
         auth: CredentialSource option *
         headers: McpHeaderDto list option
 
     member this.prefix =
         match this with
-        | McpMountDto.Stdio(prefix, _, _, _, _)
-        | McpMountDto.Http(prefix, _, _, _, _) -> prefix
+        | McpMountDto.Stdio(prefix, _, _, _, _, _)
+        | McpMountDto.Http(prefix, _, _, _, _, _) -> prefix
 
     member this.required =
         match this with
-        | McpMountDto.Stdio(_, required, _, _, _)
-        | McpMountDto.Http(_, required, _, _, _) -> required
+        | McpMountDto.Stdio(_, required, _, _, _, _)
+        | McpMountDto.Http(_, required, _, _, _, _) -> required
+
+    member this.read_only =
+        match this with
+        | McpMountDto.Stdio(_, _, readOnly, _, _, _)
+        | McpMountDto.Http(_, _, readOnly, _, _, _) -> readOnly
 
     member this.command =
         match this with
-        | McpMountDto.Stdio(_, _, command, _, _) -> Some command
+        | McpMountDto.Stdio(_, _, _, command, _, _) -> Some command
         | McpMountDto.Http _ -> None
 
     member this.args =
         match this with
-        | McpMountDto.Stdio(_, _, _, args, _) -> args
+        | McpMountDto.Stdio(_, _, _, _, args, _) -> args
         | McpMountDto.Http _ -> None
 
     member this.env =
         match this with
-        | McpMountDto.Stdio(_, _, _, _, env) -> env
+        | McpMountDto.Stdio(_, _, _, _, _, env) -> env
         | McpMountDto.Http _ -> None
 
     member this.url =
         match this with
-        | McpMountDto.Http(_, _, url, _, _) -> Some url
+        | McpMountDto.Http(_, _, _, url, _, _) -> Some url
         | McpMountDto.Stdio _ -> None
 
     member this.auth =
         match this with
-        | McpMountDto.Http(_, _, _, auth, _) -> auth
+        | McpMountDto.Http(_, _, _, _, auth, _) -> auth
         | McpMountDto.Stdio _ -> None
 
     member this.headers =
         match this with
-        | McpMountDto.Http(_, _, _, _, headers) -> headers
+        | McpMountDto.Http(_, _, _, _, _, headers) -> headers
         | McpMountDto.Stdio _ -> None
 
 type PermissionsDto =
     {
-        mode: SessionPermissionMode option
+        mode: PermissionMode option
+        escalation: EscalationPolicy option
         allow_unsandboxed: bool option
         allow: string list option
         ask: string list option
@@ -142,6 +151,7 @@ module PermissionsDto =
     let empty =
         {
             mode = None
+            escalation = None
             allow_unsandboxed = None
             allow = None
             ask = None

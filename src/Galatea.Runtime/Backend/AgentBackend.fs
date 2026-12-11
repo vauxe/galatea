@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.Buffers.Binary
 open System.Runtime.ExceptionServices
@@ -96,8 +97,10 @@ module internal AgentRequests =
                     tools = defaultArg whitelist available
                     mode =
                         choose setup.permission_mode _.permission_mode
-                        |> Option.map PermissionModes.toCore
                         |> Option.defaultValue config.permissions.mode
+                    escalation =
+                        choose setup.escalation _.escalation
+                        |> Option.defaultValue config.permissions.escalation
                 }
 
             let title = choose setup.title _.display_name
@@ -199,15 +202,15 @@ module internal AgentRequests =
                     JsonCodec.encode (JsonCodec.list JsonCodec.string) writer tools)
 
                 text "permission_mode" (binding.permission_mode |> Option.map _.key)
+                text "escalation" (binding.escalation |> Option.map _.key)
 
                 binding.extra_dirs
                 |> Option.iter (fun extras ->
                     writer.WriteStartArray "extra_dirs"
 
                     for extra in extras do
-                        let path = extra.path
                         writer.WriteStartObject()
-                        writer.WriteString("path", path.value)
+                        writer.WriteString("path", extra.path)
                         writer.WriteString("access", extra.access.key)
                         writer.WriteEndObject()
 
@@ -263,7 +266,7 @@ module internal AgentRequests =
                     List.iter stringValue tools)
                 setup.tools
 
-            optional (fun (mode: SessionPermissionMode) -> stringValue mode.key) setup.permission_mode
+            optional (fun (mode: PermissionMode) -> stringValue mode.key) setup.permission_mode
         | MessageTarget.Session id ->
             number 1
             stringValue id
@@ -300,10 +303,12 @@ module internal AgentRequests =
             number extras.Length
 
             for extra in extras do
-                let path = extra.path
-                stringValue path.value
+                stringValue extra.path
                 stringValue extra.access.key
         | _ -> ()
+
+        if request.non_interactive then
+            stringValue "non_interactive"
 
         request.json_schema
         |> Option.iter (fun schema ->
@@ -312,6 +317,11 @@ module internal AgentRequests =
 
         match request.target with
         | MessageTarget.Selector(_, setup) ->
+            setup.escalation
+            |> Option.iter (fun policy ->
+                stringValue "escalation"
+                stringValue policy.key)
+
             setup.title
             |> Option.iter (fun title ->
                 stringValue "title"
@@ -342,7 +352,7 @@ module internal AgentRequests =
                         { session with
                             settings =
                                 { session.settings with
-                                    mode = PermissionMode.Auto
+                                    mode = PermissionMode.Default
                                 }
                         }
                      |> Map.keys
@@ -405,7 +415,7 @@ module internal AgentRequests =
             let requireIdle, overrides =
                 match request.admission with
                 | MessageAdmission.RequireIdle overrides -> true, overrides
-                | _ -> responseSchema.IsSome, None
+                | MessageAdmission.Default -> responseSchema.IsSome || request.non_interactive, None
 
             let existing session =
                 result {
@@ -591,6 +601,7 @@ module internal AgentRequests =
             {
                 id = request.id
                 digest = requestDigest request
+                nonInteractive = request.non_interactive
             }
 
         let target = namedSession request

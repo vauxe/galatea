@@ -1,5 +1,6 @@
 module Galatea.App.ClientJourneyTests
 
+open Galatea.Core
 open System
 open System.Diagnostics
 open System.Collections.Concurrent
@@ -28,7 +29,7 @@ let private sessionNotice id selector title state =
                 state = state
                 stepping = state = SessionRunState.Running
                 binding.model = "echo"
-                workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), WorkspaceAccess.ReadWrite)
                 context.window_tokens = 10000L
             }
     )
@@ -385,10 +386,9 @@ let tests =
 
                                 for mode, label in
                                     [
-                                        SessionPermissionMode.Auto, "auto"
-                                        SessionPermissionMode.Ask, "ask"
-                                        SessionPermissionMode.Plan, "plan"
-                                        SessionPermissionMode.Bypass, "bypass"
+                                        PermissionMode.Default, "default"
+                                        PermissionMode.Plan, "plan"
+                                        PermissionMode.Bypass, "bypass"
                                     ] do
                                     do!
                                         writer.Notify(
@@ -427,7 +427,7 @@ let tests =
 
                                 Expect.equal
                                     (List.distinct colors |> List.length)
-                                    4
+                                    3
                                     "each permission mode has a distinct color"
                             })
 
@@ -516,7 +516,7 @@ let tests =
                                 | Request.Control(_, ControlRequest.Bind("keys", change)) ->
                                     Expect.equal
                                         change.permission_mode
-                                        (Some SessionPermissionMode.Plan)
+                                        (Some PermissionMode.Plan)
                                         "Shift+Tab selects Plan"
                                 | other -> failtestf "Expected permission binding, got %O" other
 
@@ -527,7 +527,7 @@ let tests =
                                                 { session with
                                                     binding =
                                                         { session.binding with
-                                                            permission_mode = SessionPermissionMode.Plan
+                                                            permission_mode = PermissionMode.Plan
                                                         }
                                                 }
                                         ),
@@ -2401,7 +2401,10 @@ let tests =
                                                             options = [ "Deny"; "Approve once" ]
                                                         }
                                                 workspace =
-                                                    WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                                                    WorkspaceSnapshot.Dir(
+                                                        Path.GetTempPath(),
+                                                        WorkspaceAccess.ReadWrite
+                                                    )
                                                 head = Some "a1"
                                                 context.window_tokens = 10000L
                                             }
@@ -2571,7 +2574,10 @@ let tests =
                                                 binding.model = "gpt-5.5"
                                                 binding.reasoning_effort = Some "high"
                                                 workspace =
-                                                    WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                                                    WorkspaceSnapshot.Dir(
+                                                        Path.GetTempPath(),
+                                                        WorkspaceAccess.ReadWrite
+                                                    )
                                                 context.estimated_tokens = Some 5000L
                                                 context.window_tokens = 10000L
                                             }
@@ -3095,7 +3101,10 @@ let tests =
                                                 binding.model = "echo"
                                                 binding.reasoning_effort = Some "high"
                                                 workspace =
-                                                    WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                                                    WorkspaceSnapshot.Dir(
+                                                        Path.GetTempPath(),
+                                                        WorkspaceAccess.ReadWrite
+                                                    )
                                                 head = Some "rec-4"
                                                 context.window_tokens = 10000L
                                             }

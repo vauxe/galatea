@@ -1,5 +1,6 @@
 module Galatea.App.ClientConfigNavigationTests
 
+open Galatea.Core
 open System
 open System.Collections.Generic
 open System.Threading
@@ -125,6 +126,7 @@ let tests =
                                 "Model"
                                 "Reasoning effort"
                                 "Permission mode"
+                                "Escalation policy"
                                 "Working directory"
                                 "Allowed tools"
                                 "Token budget"
@@ -303,15 +305,14 @@ let tests =
                             "Up reaches filter"
                     for key, expected in
                         [
-                            "Left", SessionPermissionMode.Bypass
-                            "Right", SessionPermissionMode.Ask
-                            "Space", SessionPermissionMode.Ask
+                            "Left", PermissionMode.Bypass
+                            "Right", PermissionMode.Plan
+                            "Space", PermissionMode.Plan
                         ] do
                         testCase ("permission step " + key)
                         <| fun () ->
                             let state =
-                                config ()
-                                |> select (FormField.SettingsRow SettingsRowId.SessionPermissionMode).key
+                                config () |> select (FormField.SettingsRow SettingsRowId.PermissionMode).key
 
                             let actions = ResizeArray<ClientAction>()
                             let _, tree = frame 110 40 actions.Add state
@@ -1373,8 +1374,8 @@ let tests =
 
                         let bindingState, effects =
                             confirm
-                                (FormField.SettingsRow SettingsRowId.SessionPermissionMode)
-                                (SettingChoice.Permission SessionPermissionMode.Bypass)
+                                (FormField.SettingsRow SettingsRowId.PermissionMode)
+                                (SettingChoice.Permission PermissionMode.Bypass)
                                 state
 
                         let id, _ = binding effects
@@ -1419,11 +1420,11 @@ let tests =
 
                     testCase "Permission mode writes the default only after Bind and preserves rules"
                     <| fun () ->
-                        let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
+                        let field = FormField.SettingsRow SettingsRowId.PermissionMode
 
                         let permissions =
                             { PermissionsDto.empty with
-                                mode = Some SessionPermissionMode.Bypass
+                                mode = Some PermissionMode.Bypass
                                 allow_unsandboxed = Some false
                                 deny = Some [ "file.write" ]
                             }
@@ -1469,20 +1470,17 @@ let tests =
                         let picker = openMode state
                         let screen, _ = frame 84 24 ignore picker
                         Expect.isFalse (screen.Contains "Also save as default") "defaults save automatically"
-                        let requested, effects = choose SessionPermissionMode.Auto picker
+                        let requested, effects = choose PermissionMode.Default picker
                         let id, request = binding effects
 
-                        Expect.equal
-                            request.permission_mode
-                            (Some SessionPermissionMode.Auto)
-                            "applies to this chat first"
+                        Expect.equal request.permission_mode (Some PermissionMode.Default) "applies to this chat first"
 
                         let _, refused = refuse id "permission refused" requested
                         Expect.isEmpty refused "refused Bind stops the workflow"
 
                         Expect.hasLength (requests effects) 1 "Bind precedes the write"
                         let accepted, effects = accept id requested
-                        let save = expectDefault SessionPermissionMode.Auto effects
+                        let save = expectDefault PermissionMode.Default effects
 
                         let failed, _ = refuse save "disk full" accepted
 
@@ -1501,27 +1499,37 @@ let tests =
                                         stepping = status = SessionRunState.Running
                                     }
                                 |> openConfig
-                                |> openMode
 
-                            let _, effects = choose SessionPermissionMode.Plan blocked
+                            let _, effects = choose PermissionMode.Plan (openMode blocked)
                             Expect.isEmpty effects "no Bind or default write while Plan is unavailable"
 
+                            let _, effects =
+                                blocked
+                                |> apply (
+                                    ClientAction.OpenSettingChoice(FormField.SettingsRow SettingsRowId.Escalation)
+                                )
+                                |> choice (
+                                    ChoicePickerAction.Confirm((SettingChoice.Escalation EscalationPolicy.Deny).key)
+                                )
+
+                            Expect.isEmpty effects "no Bind or default write while Deny is unavailable"
+
                         let draft, effects =
-                            initial () |> openConfig |> openMode |> choose SessionPermissionMode.Bypass
+                            initial () |> openConfig |> openMode |> choose PermissionMode.Bypass
 
                         defaultSave effects |> ignore
 
                         Expect.equal
                             (ClientState.conversation draft).setup.permissionMode
-                            (Some SessionPermissionMode.Bypass)
+                            (Some PermissionMode.Bypass)
                             "draft stores an explicit mode"
 
                         for change, mode in
                             [
-                                act (ClientAction.StepSetting(field, 1)), SessionPermissionMode.Plan
-                                (openMode >> choose SessionPermissionMode.Ask), SessionPermissionMode.Ask
-                                act (ClientAction.Detail(DetailAction.SetSessionPermission SessionPermissionMode.Auto)),
-                                SessionPermissionMode.Auto
+                                act (ClientAction.StepSetting(field, 1)), PermissionMode.Plan
+                                (openMode >> choose PermissionMode.Default), PermissionMode.Default
+                                act (ClientAction.Detail(DetailAction.SetSessionPermission PermissionMode.Default)),
+                                PermissionMode.Default
                             ] do
                             let pending, effects = change state
                             let id, request = binding effects
@@ -1541,7 +1549,7 @@ let tests =
 
                             Expect.equal
                                 request.permission_mode
-                                (Some SessionPermissionMode.Plan)
+                                (Some PermissionMode.Plan)
                                 "quick toggle binds the Session"
 
                             Expect.isEmpty (accept id pending |> snd) "quick toggle never saves defaults"
@@ -1582,43 +1590,69 @@ let tests =
                             screen
                             "Applied to this chat; saving global default failed: disk full"
                             "partial success remains visible over Config"
-                    testCase "confirming the displayed draft Permission mode pins it on the first message"
+                    testCase "saved profile permissions override global defaults until explicitly changed"
                     <| fun () ->
+                        let defaults =
+                            { settings with
+                                config.permissions =
+                                    Some
+                                        { PermissionsDto.empty with
+                                            mode = Some PermissionMode.Default
+                                            escalation = Some EscalationPolicy.Deny
+                                        }
+                            }
+
                         let profiles =
                             initial ()
+                            |> QueryResponseFixtures.configured defaults
                             |> PanelRouter.openPanel (PanelPage.Profiles(ProfilesModel.Create [ "bypass-profile" ]))
 
-                        let draft =
+                        Expect.equal (ClientChrome.permissionLabel profiles) "default · deny" "global permissions"
+
+                        let loading, effects =
                             profiles
-                            |> apply (ClientAction.Detail(DetailAction.StartProfileNamed("bypass-profile", false)))
+                            |> act (ClientAction.Detail(DetailAction.StartProfileNamed("bypass-profile", false)))
+
+                        Expect.equal loading.selected profiles.selected "the draft waits for the profile"
+                        Expect.equal (ClientChrome.permissionLabel loading) "Loading profile…" "no guessed permissions"
+                        let dismissed = loading |> apply ClientAction.ClosePanel
+
+                        Expect.equal
+                            (resolveProfile (dismissed, effects)).selected
+                            profiles.selected
+                            "late reply ignored"
+
+                        let draft = resolveProfile (loading, effects)
+                        Expect.equal (ClientChrome.permissionLabel draft) "bypass · auto" "profile permissions"
 
                         let view = ClientState.conversation draft
                         Expect.equal view.setup.profile (Some "bypass-profile") "Session will inherit the profile"
                         Expect.isNone view.setup.permissionMode "no explicit draft choice yet"
 
-                        let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
+                        let field = FormField.SettingsRow SettingsRowId.PermissionMode
 
                         let picker =
                             draft
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> QueryResponseFixtures.configured settings
+                            |> QueryResponseFixtures.configured defaults
                             |> apply (ClientAction.OpenSettingChoice field)
 
                         Expect.equal
                             (ClientTestFixture.Config.choiceSelection picker.panel.Value)
-                            (Some "auto")
-                            "global Auto is the displayed choice"
+                            (Some "bypass")
+                            "picker starts at the saved mode"
 
                         let confirmed, effects =
                             choice
-                                (ChoicePickerAction.Confirm((SettingChoice.Permission SessionPermissionMode.Auto).key))
+                                (ChoicePickerAction.Confirm((SettingChoice.Permission PermissionMode.Default).key))
                                 picker
 
                         defaultSave effects |> ignore
+                        Expect.equal (ClientChrome.permissionLabel confirmed) "default · auto" "only mode is overridden"
 
                         Expect.equal
                             (ClientState.conversation confirmed).setup.permissionMode
-                            (Some SessionPermissionMode.Auto)
+                            (Some PermissionMode.Default)
                             "explicit confirmation overrides inherited permission"
 
                         let _, effects =
@@ -1631,18 +1665,23 @@ let tests =
                         | [ Request.Message {
                                                 target = MessageTarget.Selector(_, setup)
                                             } ] ->
+                            Expect.isNone setup.escalation "inherited escalation stays implicit"
                             Expect.equal setup.profile (Some "bypass-profile") "creation still selects the profile"
 
                             Expect.equal
                                 setup.permission_mode
-                                (Some SessionPermissionMode.Auto)
+                                (Some PermissionMode.Default)
                                 "creation sends the explicit override"
                         | actual -> failtestf "Expected a draft message, got %O" actual
                     for label, field, value, section in
                         [
                             "Permission mode",
-                            FormField.SettingsRow SettingsRowId.SessionPermissionMode,
-                            SettingChoice.Permission SessionPermissionMode.Ask,
+                            FormField.SettingsRow SettingsRowId.PermissionMode,
+                            SettingChoice.Permission PermissionMode.Default,
+                            DefaultSaveSection.Permissions
+                            "Escalation policy",
+                            FormField.SettingsRow SettingsRowId.Escalation,
+                            SettingChoice.Escalation EscalationPolicy.Deny,
                             DefaultSaveSection.Permissions
                             "Reasoning effort",
                             FormField.Session SettingField.ReasoningEffort,
@@ -1721,6 +1760,8 @@ let tests =
                                 match value, binding with
                                 | SettingChoice.Permission mode, Conversation.Draft draft ->
                                     Expect.equal draft.setup.permissionMode (Some mode) "mode is applied to the draft"
+                                | SettingChoice.Escalation policy, Conversation.Draft draft ->
+                                    Expect.equal draft.setup.escalation (Some policy) "policy is applied to the draft"
                                 | SettingChoice.Effort effort, Conversation.Draft draft ->
                                     Expect.equal draft.effort (Change.Set effort) "effort is applied to the draft"
                                 | _ -> failtest "Expected a chat default choice"
@@ -1769,12 +1810,10 @@ let tests =
                         let savePermissions state =
                             state
                             |> apply (
-                                ClientAction.OpenSettingChoice(
-                                    FormField.SettingsRow SettingsRowId.SessionPermissionMode
-                                )
+                                ClientAction.OpenSettingChoice(FormField.SettingsRow SettingsRowId.PermissionMode)
                             )
                             |> choice (
-                                ChoicePickerAction.Confirm((SettingChoice.Permission SessionPermissionMode.Ask).key)
+                                ChoicePickerAction.Confirm((SettingChoice.Permission PermissionMode.Default).key)
                             )
 
                         let failSave save state =

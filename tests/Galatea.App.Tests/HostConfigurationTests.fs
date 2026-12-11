@@ -1,5 +1,6 @@
 module Galatea.App.HostConfigurationTests
 
+open Galatea.Core
 open Galatea.App.Fixtures
 open Expecto
 open System
@@ -37,13 +38,13 @@ let private keyFileTests =
                                 instructions = None
                                 model = "test"
                                 effort = None
-                                workspace =
-                                    Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                workspace = Galatea.Agent.Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
                                 extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
-                                mode = Galatea.Agent.PermissionMode.Auto
+                                mode = PermissionMode.Default
+                                escalation = EscalationPolicy.Auto
                             }
 
                         Expect.equal
@@ -303,12 +304,13 @@ let tests =
                                 instructions = None
                                 model = "first"
                                 effort = Some "low"
-                                workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                workspace = Galatea.Agent.Workspace.Dir("/tmp", WorkspaceAccess.ReadWrite)
                                 extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
-                                mode = Galatea.Agent.PermissionMode.Auto
+                                mode = PermissionMode.Default
+                                escalation = EscalationPolicy.Auto
                             }
 
                         Expect.isError (Config.ModelBindings().Read settings) "malformed storage is a refusal"
@@ -372,7 +374,8 @@ let tests =
                                     profile = None
                                     rawPrompt = false
                                     tools = Set.empty
-                                    mode = Galatea.Agent.PermissionMode.Auto
+                                    mode = PermissionMode.Default
+                                    escalation = EscalationPolicy.Auto
                                 }
 
                             let frozen = Config.ModelBindings().Read settings |> ok

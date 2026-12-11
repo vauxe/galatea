@@ -11,7 +11,7 @@ open ProtocolCodecs
 
 module J = JsonCodec
 
-let version = 7
+let version = 8
 
 [<Struct; NoEquality; NoComparison>]
 type private Name =
@@ -42,11 +42,6 @@ let private targetName = name "target"
 let private workdirName = name "workdir"
 let private questionName = name "question"
 let private textName = name "text"
-let private attachmentsName = name "attachments"
-let private contextOnlyName = name "context_only"
-let private requireIdleName = name "require_idle"
-let private idleOverridesName = name "idle_overrides"
-let private jsonSchemaName = name "json_schema"
 let private cursorName = name "cursor"
 let private pageSizeName = name "page_size"
 let private forceName = name "force"
@@ -280,11 +275,9 @@ let private versionValue = J.int |> J.refineWith "has the wrong value" ((=) vers
 let private requestType =
     J.string |> J.refineWith "has the wrong value" ((=) "request")
 
-let private messageText = J.utf8String (int ClientLimits.maxMessageUtf8Bytes)
 let private answerText = boundedNonblank (int ClientLimits.maxMessageUtf8Bytes)
 let private btwQuestion = boundedNonblank ClientLimits.maxQuestionUtf8Bytes
 let private pageSize = sizedPage 1024
-let private attachments = J.list J.string
 
 let private emptyObject =
     let fields = [||]
@@ -343,65 +336,6 @@ let private answerArgs =
         row.Require(1, &failure)
         row.Require(2, &failure)
         finish failure (struct (session, question, text))
-
-    J.codec write read
-
-let private messageArgs =
-    let fields =
-        [|
-            textName
-            attachmentsName
-            contextOnlyName
-            requireIdleName
-            idleOverridesName
-            targetName
-            jsonSchemaName
-        |]
-
-    let write (w: Utf8JsonWriter) struct (text, paths, contextOnly, admission, target, schema) =
-        w.WriteStartObject()
-        writeField w textName messageText text
-        writeField w attachmentsName attachments paths
-        writeField w contextOnlyName J.bool contextOnly
-
-        match admission with
-        | MessageAdmission.Default -> ()
-        | MessageAdmission.RequireIdle overrides ->
-            writeField w requireIdleName J.bool true
-            writeOptional w idleOverridesName idleOverrides overrides
-
-        writeField w targetName messageTarget target
-        writeOptional w jsonSchemaName J.string schema
-        w.WriteEndObject()
-
-    let read path element =
-        let mutable members = Members()
-        let row = scan path fields (memberSpan &members fields.Length) 0 element
-        let mutable failure = row.Shape -1
-        let schema = row.Optional(6, J.string, &failure)
-        let target = row.Read(5, messageTarget, &failure)
-        let overrides = row.Optional(4, idleOverrides, &failure)
-        let idle = row.Optional(3, J.bool, &failure)
-        let contextOnly = row.Read(2, J.bool, &failure)
-        let paths = row.Read(1, attachments, &failure)
-        let text = row.Read(0, messageText, &failure)
-        row.Require(0, &failure)
-        row.Require(1, &failure)
-        row.Require(2, &failure)
-        row.Require(5, &failure)
-
-        match failure with
-        | ValueSome error -> Error error
-        | ValueNone when overrides.IsSome && idle <> Some true ->
-            J.error path "idle_overrides requires require_idle to be true."
-        | ValueNone ->
-            let admission =
-                if idle = Some true then
-                    MessageAdmission.RequireIdle overrides
-                else
-                    MessageAdmission.Default
-
-            Ok(struct (text, paths, contextOnly, admission, target, schema))
 
     J.codec write read
 
@@ -521,7 +455,7 @@ let private writeRequest w =
             m.id
             "session.message"
             messageArgs
-            (struct (m.text, m.attachments, m.context_only, m.admission, m.target, m.json_schema))
+            (struct (m.text, m.attachments, m.context_only, m.admission, m.target, m.json_schema, m.non_interactive))
     | Request.GetSession(id, target) -> writeRequestFrame w id "session.get" getTarget target
     | Request.ContinueSession(id, workdir) -> writeRequestFrame w id "session.continue" continueWorkdir workdir
     | Request.Sessions(id, query) -> writeRequestFrame w id "session.list" sessionsQuery query
@@ -582,7 +516,7 @@ let private readRequest path element =
         let struct (id, ()) = readRequestFrame row emptyObject &failure
         finish failure (Request.QuitAgent id)
     | Some "session.message" ->
-        let struct (id, struct (text, paths, contextOnly, admission, target, schema)) =
+        let struct (id, struct (text, paths, contextOnly, admission, target, schema, nonInteractive)) =
             readRequestFrame row messageArgs &failure
 
         finish
@@ -596,6 +530,7 @@ let private readRequest path element =
                     admission = admission
                     target = target
                     json_schema = schema
+                    non_interactive = nonInteractive
                 })
     | Some "session.list" ->
         let struct (id, query) = readRequestFrame row sessionsQuery &failure

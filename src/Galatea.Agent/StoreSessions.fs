@@ -34,7 +34,7 @@ module internal StoreSessions =
         [
             "@worktree", optional tree
             "@directory", optional directory
-            "@access", optional (Option.map StoreJson.workspaceAccessKey access)
+            "@access", optional (access |> Option.map _.key)
         ]
 
     let validateExtraDirs validate parent workspace extraDirs =

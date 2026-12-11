@@ -469,7 +469,7 @@ module internal PrintClient =
                                 Some(
                                     "The headless turn needs an interactive answer. "
                                     + (snapshot.question |> Option.map _.text |> Option.defaultValue "")
-                                    + "\nUse an interactive Session to answer questions, or use --permission-mode auto, bypass, or allow rules for permission prompts."
+                                    + "\nUse an interactive Session to answer the pending question."
                                 )
 
                             settled <- true
@@ -664,6 +664,7 @@ module internal PrintClient =
                         model = options.binding.model
                         reasoning_effort = options.binding.reasoning_effort
                         permission_mode = options.binding.permission_mode
+                        escalation = options.binding.escalation
                         tools = options.binding.tools
                         max_budget = options.budget
                     }
@@ -678,6 +679,7 @@ module internal PrintClient =
                 attachments = []
                 context_only = false
                 admission = MessageAdmission.RequireIdle overrides
+                non_interactive = true
                 json_schema = options.jsonSchema
             }
 

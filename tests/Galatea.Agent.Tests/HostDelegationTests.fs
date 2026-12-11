@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostDelegationTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -27,7 +28,7 @@ let rootBudgetTests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let root = createdIn f (settings PermissionMode.Ask)
+                    let root = createdIn f askSettings
 
                     let setBudget () = f.host.SetBudget(root.id, Some 100L)
 
@@ -114,7 +115,7 @@ let rootBudgetTests =
                             classifierTimeout = TimeSpan.FromMilliseconds 100.
                         })
 
-                let root = createdIn f (settings PermissionMode.Auto)
+                let root = createdIn f (settings PermissionMode.Default)
                 f.host.SetBudget(root.id, Some 200L)
                 let child = childOf f root
                 f.model.Reply(fun _ -> turn "" [ call "guarded" "run" "make" ])
@@ -211,13 +212,7 @@ let todoTests =
                 | Outcome.Failed _ -> ()
                 | other -> failtestf "Invalid todo returned %O for %s." other invalid
 
-        for mode in
-            [
-                PermissionMode.Auto
-                PermissionMode.Ask
-                PermissionMode.Plan
-                PermissionMode.Bypass
-            ] do
+        for mode in [ PermissionMode.Default; PermissionMode.Plan; PermissionMode.Bypass ] do
             testCaseTask $"todo is inline and allowed by default in {mode}"
             <| fun () ->
                 task {
@@ -303,7 +298,7 @@ let todoTests =
                     }
 
                 use f = fixture (fun config -> { config with rules = fun () -> rules })
-                let s = createdIn f (selected PermissionMode.Ask)
+                let s = createdIn f (selected PermissionMode.Default)
                 let callId = "malformed"
                 f.model.Reply(fun _ -> turn "" [ call callId "todo" """{"\uD800":[]}""" ])
                 send f s.id "review"
@@ -341,7 +336,7 @@ let todoTests =
                 use f =
                     fixture (fun config ->
                         let busy =
-                            tool "probe" ToolKind.Read TimeSpan.Zero (fun _ cancellation ->
+                            tool "probe" ToolEffect.ReadOnly TimeSpan.Zero (fun _ cancellation ->
                                 task {
                                     poolFull.SetResult()
                                     do! Task.Delay(Timeout.Infinite, cancellation)
@@ -357,7 +352,7 @@ let todoTests =
                                     }
                         })
 
-                let s = createdIn f (selected PermissionMode.Ask)
+                let s = createdIn f (selected PermissionMode.Default)
                 let list = [ item "Keep" TodoStatus.InProgress ]
                 f.model.Reply(fun _ -> turn "" [ call "leaf" "probe" "{}" ])
                 f.model.Reply(fun _ -> turn "slot held" [])
@@ -407,7 +402,7 @@ let todoTests =
                             instructions = fun _ -> instructions
                         })
 
-                let s = createdIn f (selected PermissionMode.Ask)
+                let s = createdIn f (selected PermissionMode.Default)
                 let list = [ item "First" TodoStatus.Done; item "Second" TodoStatus.InProgress ]
 
                 let compact () =
@@ -476,9 +471,9 @@ let todoTests =
                         createdIn
                             f
                             (if parentOffers then
-                                 selected PermissionMode.Ask
+                                 selected PermissionMode.Default
                              else
-                                 settings PermissionMode.Ask)
+                                 askSettings)
 
                     let parentItems = [ item "Parent" TodoStatus.InProgress ]
 
@@ -609,7 +604,8 @@ let delegationPolicyTests =
                     let url = "https://example.com/result"
 
                     let web =
-                        { tool "web_fetch" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun _ _ -> returned "page body") with
+                        { tool "web_fetch" ToolEffect.ReadOnly (TimeSpan.FromSeconds 5.) (fun _ _ ->
+                              returned "page body") with
                             target = fun _ _ -> Ok(Target.Url url)
                         }
 
@@ -623,26 +619,26 @@ let delegationPolicyTests =
                     let unselected = Outcome.Denied "This tool is not selected for the Session."
 
                     for writable in [ false; true ] do
-                        for parentSelects, filter, mode, rules, expected in
+                        for parentSelects, filter, policy, rules, expected in
                             [
-                                true, None, PermissionMode.Ask, Permissions.empty, allowed
+                                true, None, EscalationPolicy.Ask, Permissions.empty, allowed
                                 true,
                                 Some [ "web_fetch" ],
-                                PermissionMode.Ask,
+                                EscalationPolicy.Ask,
                                 { Permissions.empty with
                                     allow = [ rule ]
                                 },
                                 allowed
-                                true, None, PermissionMode.Auto, Permissions.empty, allowed
+                                true, None, EscalationPolicy.Auto, Permissions.empty, allowed
                                 true,
                                 None,
-                                PermissionMode.Ask,
+                                EscalationPolicy.Ask,
                                 { Permissions.empty with
                                     deny = [ rule ]
                                 },
                                 Outcome.Denied "A deny rule blocks web_fetch."
-                                false, Some [ "web_fetch" ], PermissionMode.Ask, Permissions.empty, unselected
-                                true, Some [ "probe" ], PermissionMode.Ask, Permissions.empty, unselected
+                                false, Some [ "web_fetch" ], EscalationPolicy.Ask, Permissions.empty, unselected
+                                true, Some [ "probe" ], EscalationPolicy.Ask, Permissions.empty, unselected
                             ] do
                             let classified = ConcurrentQueue<Target>()
 
@@ -663,7 +659,10 @@ let delegationPolicyTests =
                                                 Task.FromResult(Ok(Verdict.Allow, Usage.zero)))
                                     })
 
-                            let parentSettings = settings mode
+                            let parentSettings =
+                                { settings PermissionMode.Default with
+                                    escalation = policy
+                                }
 
                             let root =
                                 createdIn
@@ -703,7 +702,7 @@ let delegationPolicyTests =
                             send f root.id "delegate"
 
                             let requiresApproval =
-                                expected = allowed && mode = PermissionMode.Ask && rules.allow.IsEmpty
+                                expected = allowed && policy = EscalationPolicy.Ask && rules.allow.IsEmpty
 
                             if requiresApproval then
                                 do!
@@ -749,7 +748,7 @@ let delegationPolicyTests =
                                 Expect.isEmpty prompts "the call settles without a prompt"
 
                             let reviewed =
-                                if mode = PermissionMode.Auto then
+                                if policy = EscalationPolicy.Auto then
                                     [ Target.Url url ]
                                 else
                                     []

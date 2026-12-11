@@ -555,7 +555,7 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.AskSideQuestion "") ->
             act (ClientAction.SetEditor(composerKey state, (TextEditor "/btw ").MoveDocumentEnd())) state
         | ClientEvent.Act(ClientAction.AskSideQuestion question) -> finish (actSideQuestion question)
-        | ClientEvent.Act ClientAction.CyclePermissionMode -> finish actCyclePermissionMode
+        | ClientEvent.Act ClientAction.CyclePermissionMode
         | ClientEvent.Act ClientAction.TogglePlanMode -> finish actTogglePlanMode
         | ClientEvent.Act ClientAction.StopAgent -> finish actStopAgent
         | ClientEvent.Act(ClientAction.CopySelection key) ->

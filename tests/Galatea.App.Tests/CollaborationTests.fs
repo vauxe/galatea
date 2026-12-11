@@ -1,5 +1,6 @@
 module Galatea.App.CollaborationTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -24,12 +25,13 @@ let private settings root =
         instructions = None
         model = ""
         effort = None
-        workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+        workspace = Galatea.Agent.Workspace.Dir(root, WorkspaceAccess.ReadWrite)
         extraDirs = []
         profile = None
         rawPrompt = false
         tools = Set.empty
-        mode = PermissionMode.Ask
+        mode = PermissionMode.Default
+        escalation = EscalationPolicy.Ask
     }
 
 let private profile name body : Profile =
@@ -39,7 +41,8 @@ let private profile name body : Profile =
         provider = None
         model = Some name
         reasoning_effort = None
-        permission_mode = Some SessionPermissionMode.Ask
+        permission_mode = Some PermissionMode.Default
+        escalation = Some EscalationPolicy.Ask
         tools = Some []
         raw_prompt = Some false
         system_prompt = body
@@ -54,7 +57,7 @@ let private profileTests =
                 withDirectorySync "roles-" (fun root ->
                     let first =
                         { profile "editor" " \r\n# 编辑\n\n---\n" with
-                            permission_mode = Some SessionPermissionMode.Plan
+                            permission_mode = Some PermissionMode.Plan
                         }
 
                     Expect.equal (Profiles.list root |> ok) [] "initially empty"
@@ -78,7 +81,7 @@ let private profileTests =
                     let edited = Profiles.get root "editor" |> ok
                     Expect.equal edited.system_prompt "external\r\n" "do not normalize the prompt"
                     Expect.equal edited.tools (Some [ "read" ]) "hot-read tools"
-                    Expect.equal edited.permission_mode (Some SessionPermissionMode.Plan) "hot-read permission mode"
+                    Expect.equal edited.permission_mode (Some PermissionMode.Plan) "hot-read permission mode"
                     Expect.isNone edited.raw_prompt "omitting raw mode leaves the default"
 
                     Expect.equal
@@ -90,7 +93,7 @@ let private profileTests =
             testCase "YAML refuses duplicate frontmatter keys with distinct values"
             <| fun () ->
                 let raw =
-                    "---\nname: editor\npermission_mode: ask\npermission_mode: bypass\n---\nbody"
+                    "---\nname: editor\npermission_mode: default\npermission_mode: bypass\n---\nbody"
 
                 Expect.isError (Profiles.parse "editor" raw) "one permission mode per profile"
 
@@ -131,7 +134,7 @@ let private profileTests =
 
                     Expect.equal
                         (Profiles.parse "editor" "---\nname: editor\npermission_mode: unknown\n---\n")
-                        (Error "Profile permission_mode must be auto, ask, plan, or bypass.")
+                        (Error "Profile permission_mode must be plan, default, or bypass.")
                         "lists the valid permission modes"
 
                     let folder = Directory.CreateDirectory(Path.Combine(root, "profiles")).FullName
@@ -773,7 +776,11 @@ let private profileServiceTests =
                             stage,
                             Source.System "user-shell",
                             [ Part.Text "first" ],
-                            { id = "request"; digest = "digest" },
+                            {
+                                id = "request"
+                                nonInteractive = false
+                                digest = "digest"
+                            },
                             false,
                             0
                         )
@@ -1009,7 +1016,8 @@ let private profileServiceTests =
                                         schema = "{}"
                                     }
                                 source = ToolSource.Local "fixture"
-                                kind = ToolKind.Read
+                                effect = ToolEffect.ReadOnly
+                                requiresWorkspace = true
                                 inlineWait = fun _ -> ToolInlineWait.Background
                                 target = fun _ _ -> Ok(Target.Path work)
                                 run =
@@ -1879,7 +1887,9 @@ let private routingTests =
                     task {
                         let root = Directory.CreateDirectory(Path.Combine(work, "data")).FullName
                         use store = Store.Open(Config.storeDirectory root)
-                        let config = """{"permissions":{"mode":"ask","ask":["group_post"]}}"""
+
+                        let config =
+                            """{"permissions":{"mode":"default","escalation":"ask","ask":["group_post"]}}"""
 
                         let arguments =
                             "{\"message\":\"" + String('<', ClientLimits.maxQuestionUtf8Bytes) + "\"}"
@@ -2191,7 +2201,7 @@ let private routingTests =
         ]
 
 let private restoreStartup =
-    testCaseTask "frozen v4 restore and exclusive host startup agree on lineage and recover marked root directories"
+    testCaseTask "frozen v5 restore and exclusive host startup agree on lineage and recover marked root directories"
     <| fun () ->
         withDirectory "root-startup" (fun directory ->
             task {
@@ -2203,7 +2213,7 @@ let private restoreStartup =
                 do
                     use compressed =
                         File.OpenRead(
-                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v4.sqlite.gz")
+                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v5.sqlite.gz")
                         )
 
                     use input =
@@ -2338,7 +2348,8 @@ let private recoverAutoCloseWorktree =
                                 workspace = Workspace.Dir(repo, WorkspaceAccess.ReadWrite)
                                 extraDirs = []
                                 tools = Set.empty
-                                mode = PermissionMode.Ask
+                                mode = PermissionMode.Default
+                                escalation = EscalationPolicy.Ask
                             }
 
                         let parent =
@@ -2657,6 +2668,7 @@ let private admission =
                                             target = MessageTarget.Session sid
                                             text = "private"
                                             attachments = []
+                                            non_interactive = false
                                             context_only = false
                                             json_schema = None
                                             admission = requireIdle
@@ -2781,7 +2793,8 @@ exec {{realGit}} "$@"
                                             schema = "{}"
                                         }
                                     source = ToolSource.Local "fixture"
-                                    kind = ToolKind.Read
+                                    effect = ToolEffect.ReadOnly
+                                    requiresWorkspace = true
                                     inlineWait = fun _ -> ToolInlineWait.Background
                                     target = fun _ _ -> Ok(Target.Path repo)
                                     run = fun _ _ _ -> failtest "unused"
@@ -2836,6 +2849,7 @@ exec {{realGit}} "$@"
                                                             )
                                                         text = "ordinary"
                                                         attachments = []
+                                                        non_interactive = false
                                                         context_only = false
                                                         json_schema = None
                                                         admission = MessageAdmission.Default

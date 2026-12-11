@@ -98,7 +98,7 @@ type internal Microcompaction =
 
 [<RequireQualifiedAccess>]
 type internal ContextView =
-    | Full of reportedInputAnchor: MessageId option
+    | Full of reportedInput: (MessageId * ToolSpec list) option
     | Microcompacted of Microcompaction
 
     member this.Compaction =
@@ -110,7 +110,7 @@ type internal ContextView =
 
     member this.ReportedInputAnchor =
         match this with
-        | Full anchor -> anchor
+        | Full anchor -> Option.map fst anchor
         | Microcompacted _ -> None
 
 type RequestPreview =

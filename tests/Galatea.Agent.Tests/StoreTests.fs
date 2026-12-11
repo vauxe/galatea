@@ -1,5 +1,6 @@
 module Galatea.Agent.StoreTests
 
+open Galatea.Core
 open System
 open System.Diagnostics
 open System.IO
@@ -18,7 +19,7 @@ let private recoverHost (store: Store, config: HostConfig) =
 let private now = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
-    ModelFixture.settings "m" [ "read"; "shell" ] PermissionMode.Ask
+    ModelFixture.settings "m" [ "read"; "shell" ] PermissionMode.Default
 
 let private temporaryDirectory () =
     Path.Combine(Path.GetTempPath(), "galatea-agent-" + Guid.NewGuid().ToString("N"))
@@ -965,7 +966,7 @@ let private storageRegressions =
                     (fun () -> use reopened = Store.Open directory in ())
                     "opening the dirty store must fail")
 
-        testCase "a fresh Session store has the schema v4 columns and indexes"
+        testCase "a fresh Session store has the schema v5 columns and indexes"
         <| withStore (fun directory _ ->
             withSqlite directory (fun connection ->
                 use command = connection.CreateCommand()
@@ -1023,6 +1024,7 @@ let private storageRegressions =
                         "parent_id"
                         "client_id"
                         "client_digest"
+                        "non_interactive"
                         "origin_id"
                         "queued"
                         "kind"
@@ -1097,7 +1099,16 @@ let private admissionAndPagingTests =
         testCase "the ordinary client queue cap preserves receipts and exempts internal inputs"
         <| withSession (fun _ store session ->
             let enqueue id digest =
-                store.Queue(session.id, user id, now, { id = id; digest = digest })
+                store.Queue(
+                    session.id,
+                    user id,
+                    now,
+                    {
+                        id = id
+                        nonInteractive = false
+                        digest = digest
+                    }
+                )
 
             let first = enqueue "first" "same" |> Result.defaultWith failtest
 
@@ -1360,7 +1371,7 @@ let private admissionAndPagingTests =
 
 let private todoTests =
     [
-        testCase "SQLite v4 reopens existing messages, settings and branch state"
+        testCase "SQLite v5 reopens existing messages, settings and branch state"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -2210,7 +2221,7 @@ let private extraDirectoryTests =
                     Expect.isEmpty (reopened.RequireSession session.id).settings.extraDirs "stale grant can be removed"
                     Expect.isOk (reopened.BeginWorktreeReclaim("tree", now)) "checkout can now be reclaimed")
 
-            testCase "v4 requires the extra directory default and workspace CHECK"
+            testCase "v5 requires the extra directory default and workspace CHECK"
             <| fun () ->
                 for malformed in
                     [
@@ -2232,7 +2243,7 @@ let tests =
         [
             extraDirectoryTests
             testList
-                "SQLite v4 JSON/unit"
+                "SQLite v5 JSON/unit"
                 [
                     testCase "agent post receipts retain escaped content and handles"
                     <| fun () ->
@@ -2994,7 +3005,12 @@ let tests =
 
                     testCase "a repeated client message ID returns the original message"
                     <| withSession (fun _ store session ->
-                        let client = { id = "client-1"; digest = "d1" }
+                        let client =
+                            {
+                                id = "client-1"
+                                nonInteractive = false
+                                digest = "d1"
+                            }
 
                         let first =
                             store.Queue(session.id, user "once", now, client) |> Result.defaultWith failtest
@@ -3018,10 +3034,28 @@ let tests =
                     <| withSession (fun _ store session ->
                         store.Append(session.id, user "first", now) |> ignore
 
-                        store.Queue(session.id, user "queued 1", now, { id = "q1"; digest = "a" })
+                        store.Queue(
+                            session.id,
+                            user "queued 1",
+                            now,
+                            {
+                                id = "q1"
+                                nonInteractive = false
+                                digest = "a"
+                            }
+                        )
                         |> ignore
 
-                        store.Queue(session.id, user "queued 2", now, { id = "q2"; digest = "b" })
+                        store.Queue(
+                            session.id,
+                            user "queued 2",
+                            now,
+                            {
+                                id = "q2"
+                                nonInteractive = false
+                                digest = "b"
+                            }
+                        )
                         |> ignore
 
                         store.Append(session.id, assistant [], now) |> ignore
@@ -3187,7 +3221,13 @@ let tests =
                     <| withStore (fun directory store ->
                         let root = created store (settings, None, Some "committed", now, None)
                         let message = store.Append(root.id, assistant [ call "pending" ], now)
-                        let client = { id = "receipt"; digest = "digest" }
+
+                        let client =
+                            {
+                                id = "receipt"
+                                nonInteractive = false
+                                digest = "digest"
+                            }
 
                         let queued =
                             store.Queue(root.id, user "queued", now, client) |> Result.defaultWith failtest

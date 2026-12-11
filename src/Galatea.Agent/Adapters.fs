@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.Threading
 open System.Threading.Tasks
@@ -55,6 +56,8 @@ type ToolContext =
         session: SessionId
         turn: MessageId
         settings: Settings
+        /// Tool names available to the model after filtering the Session selection.
+        offeredTools: unit -> string list
         /// The Session working directory; relative paths resolve against it.
         directory: string option
         /// The Session's storage directory, where task outputs and saved files live.
@@ -136,7 +139,8 @@ type ToolAdapter =
     {
         spec: ToolSpec
         source: ToolSource
-        kind: ToolKind
+        effect: ToolEffect
+        requiresWorkspace: bool
         /// How long the final tool batch waits for the result before the call continues in the background.
         inlineWait: string -> ToolInlineWait
         /// What the call acts on, for permission decisions.

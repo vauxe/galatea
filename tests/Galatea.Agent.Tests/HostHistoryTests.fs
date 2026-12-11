@@ -13,7 +13,7 @@ let historyTests =
         <| fun () ->
             task {
                 use f = fixture (fun c -> { c with inlineChars = 80 })
-                let caller = createdIn f (settings PermissionMode.Ask)
+                let caller = createdIn f askSettings
 
                 let! replies =
                     historyCalls f caller.id [ sqlCall "SELECT printf('%0500000d', 1) AS value" ]
@@ -32,7 +32,7 @@ let historyTests =
         <| fun () ->
             task {
                 use f = fixture (fun c -> { c with inlineChars = 12 })
-                let caller = createdIn f (settings PermissionMode.Ask)
+                let caller = createdIn f askSettings
                 let! replies = historyCalls f caller.id [ """{"action":"SELECT 1"}""" ]
                 let outcome = Outcome.Failed "Use {\"sql\":\""
                 let recorded = f.store.Tasks caller.id |> List.exactlyOne
@@ -45,7 +45,7 @@ let historyTests =
         <| fun () ->
             task {
                 use f = fixture id
-                let caller = createdIn f (settings PermissionMode.Ask)
+                let caller = createdIn f askSettings
                 let! replies = historyCalls f caller.id [ for n in 1..3 -> sqlCall $"SELECT %d{n}" ]
 
                 let values =

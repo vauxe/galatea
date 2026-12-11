@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text
@@ -127,6 +128,7 @@ module internal Profiles =
                 "model"
                 "reasoning_effort"
                 "permission_mode"
+                "escalation"
                 "tools"
                 "raw_prompt"
             ]
@@ -195,8 +197,16 @@ module internal Profiles =
                 optional "permission_mode" (fun node ->
                     scalar "permission_mode" node
                     |> Result.bind (
-                        SessionPermissionMode.tryOfKey
-                        >> ofOption "Profile permission_mode must be auto, ask, plan, or bypass."
+                        PermissionMode.tryOfKey
+                        >> ofOption "Profile permission_mode must be plan, default, or bypass."
+                    ))
+
+            let! escalation =
+                optional "escalation" (fun node ->
+                    scalar "escalation" node
+                    |> Result.bind (
+                        EscalationPolicy.tryOfKey
+                        >> ofOption "Profile escalation must be auto, ask, or deny."
                     ))
 
             let! raw =
@@ -217,6 +227,7 @@ module internal Profiles =
                         model = model
                         reasoning_effort = effort
                         permission_mode = mode
+                        escalation = escalation
                         tools = tools
                         raw_prompt = raw
                         system_prompt = text.Substring bodyStart
@@ -237,6 +248,7 @@ module internal Profiles =
             yield! optional JsonCodec.string "model" profile.model
             yield! optional JsonCodec.string "reasoning_effort" profile.reasoning_effort
             yield! optional JsonCodec.string "permission_mode" (profile.permission_mode |> Option.map _.key)
+            yield! optional JsonCodec.string "escalation" (profile.escalation |> Option.map _.key)
             yield! optional (JsonCodec.list JsonCodec.string) "tools" profile.tools
             yield! optional JsonCodec.bool "raw_prompt" profile.raw_prompt
             yield "---"

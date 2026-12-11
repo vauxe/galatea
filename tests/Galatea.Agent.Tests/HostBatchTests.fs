@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostBatchTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.Diagnostics
@@ -100,17 +101,27 @@ let tests =
     testList
         "batch scheduling/e2e"
         [
-            batchCase "two reads overlap in one batch" [ [ "first", ToolKind.Read; "second", ToolKind.Read ] ]
-            batchCase "two edits run in order" [ [ "first", ToolKind.Edit ]; [ "second", ToolKind.Edit ] ]
+            batchCase
+                "two reads overlap in one batch"
+                [ [ "first", ToolEffect.ReadOnly; "second", ToolEffect.ReadOnly ] ]
+            batchCase
+                "two edits run in order"
+                [
+                    [ "first", ToolEffect.IsolatedWrite ]
+                    [ "second", ToolEffect.IsolatedWrite ]
+                ]
             batchCase
                 "an edit finishes before an execute starts"
-                [ [ "first", ToolKind.Edit ]; [ "second", ToolKind.External ] ]
+                [
+                    [ "first", ToolEffect.IsolatedWrite ]
+                    [ "second", ToolEffect.HostOrExternal ]
+                ]
             batchCase
                 "read, read, edit, read uses three batches"
                 [
-                    [ "first", ToolKind.Read; "second", ToolKind.Read ]
-                    [ "third", ToolKind.Edit ]
-                    [ "fourth", ToolKind.Read ]
+                    [ "first", ToolEffect.ReadOnly; "second", ToolEffect.ReadOnly ]
+                    [ "third", ToolEffect.IsolatedWrite ]
+                    [ "fourth", ToolEffect.ReadOnly ]
                 ]
 
             testCaseTask "a wide read batch admits controls at capacity and refills a single free waiter"
@@ -127,7 +138,7 @@ let tests =
                     let admitted = ConcurrentQueue<string>()
 
                     let read =
-                        { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun args cancellation ->
+                        { tool "probe" ToolEffect.ReadOnly Timeout.InfiniteTimeSpan (fun args cancellation ->
                               task {
                                   do! gates[int args].Task.WaitAsync cancellation
                                   return Outcome.Returned [ Part.Text args ]
@@ -206,7 +217,7 @@ let tests =
                     let longWait = TimeSpan.FromMilliseconds 800.
 
                     let read =
-                        { tool "queued_read" ToolKind.Read longWait (fun args _ -> returned args) with
+                        { tool "queued_read" ToolEffect.ReadOnly longWait (fun args _ -> returned args) with
                             inlineWait =
                                 fun args ->
                                     admissions.Enqueue(Stopwatch.GetTimestamp())
@@ -309,7 +320,7 @@ let tests =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let edit =
-                        tool "edit" ToolKind.Edit within (fun _ cancellation ->
+                        tool "edit" ToolEffect.IsolatedWrite within (fun _ cancellation ->
                             task {
                                 entered.SetResult()
                                 do! release.Task.WaitAsync cancellation

@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -208,16 +209,22 @@ module internal StoreInspection =
                      | name, [ ("index", sql) ] -> Some(name, sql, baseline.ContainsKey name)
                      | _ -> None)
 
-             tableColumns tx, indexes, foreignKeys tx, baseline["sessions"])
+             tableColumns tx,
+             indexes,
+             foreignKeys tx,
+             [ for name in [ "sessions"; "messages" ] -> name, baseline[name] ])
 
     let validateExisting transaction =
-        let requiredColumns, indexes, requiredForeignKeys, sessionsDefinition =
+        let requiredColumns, indexes, requiredForeignKeys, definitions =
             requiredSchema.Value
 
         let objects = schemaObjects transaction
 
-        if objects.TryFind "sessions" <> Some sessionsDefinition then
-            raise (InvalidDataException $"The database has an incompatible v{schemaVersion} sessions table definition.")
+        for name, definition in definitions do
+            if objects.TryFind name <> Some definition then
+                raise (
+                    InvalidDataException $"The database has an incompatible v{schemaVersion} {name} table definition."
+                )
 
         for name, sql, required in indexes do
             match objects.TryFind name with
@@ -493,11 +500,13 @@ type Store
     /// Attaches client input under the head and moves the head to it, or queues it for the next step.
     let admitClientInput transaction session head attached client body now =
         if attached then
-            let stored = insertMessage transaction session head 0L (Some client) None body now
+            let stored =
+                insertMessage transaction session head 0L (Admission.Client client) body now
+
             setHead transaction session stored.message (needsRecovery body)
             stored
         else
-            queueMessage transaction session 1L (Some client) None body now
+            queueMessage transaction session 1L (Admission.Client client) body now
 
     let sessionDirectory (SessionId id) = Path.Combine(directory, "sessions", id)
 
@@ -843,6 +852,7 @@ type Store
             now,
             fork: (SessionStaging * Message list) option,
             childId,
+            ?nonInteractive,
             ?reviewedMount
         ) =
 
@@ -875,7 +885,9 @@ type Store
                         appendChildFork tx childId messages
                         stage.Move(this.SessionDirectory childId))
 
-                    queueFromAgent tx child.id origin parent prompt now |> ignore
+                    queueFromAgent tx child.id origin parent prompt (defaultArg nonInteractive false) now
+                    |> ignore
+
                     (sessionIn tx child.id).Value))
         |> Result.map (fun child ->
             fork |> Option.iter (fun (stage, _) -> stage.Committed())
@@ -1081,8 +1093,9 @@ type Store
 
             appendAfter transaction session parent ((MessageBody.Summary summary, None, now) :: copies))
 
-    member internal _.QueueFromAgent(child, origin, parent, prompt, now) =
-        write (fun transaction -> queueFromAgent transaction child origin parent prompt now)
+    member internal _.QueueFromAgent(child, origin, parent, prompt, now, ?nonInteractive) =
+        write (fun transaction ->
+            queueFromAgent transaction child origin parent prompt (defaultArg nonInteractive false) now)
 
     member internal _.AgentInputs(SessionId id) =
         read (fun transaction ->
@@ -1090,13 +1103,13 @@ type Store
                 transaction
                 $"SELECT %s{storedMessageColumns}, origin_id FROM messages WHERE session_id = @session AND client_id IS NULL AND kind = 'peer' ORDER BY seq;"
                 [ "@session", box id ]
-                (fun reader -> readStoredMessage reader, text reader 7 |> Option.map MessageId))
+                (fun reader -> readStoredMessage reader, text reader 8 |> Option.map MessageId))
 
     /// Stores input for the next step boundary and returns its receipt.
     member _.Queue(session, body: MessageBody, now: DateTimeOffset, ?client: ClientRequest) =
         writeResult (fun transaction ->
             match client with
-            | None -> Ok(queueMessage transaction session 1L None None body now)
+            | None -> Ok(queueMessage transaction session 1L (Admission.Internal None) body now)
             | Some request ->
                 match replayReceipt transaction session request with
                 | Ok(Some existing) -> Ok existing
@@ -1117,7 +1130,7 @@ type Store
                     if full then
                         Error "Too many queued inputs for this Session; wait for the current turn or interrupt it."
                     else
-                        Ok(queueMessage transaction session 1L client None body now))
+                        Ok(queueMessage transaction session 1L (Admission.Client request) body now))
 
     member internal _.QueueWhenIdle(session, body, now, client: ClientRequest, binding, validate, budget, busy) =
         writeResult (fun transaction ->

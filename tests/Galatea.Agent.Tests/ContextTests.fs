@@ -1,5 +1,6 @@
 module Galatea.Agent.ContextTests
 
+open Galatea.Core
 open System
 open System.Threading
 open Expecto
@@ -33,7 +34,7 @@ let private assistant input text =
             reasoning = Some(String('r', 40_000))
         }
 
-let private settings = ModelFixture.settings "m" [] PermissionMode.Ask
+let private settings = ModelFixture.settings "m" [] PermissionMode.Default
 
 let private historySession =
     {
@@ -390,7 +391,7 @@ let tests =
                             |> Context.breakdown prefix
 
                         let anchor = Some(MessageId "turn")
-                        let full = report (ContextView.Full anchor)
+                        let full = report (ContextView.Full(Some(MessageId "turn", tools)))
 
                         Expect.equal full.usableWindow 10_000L "input budget reserves output"
                         Expect.equal full.estimatedInput (Context.estimateInput anchor 400 tools path) "one estimator"

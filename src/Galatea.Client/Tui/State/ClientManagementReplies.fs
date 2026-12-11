@@ -124,49 +124,59 @@ module internal ClientManagementReplies =
                         | _ -> panel)
                     next,
                 []
-            | ProfileReply.Found profile when
-                (match pending.context with
-                 | RequestContext.GroupProfile _ -> true
-                 | _ -> false)
-                ->
-                let update (panel: ClientPanel) =
-                    match pending.context, panel.state with
-                    | RequestContext.GroupProfile index, PanelPage.GroupEditor(GroupDetail.Edit editor) when
-                        List.contains index editor.drafts
-                        ->
-                        { panel with
-                            state =
-                                PanelPage.GroupEditor(
-                                    GroupDetail.Edit(
-                                        GroupEditorModel.seed
-                                            (GroupForms.groupProfile index profile)
-                                            { editor with profiles = None }
-                                    )
-                                )
-                        }
-                    | _ -> panel
-
-                complete update next, []
             | ProfileReply.Found profile ->
                 let active = next.panel |> Option.exists (PanelRouter.matchesRequest pending)
 
-                let loaded =
-                    complete
-                        (fun panel ->
+                match pending.context with
+                | RequestContext.StartProfile workdir when active ->
+                    startProfileDraft profile.name profile.permission_mode profile.escalation workdir next
+                | RequestContext.SelectProfile when active ->
+                    submitSetup
+                        (DraftSetup.withProfile (Some profile.name) profile.permission_mode profile.escalation)
+                        next
+                | RequestContext.StartProfile _
+                | RequestContext.SelectProfile -> next, []
+                | RequestContext.GroupProfile index ->
+                    let update (panel: ClientPanel) =
+                        match panel.state with
+                        | PanelPage.GroupEditor(GroupDetail.Edit editor) when List.contains index editor.drafts ->
                             { panel with
                                 state =
-                                    PanelPage.ProfileDetail(
-                                        ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))
+                                    PanelPage.GroupEditor(
+                                        GroupDetail.Edit(
+                                            GroupEditorModel.seed
+                                                (GroupForms.groupProfile index profile)
+                                                { editor with profiles = None }
+                                        )
                                     )
                             }
-                            |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
-                        next
+                        | _ -> panel
 
-                (if active then
-                     withFocusIntent FocusIntent.PanelOpened loaded
-                 else
-                     loaded),
-                []
+                    complete update next, []
+                | _ ->
+                    let loaded =
+                        complete
+                            (fun panel ->
+                                { panel with
+                                    state =
+                                        PanelPage.ProfileDetail(
+                                            ProfileForm.Create(
+                                                ProfileDetail.Edit(
+                                                    profile.name,
+                                                    profile.permission_mode,
+                                                    profile.escalation
+                                                )
+                                            )
+                                        )
+                                }
+                                |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
+                            next
+
+                    (if active then
+                         withFocusIntent FocusIntent.PanelOpened loaded
+                     else
+                         loaded),
+                    []
             | ProfileReply.Saved profile ->
                 let changed =
                     complete
@@ -175,7 +185,13 @@ module internal ClientManagementReplies =
                                 notice = Some(PanelNotice.Info "Profile saved.")
                                 state =
                                     PanelPage.ProfileDetail(
-                                        ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))
+                                        ProfileForm.Create(
+                                            ProfileDetail.Edit(
+                                                profile.name,
+                                                profile.permission_mode,
+                                                profile.escalation
+                                            )
+                                        )
                                     )
                             }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
@@ -187,7 +203,7 @@ module internal ClientManagementReplies =
                 let removed (panel: ClientPanel) =
                     match panel.state with
                     | PanelPage.ProfileDetail {
-                                                  mode = ProfileDetail.Edit(original, _) | ProfileDetail.ConfirmDelete original
+                                                  mode = ProfileDetail.Edit(original, _, _) | ProfileDetail.ConfirmDelete original
                                               } -> original = name
                     | _ -> false
 

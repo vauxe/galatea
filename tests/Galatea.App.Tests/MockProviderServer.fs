@@ -15,6 +15,7 @@ type internal MockProviderServer
     (
         ?shellCommand: string,
         ?toolCall: ToolCall,
+        ?toolCallAt: int,
         ?emitDeltas: bool,
         ?observeRequest: JsonElement -> unit,
         ?reply: int -> string
@@ -93,7 +94,10 @@ type internal MockProviderServer
 
             let output, deltas =
                 match firstCall with
-                | Some call when Interlocked.CompareExchange(&callSent, 1, 0) = 0 ->
+                | Some call when
+                    requestNumber = defaultArg toolCallAt 1
+                    && Interlocked.CompareExchange(&callSent, 1, 0) = 0
+                    ->
                     [|
                         TestJson.element (
                             TestJson.objectValue

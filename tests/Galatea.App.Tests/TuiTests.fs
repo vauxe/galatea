@@ -1,5 +1,6 @@
 module Galatea.App.TuiTests
 
+open Galatea.Core
 open Galatea.App.Fixtures
 open System
 open System.IO
@@ -86,7 +87,7 @@ let private session =
         selector = "main"
         binding.model = "echo"
         binding.reasoning_effort = Some "high"
-        workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
+        workspace = WorkspaceSnapshot.Dir("/tmp", WorkspaceAccess.ReadWrite)
         budget_limit = Some 100L
         tokens_charged = 3L
         context.estimated_tokens = Some 20L
@@ -724,14 +725,13 @@ let tests =
 
                         let _, effects = act (ClientAction.LoadHistory(None, None)) bound
                         Expect.equal (TestJson.fieldText "session" (sentHistoryRead effects)) "s" "detail uses ID"
-                    testCase "permission mode cycles Auto, Ask, and Plan without entering Bypass"
+                    testCase "permission mode toggles Default and Plan without entering Bypass"
                     <| fun () ->
                         for current, expected in
                             [
-                                SessionPermissionMode.Ask, SessionPermissionMode.Plan
-                                SessionPermissionMode.Auto, SessionPermissionMode.Ask
-                                SessionPermissionMode.Plan, SessionPermissionMode.Auto
-                                SessionPermissionMode.Bypass, SessionPermissionMode.Ask
+                                PermissionMode.Default, PermissionMode.Plan
+                                PermissionMode.Plan, PermissionMode.Default
+                                PermissionMode.Bypass, PermissionMode.Plan
                             ] do
                             let snapshot =
                                 { session with
@@ -760,19 +760,18 @@ let tests =
                                 Expect.isNone change.model "only the mode changes"
                             | other -> failtestf "expected a bind control, got %O" other
 
-                    testCase "/plan toggles draft and bound Session modes back to Ask"
+                    testCase "/plan toggles draft and bound Session modes back to Default"
                     <| fun () ->
                         let draft = ClientState.create "/tmp" "main"
-                        let ask, _ = act ClientAction.CyclePermissionMode draft
-                        let plan, _ = act ClientAction.TogglePlanMode ask
-                        Expect.equal (ClientState.permissionMode None plan) SessionPermissionMode.Plan "unbound Plan"
+                        let plan, _ = act ClientAction.TogglePlanMode draft
+                        Expect.equal (ClientState.permissionMode None plan) PermissionMode.Plan "unbound Plan"
 
                         let restored, _ = act ClientAction.TogglePlanMode plan
 
                         Expect.equal
                             (ClientState.permissionMode None restored)
-                            SessionPermissionMode.Ask
-                            "draft returns to Ask"
+                            PermissionMode.Default
+                            "draft returns to Default"
 
                         let bound, _ =
                             ClientTransition.update
@@ -789,13 +788,13 @@ let tests =
                                     change.permission_mode
                                 | _ -> None)
 
-                        Expect.equal (binding effects) SessionPermissionMode.Plan "bound Plan request"
+                        Expect.equal (binding effects) PermissionMode.Plan "bound Plan request"
 
                         let snapshot =
                             { session with
                                 binding =
                                     { session.binding with
-                                        permission_mode = SessionPermissionMode.Plan
+                                        permission_mode = PermissionMode.Plan
                                     }
                             }
 
@@ -806,16 +805,17 @@ let tests =
                                 entering
 
                         let _, effects = act ClientAction.TogglePlanMode plan
-                        Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
+                        Expect.equal (binding effects) PermissionMode.Default "bound Session returns to Default"
 
-                    testCase "/plan uses configured Ask when no previous mode is remembered"
+                    testCase "/plan preserves the configured Ask policy"
                     <| fun () ->
                         let settings =
                             { SettingsFixtures.defaults with
                                 config.permissions =
                                     Some
                                         { PermissionsDto.empty with
-                                            mode = Some SessionPermissionMode.Ask
+                                            mode = Some PermissionMode.Default
+                                            escalation = Some EscalationPolicy.Ask
                                         }
                             }
 
@@ -826,21 +826,21 @@ let tests =
                                 "main"
                                 (ConversationState.setup
                                     { DraftSetup.empty with
-                                        permissionMode = Some SessionPermissionMode.Plan
+                                        permissionMode = Some PermissionMode.Plan
                                     })
 
-                        Expect.isNone (ClientState.conversation plan).previousPermissionMode "no previous mode"
+                        Expect.equal
+                            (ClientState.escalation None plan)
+                            EscalationPolicy.Ask
+                            "policy remains independent"
 
                         let restored, _ = act ClientAction.TogglePlanMode plan
 
-                        Expect.equal
-                            (ClientState.permissionMode None restored)
-                            SessionPermissionMode.Ask
-                            "configured mode"
+                        Expect.equal (ClientState.permissionMode None restored) PermissionMode.Default "configured mode"
 
-                        Expect.equal restored.feedback.transient (Some "Permission mode: ask.") "feedback"
+                        Expect.equal restored.feedback.transient (Some "Permission mode: default.") "feedback"
 
-                    testCase "/plan exits an explicit or configured Bypass through Auto"
+                    testCase "/plan exits an explicit or configured Bypass through Default"
                     <| fun () ->
                         let receive snapshot state =
                             ClientTransition.update
@@ -858,16 +858,11 @@ let tests =
                             }
 
                         let bypass =
-                            ClientState.create "/tmp" "main"
-                            |> receive (withMode SessionPermissionMode.Bypass)
+                            ClientState.create "/tmp" "main" |> receive (withMode PermissionMode.Bypass)
 
                         let entering, _ = act ClientAction.TogglePlanMode bypass
 
-                        Expect.isNone
-                            (ClientState.conversation entering).previousPermissionMode
-                            "Bypass is not saved for automatic restoration"
-
-                        let plan = receive (withMode SessionPermissionMode.Plan) entering
+                        let plan = receive (withMode PermissionMode.Plan) entering
                         let _, effects = act ClientAction.TogglePlanMode plan
 
                         let left =
@@ -877,7 +872,7 @@ let tests =
                                     binding.permission_mode
                                 | _ -> None)
 
-                        Expect.equal left SessionPermissionMode.Auto "leave Plan in Auto"
+                        Expect.equal left PermissionMode.Default "leave Plan in Default"
 
                     testCase "a changed Session permission mode is confirmed with a typed draft"
                     <| fun () ->
@@ -908,7 +903,7 @@ let tests =
                             { session with
                                 binding =
                                     { session.binding with
-                                        permission_mode = SessionPermissionMode.Plan
+                                        permission_mode = PermissionMode.Plan
                                     }
                             }
 
@@ -2108,7 +2103,7 @@ let tests =
                                                         { session with
                                                             session = admittedSession
                                                             workspace =
-                                                                WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite)
+                                                                WorkspaceSnapshot.Dir(root, WorkspaceAccess.ReadWrite)
                                                         }
                                                 )
                                             ))
@@ -2331,6 +2326,7 @@ let tests =
                                                                         text = String('中', 180000)
                                                                         attachments = []
                                                                         admission = MessageAdmission.Default
+                                                                        non_interactive = false
                                                                         context_only = false
                                                                         json_schema = None
                                                                     }

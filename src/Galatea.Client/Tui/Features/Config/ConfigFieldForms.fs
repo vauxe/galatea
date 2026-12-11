@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.IO
 open Galatea.App.Common
@@ -63,13 +64,10 @@ module internal DetailForms =
     let entries value =
         lines value |> List.map _.Trim() |> List.filter ((<>) "")
 
-    let modes =
-        [
-            SessionPermissionMode.Auto
-            SessionPermissionMode.Ask
-            SessionPermissionMode.Plan
-            SessionPermissionMode.Bypass
-        ]
+    let modes = [ PermissionMode.Default; PermissionMode.Plan; PermissionMode.Bypass ]
+
+    let policies =
+        [ EscalationPolicy.Auto; EscalationPolicy.Ask; EscalationPolicy.Deny ]
 
     let modeChoices = modes |> List.map (fun mode -> mode.key, mode.key)
 
@@ -150,6 +148,10 @@ module internal DetailForms =
             text (pf ProfileField.Model) "Model"
             text (pf ProfileField.ReasoningEffort) "Reasoning effort"
             choice (pf ProfileField.PermissionMode) "Permission mode" (("", "Inherit") :: modeChoices)
+            choice
+                (pf ProfileField.Escalation)
+                "Escalation policy"
+                (("", "Inherit") :: (policies |> List.map (fun policy -> policy.key, policy.key)))
             yield! toolsFields ConfigFieldId.ProfileTools
             choice (pf ProfileField.RawPrompt) "Raw prompt" (("", "Inherit") :: options [ "false"; "true" ])
             multiline (pf ProfileField.SystemPrompt) "System prompt"
@@ -166,6 +168,7 @@ module internal DetailForms =
             pf ProfileField.Model, readText _.model
             pf ProfileField.ReasoningEffort, readText _.reasoning_effort
             pf ProfileField.PermissionMode, readText (_.permission_mode >> Option.map _.key)
+            pf ProfileField.Escalation, readText (_.escalation >> Option.map _.key)
             yield! toolsValues ConfigFieldId.ProfileTools (profile |> Option.bind _.tools)
             pf ProfileField.RawPrompt, readText (_.raw_prompt >> Option.map boolText)
             pf ProfileField.SystemPrompt, mapRaw profile _.system_prompt
@@ -181,7 +184,8 @@ module internal DetailForms =
             provider = optionalField ProfileField.Provider
             model = optionalField ProfileField.Model
             reasoning_effort = optionalField ProfileField.ReasoningEffort
-            permission_mode = SessionPermissionMode.tryOfKey (field ProfileField.PermissionMode)
+            permission_mode = PermissionMode.tryOfKey (field ProfileField.PermissionMode)
+            escalation = EscalationPolicy.tryOfKey (field ProfileField.Escalation)
             tools = tools ConfigFieldId.ProfileTools read
             raw_prompt = optionalField ProfileField.RawPrompt |> Option.map ((=) "true")
             system_prompt = field ProfileField.SystemPrompt

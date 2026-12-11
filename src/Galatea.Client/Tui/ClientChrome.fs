@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.Security.Cryptography
 open System.Text
@@ -431,15 +432,29 @@ module ClientChrome =
     let permissionStyle (palette: TerminalPalette) mode =
         let color =
             match mode with
-            | SessionPermissionMode.Auto -> palette.Accent
-            | SessionPermissionMode.Ask -> palette.SecondaryAccent
-            | SessionPermissionMode.Plan -> palette.Attention
-            | SessionPermissionMode.Bypass -> palette.Error
+            | PermissionMode.Default -> palette.Accent
+            | PermissionMode.Plan -> palette.Attention
+            | PermissionMode.Bypass -> palette.Error
 
         mode.key, color
 
-    let permissionLabel state =
-        (ClientState.permissionMode None state).key
+    let permissionLabel (state: ClientSnapshot) =
+        let loading =
+            state.panel
+            |> Option.exists (fun panel ->
+                state.pending
+                |> Map.exists (fun _ pending ->
+                    match pending.context with
+                    | RequestContext.StartProfile _
+                    | RequestContext.SelectProfile -> PanelRouter.matchesRequest pending panel
+                    | _ -> false))
+
+        if loading then
+            "Loading profile…"
+        else
+            (ClientState.permissionMode None state).key
+            + " · "
+            + (ClientState.escalation None state).key
 
     let internal latestSpins state =
         match activity state with

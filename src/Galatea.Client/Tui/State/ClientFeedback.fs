@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open Galatea.Protocol
 
 /// Semantic operation identity, independent of display text and request IDs.
@@ -240,7 +241,7 @@ module ClientFeedback =
 
     let confirm text feedback = confirmation true text feedback
 
-    let permissionMode (mode: SessionPermissionMode) feedback =
+    let permissionMode (mode: PermissionMode) feedback =
         confirmation false ($"Permission mode: {mode.key}.") feedback
 
     let confirmationId feedback =

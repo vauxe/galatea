@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.Threading.Tasks
 
@@ -18,16 +19,11 @@ module ClassifierPolicy =
             block = []
         }
 
-/// The `Auto` mode classifier built on an ordinary model request.
+/// The `Auto` escalation classifier built on an ordinary model request.
 module AutoClassifier =
     let internal bounded (classify: Classifier) : Classifier =
         fun request cancellation ->
-            let oversizedCommand =
-                match request.subject.target with
-                | Target.Command(_, command) -> command.Length > 4_096
-                | _ -> false
-
-            if request.call.arguments.Length > 4_096 || oversizedCommand then
+            if request.call.arguments.Length > 4_096 then
                 Task.FromResult(Error "The action is too large for automatic classification.")
             else
                 classify request cancellation
@@ -76,9 +72,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
         let target =
             match request.subject.target with
             | Target.Path path -> "Path: " + path
-            | Target.Command(CommandScope.OfflineSandbox, command) -> "Offline command: " + command
-            | Target.Command(CommandScope.NetworkSandbox, command) -> "Network-enabled command: " + command
-            | Target.Command(CommandScope.Unsandboxed, command) -> "Unsandboxed command: " + command
+            | Target.Scope scope -> "Shell scope: " + scope.key
             | Target.Url url -> "URL: " + url
             | Target.Nothing -> "Target: none"
 
@@ -114,7 +108,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
             task {
                 let hostCommand =
                     match request.subject.target with
-                    | Target.Command(CommandScope.Unsandboxed, _) -> true
+                    | Target.Scope CommandScope.Unsandboxed -> true
                     | _ -> false
 
                 let modelRequest =

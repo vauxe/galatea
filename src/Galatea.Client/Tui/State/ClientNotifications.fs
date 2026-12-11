@@ -177,6 +177,8 @@ module internal ClientNotifications =
                     confirmation $"Working directory: {directory}."
                 elif previous.binding.permission_mode <> binding.permission_mode then
                     Some(withFeedback (ClientFeedback.permissionMode binding.permission_mode))
+                elif previous.binding.escalation <> binding.escalation then
+                    confirmation $"Escalation policy set to {binding.escalation.key}."
                 elif previous.binding.tools <> binding.tools then
                     let text =
                         if binding.tools.IsEmpty then

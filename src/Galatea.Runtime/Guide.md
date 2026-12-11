@@ -15,7 +15,7 @@ Run `galatea` to open a new interactive chat, or use `-p` / `--print` to run one
 
 ## Terminal controls
 
-Press `Ctrl+P` for the command palette or type `/` at the start of the composer. Press `Alt+P` to pick a model and reasoning effort. Press `Shift+Tab` in the composer or conversation to cycle `Auto`, `Ask`, and `Plan` (or move from `Bypass` to `Ask`), and inside panels to move focus backward.
+Press `Ctrl+P` for the command palette or type `/` at the start of the composer. Press `Alt+P` to pick a model and reasoning effort. Press `Shift+Tab` in the composer or conversation to toggle between `Plan` and `Default`. From `Bypass`, the shortcut enters `Plan`. It leaves escalation unchanged. Inside panels it moves focus backward.
 
 - **Editing and attachments**: `/editor` (`Ctrl+G`) opens the focused draft in an external editor, `/paste` (`Ctrl+V`) stages a clipboard image in private Session chat, `Ctrl+R` searches prompt history, and `/copy` copies the latest reply.
 - **Session control**: `/plan` toggles read-only Plan mode, `/tools` selects tools for the current Session, `/context` inspects context usage, `/compact [focus]` summarizes the conversation, `/btw <question>` asks a one-turn side question without changing conversation history, and `/rewind` returns to an earlier prompt without reverting files or external actions.
@@ -26,7 +26,9 @@ Press `Ctrl+P` for the command palette or type `/` at the start of the composer.
 
 Galatea stores data in `~/.galatea/` by default, or in the absolute directory set by `GALATEA_HOME`. Configuration lives in `config.json` and `tui.json`, optional custom VS Code color themes in `themes/<id>.json`, user instructions in `AGENTS.md`, and workspace notes in `memory/<workspace>/MEMORY.md`. Runtime state uses `host.sock`, `supervisor.lock`, and `supervisor.log`, while `agent/` holds `galatea.sqlite` (Sessions, tasks, managed worktrees, groups and wakes), and `sessions/<id>/` (task outputs, attachments, and saved results).
 
-The default shell runs inside an offline OS sandbox with workspace write access (bubblewrap on Linux and WSL2; `sandbox-exec` on macOS), and network access requires an explicit request. Deny rules apply in every mode: `Ask` prompts for actions outside its defaults, `Auto` runs the classifier and prompts when needed, `Bypass` allows calls within deny rules and tool boundaries, and `Plan` restricts the available tools and blocks edits and network shell calls.
+The default shell runs inside an offline OS sandbox with workspace write access (bubblewrap on Linux and WSL2; `sandbox-exec` on macOS), and network access requires an explicit request. Deny rules apply in every mode. `Default` permits in-scope work. `Plan` is read-only and limits the shell to offline commands. `Bypass` allows calls within deny rules and tool boundaries.
+
+Choose escalation separately in `/config`. For actions outside the default scope, `Auto` consults the classifier and prompts when needed, `Ask` prompts directly, and `Deny` refuses without prompting. `Deny` also disables `ask_user`. Non-interactive turns omit `ask_user` and refuse calls that would require a prompt.
 
 MCP mounts expose external tools under configured server prefixes. The `skill` tool lists available Skills and loads instructions on demand from `skills/<name>/SKILL.md` without granting permissions. Configured lifecycle hooks can review root tool calls, append feedback, or request another turn after a reply.
 

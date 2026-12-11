@@ -1,5 +1,6 @@
 namespace Galatea.Protocol
 
+open Galatea.Core
 open System
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -11,7 +12,8 @@ type Profile =
         provider: string option
         model: string option
         reasoning_effort: string option
-        permission_mode: SessionPermissionMode option
+        permission_mode: PermissionMode option
+        escalation: EscalationPolicy option
         tools: string list option
         raw_prompt: bool option
         system_prompt: string

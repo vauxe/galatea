@@ -34,10 +34,9 @@ module internal Profiles =
             renderFilterHeading
                 { frame with width = width }
                 "Profiles"
-                (if frame.request.IsSome || not frame.state.connected then
-                     None
-                 else
-                     Some($"{local.names.Length} items"))
+                (if frame.request.IsSome then Some "Loading…"
+                 elif not frame.state.connected then None
+                 else Some($"{local.names.Length} items"))
                 (Some(names.Length, local.names.Length))
                 FormField.ProfileFilter
                 "/ filter"
@@ -123,7 +122,7 @@ module internal Profiles =
             | ProfileDetail.New -> "New profile"
             | ProfileDetail.ConfirmDelete _ -> "Delete profile"
             | ProfileDetail.Loading name
-            | ProfileDetail.Edit(name, _) -> name
+            | ProfileDetail.Edit(name, _, _) -> name
 
         let shortcuts bindings =
             match detail with
@@ -165,11 +164,13 @@ module internal ProfileActions =
             []
         | _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | DetailAction.Save, PanelPage.ProfileDetail { mode = ProfileDetail.New } -> saveProfile None panel state
-        | DetailAction.Save, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
-            saveProfile (Some name) panel state
+        | DetailAction.Save,
+          PanelPage.ProfileDetail {
+                                      mode = ProfileDetail.Edit(name, _, _)
+                                  } -> saveProfile (Some name) panel state
         | DetailAction.OpenProfile name, PanelPage.Profiles { names = names } when List.contains name names ->
             PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Loading name))) state
-            |> profile (ProfileRequest.Get(ProfileName.create name))
+            |> requestProfile RequestContext.Default name
         | DetailAction.StartProfileNamed(name, browse), PanelPage.Profiles { names = names } when
             List.contains name names
             ->
@@ -182,14 +183,20 @@ module internal ProfileActions =
             ->
             PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete name))) state,
             []
-        | DetailAction.ConfirmProfileDelete, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
+        | DetailAction.ConfirmProfileDelete,
+          PanelPage.ProfileDetail {
+                                      mode = ProfileDetail.Edit(name, _, _)
+                                  } ->
             PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete name))) state,
             []
         | DetailAction.DeleteProfile,
           PanelPage.ProfileDetail {
                                       mode = ProfileDetail.ConfirmDelete name
                                   } -> profile (ProfileRequest.Delete(ProfileName.create name)) state
-        | DetailAction.StartProfile browse, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
+        | DetailAction.StartProfile browse,
+          PanelPage.ProfileDetail {
+                                      mode = ProfileDetail.Edit(name, _, _)
+                                  } ->
             if browse then
                 PanelPickers.openSetting (FormField.ProfileDirectory name) state
             else

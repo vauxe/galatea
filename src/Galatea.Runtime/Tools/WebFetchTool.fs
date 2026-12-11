@@ -1,5 +1,6 @@
 namespace Galatea.App.Tools
 
+open Galatea.Core
 open System
 open System.IO
 open System.Net
@@ -184,9 +185,9 @@ module internal WebFetchTool =
                 (http :> IDisposable).Dispose()
 
     let private validate raw =
-        match Permissions.tryHttpUri raw with
+        match HttpTarget.tryParse raw with
         | Some uri ->
-            let host = Permissions.urlHost uri
+            let host = HttpTarget.hostName uri
 
             if not (publicHost host) then
                 Error "The requested hostname is local."
@@ -230,21 +231,19 @@ module internal WebFetchTool =
                 && next.IsDefaultPort
 
             let changesAuthority =
-                Permissions.urlHost next <> Permissions.urlHost current
+                HttpTarget.hostName next <> HttpTarget.hostName current
                 || (next.Port <> current.Port && not defaultUpgrade)
 
             let sameDestination =
                 next.AbsolutePath.TrimEnd('/') = current.AbsolutePath.TrimEnd('/')
                 && next.Query = current.Query
 
-            // Auto distinguishes an explicit ask rule from the mode default.
-            let mode =
-                if settings.mode = PermissionMode.Bypass then
-                    PermissionMode.Bypass
-                else
-                    PermissionMode.Auto
-
-            let decide = decision { settings with mode = mode }
+            // Probe with Auto to distinguish explicit ask rules from unruled redirects.
+            let decide =
+                decision
+                    { settings with
+                        escalation = EscalationPolicy.Auto
+                    }
 
             match decide next with
             | Decision.Deny reason -> return! Error reason
@@ -254,7 +253,7 @@ module internal WebFetchTool =
             | Decision.Classify ->
                 if
                     decide current = Decision.Allow
-                    || (settings.mode = PermissionMode.Auto && not sameDestination)
+                    || (settings.escalation = EscalationPolicy.Auto && not sameDestination)
                 then
                     return! Error "The redirect destination requires permission approval."
                 else
@@ -427,7 +426,8 @@ module internal WebFetchTool =
                         """{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":100000}},"required":["url"],"additionalProperties":false}"""
                 }
             source = ToolSource.Local "Galatea"
-            kind = ToolKind.ReadWithoutWorkspace
+            effect = ToolEffect.ControlledNetwork
+            requiresWorkspace = false
             inlineWait = fun _ -> ToolInlineWait.milliseconds (uint32 timeout.TotalMilliseconds)
             target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)
             run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask

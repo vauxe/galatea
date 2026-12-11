@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostUnitTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -65,7 +66,7 @@ let tests =
                                         }
                             })
 
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     let question = f.host.SideQuestion(session.id, "question", CancellationToken.None)
                     do! entered.Task.WaitAsync within
                     f.host.Interrupt session.id
@@ -81,7 +82,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     let call = call "c" "probe" "{}"
                     let time = DateTimeOffset.UtcNow
 
@@ -165,7 +166,7 @@ let tests =
                     use runner =
                         new HostTaskRunner(f.store, { f.config with maxTasks = 1 }, shutdown.Token, owner)
 
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     let time = DateTimeOffset.UtcNow
 
                     let entered =
@@ -264,7 +265,7 @@ let tests =
                             let release = Array.init 3 (fun _ -> signal ())
 
                             let adapter =
-                                { tool "probe" ToolKind.Read TimeSpan.Zero (fun arguments _ ->
+                                { tool "probe" ToolEffect.ReadOnly TimeSpan.Zero (fun arguments _ ->
                                       task {
                                           let index = int arguments
                                           entered[index].SetResult()
@@ -338,7 +339,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     let path = f.store.SessionDirectory session.id
                     Directory.CreateDirectory path |> ignore
 
@@ -385,7 +386,7 @@ let tests =
                     let mutable executions = 0
 
                     let adapter =
-                        tool "run" ToolKind.External Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                        tool "run" ToolEffect.HostOrExternal Timeout.InfiniteTimeSpan (fun _ cancellation ->
                             task {
                                 Interlocked.Increment(&executions) |> ignore
                                 entered.SetResult()
@@ -412,7 +413,7 @@ let tests =
                                         | _ -> ()
                             })
 
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     f.model.Reply(fun _ -> turn "" [ call "c" "run" "{}" ])
                     let receipt = sendWhenIdle f session.id "approve tool"
                     do! settle f
@@ -524,7 +525,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
 
                     f.model.Fail
                         {
@@ -573,7 +574,7 @@ let tests =
 
                             { c with publish = publish })
 
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     let runtime = f.host.Runtime
                     let admission = runtime.Owner.AdmissionWriter
 
@@ -719,7 +720,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     let g = GroupId "sealed"
                     f.host.CreateGroup(g, "before", []) |> Result.defaultWith failtest |> ignore
                     let ready, canceling = signal (), signal ()
@@ -745,14 +746,20 @@ let tests =
                     let shutdown = Task.Run(fun () -> (f.host :> IDisposable).Dispose())
 
                     let rejected () =
-                        let receipt = { id = "late"; digest = "digest" }
+                        let receipt =
+                            {
+                                id = "late"
+                                nonInteractive = false
+                                digest = "digest"
+                            }
+
                         Expect.isError (f.host.Send(s.id, [ Part.Text "late" ], receipt)) "no queue admission"
 
                         Expect.isError
                             (f.host.SendContext(s.id, Source.System "test", [ Part.Text "late" ]))
                             "no context write"
 
-                        Expect.isError (f.host.CreateSession(f.store, settings PermissionMode.Ask)) "no new roots"
+                        Expect.isError (f.host.CreateSession(f.store, askSettings)) "no new roots"
                         Expect.isError (f.host.PostGroupMessage(g, "late", GroupDispatch.NoteOnly)) "no post"
 
                         Expect.throwsT<ObjectDisposedException>
@@ -777,7 +784,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     let ready, callbackEntered, finishModel = signal (), signal (), signal ()
                     use releaseCallback = new ManualResetEventSlim()
 
@@ -830,9 +837,7 @@ let tests =
                         use host =
                             Host.Start(store, config, shutdownDrainWait = TimeSpan.FromMilliseconds 20.)
 
-                        let session =
-                            host.CreateSession(store, settings PermissionMode.Ask)
-                            |> Result.defaultWith failtest
+                        let session = host.CreateSession(store, askSettings) |> Result.defaultWith failtest
 
                         let entered, cancelled, release = signal (), signal (), signal ()
 
@@ -892,7 +897,7 @@ let tests =
                 task {
                     for interrupt in [ false; true ] do
                         use f = fixture id
-                        let session = createdIn f (settings PermissionMode.Ask)
+                        let session = createdIn f askSettings
                         f.model.Reply(fun _ -> turn "permission" [ call "permission" "run" "make" ])
                         send f session.id "run"
                         do! settle f
@@ -923,8 +928,7 @@ let tests =
                         try
                             do! entered.Task.WaitAsync within
 
-                            let other =
-                                Task.Run(fun () -> f.host.CreateSession(f.store, settings PermissionMode.Ask))
+                            let other = Task.Run(fun () -> f.host.CreateSession(f.store, askSettings))
 
                             let! created = other.WaitAsync(TimeSpan.FromSeconds 2.)
                             Expect.isOk created "another Session does not wait for disk I/O"
@@ -974,7 +978,7 @@ let tests =
                     use finishSave = new ManualResetEventSlim()
 
                     let broken =
-                        { tool "broken" ToolKind.Read TimeSpan.Zero (fun _ _ -> failtest "broken tool cannot run") with
+                        { tool "broken" ToolEffect.ReadOnly TimeSpan.Zero (fun _ _ -> failtest "broken tool cannot run") with
                             target =
                                 fun _ _ ->
                                     targetEntered.SetResult()
@@ -995,7 +999,7 @@ let tests =
                                         }
                             })
 
-                    let selected = settings PermissionMode.Ask
+                    let selected = askSettings
 
                     let session =
                         createdIn
@@ -1067,7 +1071,7 @@ let tests =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let shell =
-                        { tool "shell" ToolKind.Shell within (fun _ cancellation ->
+                        { tool "shell" ToolEffect.IsolatedWrite within (fun _ cancellation ->
                               task {
                                   entered.SetResult()
                                   do! release.Task.WaitAsync cancellation
@@ -1082,7 +1086,7 @@ let tests =
                         }
 
                     let follow =
-                        tool "follow" ToolKind.Edit within (fun _ _ ->
+                        tool "follow" ToolEffect.IsolatedWrite within (fun _ _ ->
                             Task.FromResult(Outcome.Returned [ Part.Text "follow finished" ]))
 
                     use f =

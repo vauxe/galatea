@@ -1,5 +1,6 @@
 module Galatea.Agent.TransitionTests
 
+open Galatea.Core
 open System
 open Expecto
 open FsCheck
@@ -81,29 +82,29 @@ let tests =
             testList
                 "properties/unit"
                 [
-                    testCase "only read, agent, and harness tools can share a batch"
+                    testCase "only read-only and controlled-network calls can share a batch"
                     <| fun () ->
                         let calls =
                             [
-                                ToolKind.Read
-                                ToolKind.Agent
-                                ToolKind.Harness
-                                ToolKind.Edit
-                                ToolKind.External
-                                ToolKind.Shell
-                                ToolKind.External
-                                ToolKind.Read
+                                ToolEffect.ReadOnly
+                                ToolEffect.ControlledNetwork
+                                ToolEffect.ReadOnly
+                                ToolEffect.IsolatedWrite
+                                ToolEffect.HostOrExternal
+                                ToolEffect.IsolatedWrite
+                                ToolEffect.HostOrExternal
+                                ToolEffect.ReadOnly
                             ]
 
                         Expect.equal
                             (Loop.toolBatches Loop.isConcurrencySafe calls)
                             [
-                                [ ToolKind.Read; ToolKind.Agent; ToolKind.Harness ], true
-                                [ ToolKind.Edit ], false
-                                [ ToolKind.External ], false
-                                [ ToolKind.Shell ], false
-                                [ ToolKind.External ], false
-                                [ ToolKind.Read ], true
+                                [ ToolEffect.ReadOnly; ToolEffect.ControlledNetwork; ToolEffect.ReadOnly ], true
+                                [ ToolEffect.IsolatedWrite ], false
+                                [ ToolEffect.HostOrExternal ], false
+                                [ ToolEffect.IsolatedWrite ], false
+                                [ ToolEffect.HostOrExternal ], false
+                                [ ToolEffect.ReadOnly ], true
                             ]
                             "safe runs and serial singletons follow the order of the turn"
 

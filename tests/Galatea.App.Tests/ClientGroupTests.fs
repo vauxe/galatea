@@ -1,5 +1,6 @@
 module Galatea.App.ClientGroupTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text
@@ -44,7 +45,7 @@ let private session sid : SessionDetail =
     { QueryResponseFixtures.snapshot sid with
         instance = "host"
         title = Some sid
-        workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+        workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), WorkspaceAccess.ReadWrite)
         binding.provider = Some "openai"
         binding.model = "echo"
         context.window_tokens = 4096L
@@ -193,6 +194,7 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                                 text = "Private unconfirmed text"
                                 attachments = []
                                 admission = MessageAdmission.Default
+                                non_interactive = false
                                 context_only = false
                                 json_schema = None
                             }
@@ -551,7 +553,7 @@ let private unitTests =
                                 "base",
                                 SnapshotWorktreeState.Active,
                                 None,
-                                SnapshotAccess.ReadWrite
+                                WorkspaceAccess.ReadWrite
                             )
                     }
 
@@ -2219,6 +2221,7 @@ let private unitTests =
                         model = Some "echo"
                         reasoning_effort = Some "high"
                         permission_mode = None
+                        escalation = None
                         tools = None
                         raw_prompt = None
                         system_prompt = "Review carefully."

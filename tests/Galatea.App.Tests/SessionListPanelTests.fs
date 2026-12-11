@@ -1,5 +1,6 @@
 module Galatea.App.SessionListPanelTests
 
+open Galatea.Core
 open System
 open System.Text.Json
 open System.Collections.Concurrent
@@ -34,7 +35,7 @@ let private item id (parent: string option) selector activity priority lastActiv
                 "activity", box (activity)
                 "priority", box (priority)
                 "last_activity", box (lastActivity)
-                "workspace", box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                "workspace", box (WorkspaceSnapshot.Dir((absolutePath "/project"), WorkspaceAccess.ReadWrite))
             ]
     )
 
@@ -423,7 +424,9 @@ let private existingTests =
                                         "priority", box (2)
                                         "last_activity", box (3L)
                                         "workspace",
-                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                        box (
+                                            WorkspaceSnapshot.Dir((absolutePath "/project"), WorkspaceAccess.ReadWrite)
+                                        )
                                     ]
                             )
                             TestJson.element (
@@ -438,7 +441,9 @@ let private existingTests =
                                         "priority", box (2)
                                         "last_activity", box (2L)
                                         "workspace",
-                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                        box (
+                                            WorkspaceSnapshot.Dir((absolutePath "/project"), WorkspaceAccess.ReadWrite)
+                                        )
                                     ]
                             )
                             TestJson.element (
@@ -453,7 +458,9 @@ let private existingTests =
                                         "priority", box (2)
                                         "last_activity", box (1L)
                                         "workspace",
-                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                        box (
+                                            WorkspaceSnapshot.Dir((absolutePath "/project"), WorkspaceAccess.ReadWrite)
+                                        )
                                     ]
                             )
                         ]
@@ -503,7 +510,7 @@ let private existingTests =
                                 { row.snapshot with
                                     preview = preview
                                     state = SessionRunState.Waiting
-                                    workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
+                                    workspace = WorkspaceSnapshot.Dir(directory, WorkspaceAccess.ReadWrite)
                                 }
                         }
 
@@ -544,7 +551,7 @@ let private existingTests =
                                             "main",
                                             SnapshotWorktreeState.Active,
                                             Some preview,
-                                            SnapshotAccess.ReadWrite
+                                            WorkspaceAccess.ReadWrite
                                         )
                                 }
                         }
@@ -677,7 +684,7 @@ let private existingTests =
                             snapshot =
                                 { QueryResponseFixtures.snapshot id with
                                     title = Some(String('x', 600) + "needle")
-                                    workspace = WorkspaceSnapshot.Dir(path, SnapshotAccess.ReadWrite)
+                                    workspace = WorkspaceSnapshot.Dir(path, WorkspaceAccess.ReadWrite)
                                 }
                                 |> SessionSummary.ofDetail
                             priority = 1L
@@ -735,7 +742,7 @@ let private existingTests =
                                 { snapshot id SessionRunState.Idle with
                                     todos = Some todos
                                     title = title
-                                    workspace = WorkspaceSnapshot.Dir(String('x', 13000), SnapshotAccess.ReadWrite)
+                                    workspace = WorkspaceSnapshot.Dir(String('x', 13000), WorkspaceAccess.ReadWrite)
                                 }
                                 |> SessionSummary.ofDetail
                             activity = "Idle"
@@ -1219,7 +1226,9 @@ let private existingTests =
                                         "priority", box (2)
                                         "last_activity", box (if id = "first" then 20L else 10L)
                                         "workspace",
-                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                        box (
+                                            WorkspaceSnapshot.Dir((absolutePath "/project"), WorkspaceAccess.ReadWrite)
+                                        )
                                     ]
                             )
                             |> QueryResponseFixtures.entry
@@ -1529,7 +1538,7 @@ let private panelInteractionTests =
                         "base",
                         state,
                         Some "edit",
-                        SnapshotAccess.ReadWrite
+                        WorkspaceAccess.ReadWrite
                     )
 
                 let update (state: ClientSnapshot) status =
@@ -1672,13 +1681,13 @@ let private panelInteractionTests =
                         "base",
                         SnapshotWorktreeState.Sealed,
                         Some "edit",
-                        SnapshotAccess.ReadWrite
+                        WorkspaceAccess.ReadWrite
                     )
 
                 let parent =
                     { root with
                         session = "parent"
-                        workspace = WorkspaceSnapshot.Dir(dir, SnapshotAccess.ReadWrite)
+                        workspace = WorkspaceSnapshot.Dir(dir, WorkspaceAccess.ReadWrite)
                     }
 
                 let sealedState =
@@ -1843,7 +1852,7 @@ let private panelInteractionTests =
                     { row with
                         snapshot =
                             { row.snapshot with
-                                workspace = WorkspaceSnapshot.Dir("/new", SnapshotAccess.ReadWrite)
+                                workspace = WorkspaceSnapshot.Dir("/new", WorkspaceAccess.ReadWrite)
                             }
                     }
 

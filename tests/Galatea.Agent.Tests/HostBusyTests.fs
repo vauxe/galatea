@@ -16,7 +16,7 @@ let tests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     Expect.isFalse (f.host.Busy()) "an empty host is idle"
                     f.model.Block()
                     send f s.id "block a step"
@@ -49,7 +49,7 @@ let tests =
                                         | _ -> ()
                             })
 
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
                     f.host.Runtime.ModelStepped session.id
                     f.host.Runtime.IncrementStopBlocks session.id
                     f.host.Runtime.RecordToolOutcome(session.id, Outcome.Failed "fixture")

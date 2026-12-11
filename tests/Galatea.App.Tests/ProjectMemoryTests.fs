@@ -1,5 +1,6 @@
 module Galatea.App.ProjectMemoryTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -210,7 +211,7 @@ let tests =
                         adapter.target (scope writable data) read |> Result.defaultWith failtest
 
                     Expect.equal target (Target.Path file.Path) "explicit file target"
-                    Expect.equal adapter.kind ToolKind.Edit "every action uses edit permissions"
+                    Expect.equal adapter.effect ToolEffect.IsolatedWrite "every action uses edit permissions"
 
                     for input in
                         [
@@ -238,13 +239,13 @@ let tests =
                         )
                         |> Map.containsKey "memory"
 
-                    Expect.isTrue (available false PermissionMode.Ask writable) "writable root"
+                    Expect.isTrue (available false PermissionMode.Default writable) "writable root"
                     Expect.isFalse (available true PermissionMode.Bypass writable) "child"
                     Expect.isFalse (available false PermissionMode.Plan writable) "Plan"
                     Expect.isFalse (available false PermissionMode.Bypass Workspace.None) "no workspace"
 
                     Expect.isFalse
-                        (available false PermissionMode.Ask (Workspace.Dir(workspace, WorkspaceAccess.ReadOnly)))
+                        (available false PermissionMode.Default (Workspace.Dir(workspace, WorkspaceAccess.ReadOnly)))
                         "read-only"
 
                     let permissions =
@@ -264,44 +265,50 @@ let tests =
                     let subject =
                         {
                             tool = "memory"
-                            kind = adapter.kind
+                            effect = adapter.effect
                             target = target
                         }
 
-                    let decide mode rules =
-                        Permissions.decide mode rules permissions subject
+                    let decide mode policy rules =
+                        Permissions.decide mode policy rules permissions subject
 
                     let allow =
                         Permissions.suggest subject
                         |> Option.defaultWith (fun () -> failtest "path rule")
 
                     Expect.equal
-                        (decide PermissionMode.Ask Permissions.empty)
+                        (decide PermissionMode.Default EscalationPolicy.Ask Permissions.empty)
                         Decision.Ask
                         "protected even under a broad workspace"
 
                     Expect.equal
-                        (decide PermissionMode.Auto Permissions.empty)
+                        (decide PermissionMode.Default EscalationPolicy.Auto Permissions.empty)
                         Decision.Classify
                         "Auto uses the classifier"
 
-                    Expect.equal (decide PermissionMode.Bypass Permissions.empty) Decision.Allow "Bypass permits"
+                    Expect.equal
+                        (decide PermissionMode.Bypass EscalationPolicy.Auto Permissions.empty)
+                        Decision.Allow
+                        "Bypass permits"
 
                     Expect.equal
-                        (decide PermissionMode.Ask { Permissions.empty with allow = allow })
+                        (decide PermissionMode.Default EscalationPolicy.Ask { Permissions.empty with allow = allow })
                         Decision.Allow
                         "explicit allow"
 
                     assertDenied (
                         decide
                             PermissionMode.Bypass
+                            EscalationPolicy.Auto
                             { Permissions.empty with
                                 deny = allow
                                 allow = allow
                             }
                     )
 
-                    assertDenied (decide PermissionMode.Plan { Permissions.empty with allow = allow }))
+                    assertDenied (
+                        decide PermissionMode.Plan EscalationPolicy.Auto { Permissions.empty with allow = allow }
+                    ))
 
             testFile
                 "managed writers share repository memory and borrowed reviews keep the checkout key"
@@ -332,7 +339,7 @@ let tests =
                     Expect.equal (checkoutMemory.Write "review marker") (Ok()) "seed checkout memory"
 
                     let prefix workspace tools =
-                        InstructionKey.create (settings workspace PermissionMode.Ask) tools
+                        InstructionKey.create (settings workspace PermissionMode.Default) tools
                         |> AgentInstructions.buildKey data
 
                     let writer = prefix owned (set [ "memory" ])
@@ -405,10 +412,15 @@ let tests =
                                 Expect.isTrue settled "the host reaches a stable state"
                             }
 
-                        let start mode arguments =
+                        let start policy arguments =
                             task {
                                 let session =
-                                    host.CreateSession(store, settings workspace mode)
+                                    host.CreateSession(
+                                        store,
+                                        { settings workspace PermissionMode.Default with
+                                            escalation = policy
+                                        }
+                                    )
                                     |> Result.defaultWith failtest
 
                                 let call =
@@ -432,11 +444,11 @@ let tests =
                         let subject =
                             {
                                 tool = "memory"
-                                kind = ToolKind.Edit
+                                effect = ToolEffect.IsolatedWrite
                                 target = Target.Path file.Path
                             }
 
-                        let! write = start PermissionMode.Ask """{"action":"write","content":"record"}"""
+                        let! write = start EscalationPolicy.Ask """{"action":"write","content":"record"}"""
 
                         Expect.equal
                             write.state
@@ -460,7 +472,7 @@ let tests =
                         do! finish ()
                         Expect.equal (file.Read()) (Ok(Some "record")) "approved write runs"
 
-                        let! read = start PermissionMode.Ask """{"action":"read"}"""
+                        let! read = start EscalationPolicy.Ask """{"action":"read"}"""
 
                         Expect.equal
                             read.state
@@ -472,7 +484,7 @@ let tests =
                                 deny = rules.allow
                             }
 
-                        let! denied = start PermissionMode.Ask """{"action":"clear"}"""
+                        let! denied = start EscalationPolicy.Ask """{"action":"clear"}"""
 
                         match denied.state with
                         | TaskState.Done(Outcome.Denied _) -> ()
@@ -480,7 +492,7 @@ let tests =
 
                         Expect.equal (file.Read()) (Ok(Some "record")) "denial leaves memory intact"
                         rules <- Permissions.empty
-                        let! cleared = start PermissionMode.Auto """{"action":"clear"}"""
+                        let! cleared = start EscalationPolicy.Auto """{"action":"clear"}"""
                         Expect.equal (List.ofSeq classified) [ subject ] "Auto classifier sees the explicit edit path"
 
                         Expect.equal

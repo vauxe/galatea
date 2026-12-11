@@ -428,56 +428,6 @@ module internal Maintenance =
             || candidate[prefix.Length] = '/'
             || candidate[prefix.Length] = '*')
 
-    let private isLeadingTokenBoundary (c: char) =
-        match c with
-        | ' '
-        | '\t'
-        | '\n'
-        | '\r'
-        | '\''
-        | '"'
-        | '='
-        | ':'
-        | '('
-        | ';'
-        | '&'
-        | '|' -> true
-        | _ -> false
-
-    let private isTrailingTokenBoundary (c: char) =
-        match c with
-        | '/'
-        | ' '
-        | '\t'
-        | '\n'
-        | '\r'
-        | '\''
-        | '"'
-        | ';'
-        | '&'
-        | '|'
-        | ')'
-        | '*'
-        | ':' -> true
-        | _ -> false
-
-    let private containsBoundedPath (needle: string) (text: string) =
-        let mutable index = text.IndexOf(needle, 0, StringComparison.Ordinal)
-        let mutable found = false
-
-        while index >= 0 && not found do
-            let after = index + needle.Length
-
-            let leadingOk = index = 0 || isLeadingTokenBoundary text[index - 1]
-            let trailingOk = after = text.Length || isTrailingTokenBoundary text[after]
-
-            if leadingOk && trailingOk then
-                found <- true
-            else
-                index <- text.IndexOf(needle, index + 1, StringComparison.Ordinal)
-
-        found
-
     let private ruleReferencesOldDirectory
         (oldCandidates: string list)
         (tildeCandidates: string list)
@@ -490,8 +440,7 @@ module internal Maintenance =
                 let absolute = pattern.Substring 1
                 oldCandidates |> List.exists (fun prefix -> matchesPathPrefix prefix absolute)
             else
-                (oldCandidates @ tildeCandidates)
-                |> List.exists (fun needle -> containsBoundedPath needle pattern)
+                tildeCandidates |> List.exists (fun prefix -> matchesPathPrefix prefix pattern)
 
     let private findPermissionReminders (directory: string) (cwd: string) (oldDirectory: string) (resolvedOld: string) =
         let configPath = Config.configurationPath directory

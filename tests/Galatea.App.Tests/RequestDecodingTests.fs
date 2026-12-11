@@ -1,5 +1,6 @@
 module Galatea.App.RequestDecodingTests
 
+open Galatea.Core
 open Galatea.App.Common
 open System
 open System.IO
@@ -18,6 +19,7 @@ let private message target extra : Request =
             text = "hello"
             attachments = [ "a.txt" ]
             admission = MessageAdmission.Default
+            non_interactive = false
             context_only = false
             json_schema = None
         }
@@ -36,6 +38,7 @@ let private binding model effort workdir tools : Request =
                 workdir = Option.map AbsolutePath.create workdir
                 tools = tools
                 permission_mode = None
+                escalation = None
                 extra_dirs = None
             }
         )
@@ -151,7 +154,7 @@ let private requests: (string * Request) list =
             ControlRequest.Bind(
                 "s",
                 { BindingRequest.empty with
-                    permission_mode = Some SessionPermissionMode.Plan
+                    permission_mode = Some PermissionMode.Plan
                 }
             )
         )
@@ -236,20 +239,24 @@ let tests =
                     | Ok decoded -> Expect.equal decoded request name
                     | Error found -> failtestf "%s: %O" name found
 
-            testCase "message JSON schema preserves v7 bytes on omission and round-trips when supplied"
+            testCase "message JSON schema preserves v8 bytes on omission and round-trips when supplied"
             <| fun () ->
                 let absent = message (MessageTarget.Session "s") id
 
                 let frozen =
-                    """{"v":7,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":["a.txt"],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
+                    """{"v":8,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":["a.txt"],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
 
                 Expect.equal (ClientProtocol.encode absent) frozen "existing request bytes"
-                Expect.equal (Protocol.decode 4096 frozen) (Ok absent) "old request still decodes"
+                Expect.equal (Protocol.decode 4096 frozen) (Ok absent) "non_interactive defaults to false"
 
                 let schema = """ {"type":"object"} """
 
                 let request =
-                    message (MessageTarget.Session "s") (fun m -> { m with json_schema = Some schema })
+                    message (MessageTarget.Session "s") (fun m ->
+                        { m with
+                            json_schema = Some schema
+                            non_interactive = true
+                        })
 
                 let encoded = ClientProtocol.encode request
                 use frame = JsonDocument.Parse encoded

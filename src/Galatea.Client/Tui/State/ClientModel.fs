@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open Galatea.App.Common
 open System
 open System.Collections.Immutable
@@ -518,9 +519,11 @@ type RequestContext =
     | ConversationHistory of reveal: HistoryTarget option * pages: ConversationPage list
     | GroupCandidates of append: bool
     | GroupProfile of draft: int
+    | StartProfile of workdir: string
+    | SelectProfile
     | GroupAnswer of groupId: string
     | SetupBind
-    | AddDirectory of ExtraDirDto
+    | AddDirectory of ExtraDir
     | SettingsRead
     | CapabilitySearch of followUp: string option
     | DetailSettingsSave of DetailSaveDestination
@@ -634,13 +637,15 @@ type DraftSetup =
     {
         title: string option
         worktree: bool option
-        extraDirs: ExtraDirDto list option
+        extraDirs: ExtraDir list option
         profile: string option
-        profilePermissionMode: SessionPermissionMode option
+        profilePermissionMode: PermissionMode option
+        profileEscalation: EscalationPolicy option
         rawPrompt: bool option
         instructions: string option
         tools: string list option
-        permissionMode: SessionPermissionMode option
+        permissionMode: PermissionMode option
+        escalation: EscalationPolicy option
     }
 
 module DraftSetup =
@@ -651,10 +656,19 @@ module DraftSetup =
             extraDirs = None
             profile = None
             profilePermissionMode = None
+            profileEscalation = None
             rawPrompt = None
             instructions = None
             tools = None
             permissionMode = None
+            escalation = None
+        }
+
+    let withProfile name mode policy (setup: DraftSetup) =
+        { setup with
+            profile = name
+            profilePermissionMode = mode
+            profileEscalation = policy
         }
 
 type DraftConversation =
@@ -835,7 +849,6 @@ module ConversationTimeline =
 type ConversationState =
     {
         binding: Conversation
-        previousPermissionMode: SessionPermissionMode option
         gitBranchCache: GitBranchCache option
         gitBranchRequest: GitBranchRequest option
         timeline: ConversationTimeline
@@ -1718,7 +1731,7 @@ type ClientEvent =
     | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
     | ExternalEditFinished of ExternalEditTarget * baseVersion: int64 * Result<string, string>
     | ProjectMemoryEditFinished of target: string * Result<string, string>
-    | ExtraDirectoryResolved of id: string * Result<ExtraDirDto, string>
+    | ExtraDirectoryResolved of id: string * Result<ExtraDir, string>
     | AttachmentRead of id: string * Result<PendingAttachment option, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
@@ -1742,7 +1755,7 @@ type ClientEffect =
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
     | OpenExternalEditor of ExternalEditTarget * baseVersion: int64 * initialText: string * extension: string
     | EditProjectMemory of target: string * workspace: ProjectMemoryWorkspace
-    | ResolveExtraDirectory of id: string * workdir: string * path: string * WorkspaceAccessDto
+    | ResolveExtraDirectory of id: string * workdir: string * path: string * WorkspaceAccess
     | ReadAttachment of id: string
     | ReleaseAttachments of paths: string list
     | RunShell of target: string * id: string * directory: string * command: string * share: bool

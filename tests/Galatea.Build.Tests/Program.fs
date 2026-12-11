@@ -14,10 +14,31 @@ let private projectDependencies =
         let project name =
             Path.Combine(source, $"Galatea.{name}", $"Galatea.{name}.fsproj")
 
+        let core = XDocument.Load(project "Core")
+
+        Expect.equal
+            (core.Descendants(XName.Get "IsAotCompatible") |> Seq.map _.Value |> Seq.toList)
+            [ "true" ]
+            "Core must be AOT compatible"
+
+        Expect.isEmpty (core.Descendants(XName.Get "PackageReference")) "Core must stay package-free"
+
+        for path in Directory.EnumerateFiles(source, "*.fsproj", SearchOption.AllDirectories) do
+            if path <> project "Core" then
+                for item in XDocument.Load(path).Descendants(XName.Get "Compile") do
+                    match item.Attribute(XName.Get "Include") |> Option.ofObj with
+                    | Some includePath ->
+                        Expect.notEqual
+                            (Path.GetFileName(includePath.Value.Replace('\\', '/')))
+                            "CoreValues.fs"
+                            $"Use a project reference to Core in {path}"
+                    | None -> ()
+
         for name, dependencies in
             [
-                "Agent", []
-                "Protocol", []
+                "Core", []
+                "Agent", [ "Core" ]
+                "Protocol", [ "Core" ]
                 "Client", [ "Protocol" ]
                 "Runtime", [ "Agent"; "Protocol" ]
                 "App", [ "Agent"; "Protocol"; "Client"; "Runtime" ]

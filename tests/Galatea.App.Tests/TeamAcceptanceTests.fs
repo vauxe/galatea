@@ -1,5 +1,6 @@
 module Galatea.App.TeamAcceptanceTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -111,6 +112,7 @@ let private withTeamAsync respond body =
                     extraDirs = []
                     tools = service.RootToolNames
                     mode = PermissionMode.Bypass
+                    escalation = EscalationPolicy.Auto
                 }
 
             let root = service.Host.CreateSession(service.Store, settings) |> ok
@@ -1024,7 +1026,8 @@ let private restored =
                             workspace = Workspace.Worktree(refs.Head, WorkspaceAccess.ReadWrite)
                             extraDirs = []
                             tools = Set.empty
-                            mode = PermissionMode.Ask
+                            mode = PermissionMode.Default
+                            escalation = EscalationPolicy.Ask
                         }
 
                     store.CreateSession(
@@ -1223,10 +1226,10 @@ let private peerFiles =
                     |> ok
 
                 let writer =
-                    create (Workspace.Worktree(writerTree, WorkspaceAccess.ReadWrite)) PermissionMode.Ask
+                    create (Workspace.Worktree(writerTree, WorkspaceAccess.ReadWrite)) PermissionMode.Default
 
                 let source =
-                    create (Workspace.Worktree(reviewTree, WorkspaceAccess.ReadWrite)) PermissionMode.Ask
+                    create (Workspace.Worktree(reviewTree, WorkspaceAccess.ReadWrite)) PermissionMode.Default
 
                 let blind =
                     create (Workspace.Worktree(reviewTree, WorkspaceAccess.ReadOnly)) PermissionMode.Bypass
@@ -1237,12 +1240,12 @@ let private peerFiles =
                     Directory.CreateDirectory(Path.Combine(repo, "peer-directory")).FullName
 
                 let peer =
-                    create (Workspace.Dir(peerDirectory, WorkspaceAccess.ReadWrite)) PermissionMode.Ask
+                    create (Workspace.Dir(peerDirectory, WorkspaceAccess.ReadWrite)) PermissionMode.Default
 
                 let other =
                     create
                         (Workspace.Dir(Directory.CreateDirectory(repo + "-foreign").FullName, WorkspaceAccess.ReadOnly))
-                        PermissionMode.Ask
+                        PermissionMode.Default
 
                 Galatea.GitFixture.run other.settings.directory.Value [ "init"; "-q" ]
 

@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -88,7 +89,7 @@ module internal LocalPaths =
                 Error "Choose an extra directory below the filesystem root."
             elif Directory.Exists path then
                 AbsolutePath.tryCreate path
-                |> Result.map (fun path -> { path = path; access = access })
+                |> Result.map (fun path -> ({ path = path.value; access = access }: ExtraDir))
             else
                 Error $"Extra directory does not exist · {path}")
 

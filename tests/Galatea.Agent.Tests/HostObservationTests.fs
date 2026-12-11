@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostObservationTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -34,7 +35,7 @@ let observationTests =
             testCase "oversized first user parts are returned verbatim and read again on demand"
             <| fun () ->
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 let now = DateTimeOffset.UtcNow
                 let parts = [ Part.Text(String('界', 600)); Part.Text(String('a', 600)) ]
                 let input = f.store.Append(s.id, MessageBody.Input(Source.User, parts), now).message
@@ -72,7 +73,7 @@ let observationTests =
                                             "live prefix"
                                 })
 
-                        let s = createdIn f (settings PermissionMode.Ask)
+                        let s = createdIn f askSettings
 
                         let head =
                             f.store.Append(s.id, MessageBody.Notice "committed", DateTimeOffset.UtcNow).message.id
@@ -120,7 +121,7 @@ let observationTests =
             testCase "same-head observation uses cached queued input for tokens and the preview"
             <| fun () ->
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 let now = DateTimeOffset.UtcNow
                 let head = f.store.Append(s.id, MessageBody.Notice "committed", now).message
                 let parts = [ Part.Text "queued input" ]
@@ -146,7 +147,7 @@ let observationTests =
             testCase "same-head task observation and appends only decode new messages"
             <| fun () ->
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 let issued = call "inspect" "probe" "{}"
                 let now = DateTimeOffset.UtcNow
 
@@ -205,7 +206,7 @@ let observationTests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     let now = DateTimeOffset.UtcNow
 
                     let input text =
@@ -268,7 +269,7 @@ let observationTests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let root = createdIn f (settings PermissionMode.Ask)
+                    let root = createdIn f askSettings
                     let now = DateTimeOffset.UtcNow
                     let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
 
@@ -317,7 +318,8 @@ let observationTests =
                     let mutable prefix = String.replicate 500 "instruction "
 
                     let mutable tools =
-                        ToolSnapshot.defaults [ tool "probe" ToolKind.Read TimeSpan.Zero (fun _ _ -> returned "") ]
+                        ToolSnapshot.defaults
+                            [ tool "probe" ToolEffect.ReadOnly TimeSpan.Zero (fun _ _ -> returned "") ]
 
                     use f =
                         fixture (fun c ->
@@ -331,7 +333,7 @@ let observationTests =
 
                     let s =
                         f.host.CreateRootFork(
-                            { settings PermissionMode.Ask with
+                            { askSettings with
                                 instructions = Some "session prefix"
                                 tools = Set.singleton "probe"
                             },
@@ -394,6 +396,10 @@ let observationTests =
 
                     do! drained
 
+                    Expect.isFalse
+                        (f.host.PreviewRequest s.id).Value.anchored
+                        "changed schema invalidates reported usage"
+
                     Expect.isGreaterThan
                         (expectObservation f s.id "reloaded tools while the fixed prefix dominates")
                         beforeReload
@@ -430,10 +436,7 @@ let observationTests =
                 task {
                     use f = fixture id
 
-                    let settings =
-                        { settings PermissionMode.Ask with
-                            tools = Set.empty
-                        }
+                    let settings = { askSettings with tools = Set.empty }
 
                     let create () =
                         let session = createdIn f settings

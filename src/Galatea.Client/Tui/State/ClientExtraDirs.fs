@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.IO
 open Galatea.Protocol
@@ -26,7 +27,7 @@ module internal ClientExtraDirs =
         else
             match detail.workspace with
             | WorkspaceSnapshot.None -> Some "Extra directories require a working directory."
-            | WorkspaceSnapshot.Worktree(_, _, _, _, _, _, SnapshotAccess.ReadOnly) ->
+            | WorkspaceSnapshot.Worktree(_, _, _, _, _, _, WorkspaceAccess.ReadOnly) ->
                 Some "Blind review Sessions cannot mount extra directories."
             | _ -> None
 
@@ -68,16 +69,16 @@ module internal ClientExtraDirs =
         },
         []
 
-    let private describe (directory: ExtraDirDto) =
+    let private describe (directory: ExtraDir) =
         let path = directory.path
 
         let access =
-            if directory.access = SnapshotAccess.ReadOnly then
+            if directory.access = WorkspaceAccess.ReadOnly then
                 "read-only"
             else
                 "read-write"
 
-        $"{path.value} ({access})"
+        $"{path} ({access})"
 
     let private confirmed target directory (state: ClientSnapshot) =
         if state.active = ActiveSurface.Session target then
@@ -105,11 +106,11 @@ module internal ClientExtraDirs =
             else
                 next, []
 
-    let private append (primary: string option) (directories: ExtraDirDto list) directory =
+    let private append (primary: string option) (directories: ExtraDir list) (directory: ExtraDir) =
         let path = directory.path
 
-        if primary |> Option.exists (Path.TrimEndingDirectorySeparator >> (=) path.value) then
-            Error $"{path.value} is the working directory."
+        if primary |> Option.exists (Path.TrimEndingDirectorySeparator >> (=) path) then
+            Error $"{path} is the working directory."
         else
             match directories |> List.tryFind (fun existing -> existing.path = directory.path) with
             | Some existing -> Error("Extra directory already added · " + describe existing)
@@ -152,9 +153,9 @@ module internal ClientExtraDirs =
 
                 let access =
                     if readOnly then
-                        SnapshotAccess.ReadOnly
+                        WorkspaceAccess.ReadOnly
                     else
-                        SnapshotAccess.ReadWrite
+                        WorkspaceAccess.ReadWrite
 
                 next
                 |> withInteraction (fun interaction ->

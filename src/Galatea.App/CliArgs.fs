@@ -1,5 +1,6 @@
 namespace Galatea.App
 
+open Galatea.Core
 open System
 open System.Globalization
 open System.IO
@@ -58,7 +59,7 @@ type internal CliInvocation =
     | Usage
     | Open of SessionSetup
     | Setup
-    | Attach of SessionSelection
+    | Attach of SessionSelection * BindingRequest
     | Print of PrintOptions
     | Auth of action: AuthAction * path: string option
     | Backup of destination: string
@@ -217,9 +218,9 @@ module internal CliArgs =
         | "--add-dir-ro" ->
             let access =
                 if option = "--add-dir" then
-                    WorkspaceAccessDto.ReadWrite
+                    WorkspaceAccess.ReadWrite
                 else
-                    WorkspaceAccessDto.ReadOnly
+                    WorkspaceAccess.ReadOnly
 
             optionValue (fun text ->
                 result {
@@ -241,15 +242,14 @@ module internal CliArgs =
                     do!
                         check
                             (extraDirs
-                             |> List.forall (fun { path = other } ->
-                                 not (HostFilePath.samePath path.value other.value)))
+                             |> List.forall (fun { path = other } -> not (HostFilePath.samePath path.value other)))
                             $"Extra directory '{path.value}' duplicates another extra directory."
 
                     return
                         { parsed with
                             creation =
                                 { parsed.creation with
-                                    extra_dirs = Some({ path = path; access = access } :: extraDirs)
+                                    extra_dirs = Some({ path = path.value; access = access } :: extraDirs)
                                 }
                         }
                 })
@@ -288,10 +288,21 @@ module internal CliArgs =
                     { parsed with
                         binding = { parsed.binding with tools = tools }
                     }))
+        | "--escalation" ->
+            optionValue (fun text ->
+                EscalationPolicy.tryOfKey text
+                |> ofOption "--escalation must be auto, ask, or deny."
+                |> Result.map (fun policy ->
+                    { parsed with
+                        binding =
+                            { parsed.binding with
+                                escalation = Some policy
+                            }
+                    }))
         | "--permission-mode" ->
             optionValue (fun text ->
-                SessionPermissionMode.tryOfKey text
-                |> ofOption "--permission-mode must be auto, ask, plan, or bypass."
+                PermissionMode.tryOfKey text
+                |> ofOption "--permission-mode must be plan, default, or bypass."
                 |> Result.map (fun mode ->
                     { parsed with
                         binding =
@@ -460,13 +471,19 @@ module internal CliArgs =
                 )
                 |> Result.map ignore
 
+            let printOverrides =
+                { parsed.binding with
+                    permission_mode = None
+                    escalation = None
+                }
+
             do!
                 check
                     (headless
                      || (parsed.prompt.IsNone
                          && parsed.budget.IsNone
                          && not creationOptions
-                         && parsed.binding = BindingRequest.empty))
+                         && printOverrides = BindingRequest.empty))
                     "A prompt and execution overrides require --print."
 
             do!
@@ -486,7 +503,7 @@ module internal CliArgs =
                 not reusing
                 && not worktree
                 && (extraDirs
-                    |> List.exists (fun { path = path } -> HostFilePath.samePath workdir.value path.value))
+                    |> List.exists (fun { path = path } -> HostFilePath.samePath workdir.value path))
             then
                 return! Error $"An extra directory duplicates the working directory '{workdir.value}'."
 
@@ -538,17 +555,22 @@ module internal CliArgs =
             elif selection = SessionSelection.New then
                 do!
                     check
-                        (worktree || creation.extra_dirs.IsSome || creation.title.IsSome)
+                        (worktree
+                         || creation.extra_dirs.IsSome
+                         || creation.title.IsSome
+                         || parsed.binding <> BindingRequest.empty)
                         "Specify --print, --continue, --resume, --worktree, --name, or an extra directory."
 
                 let setup =
                     { creation with
+                        permission_mode = parsed.binding.permission_mode
+                        escalation = parsed.binding.escalation
                         workdir = if worktree then Some workdir else None
                     }
 
                 return CliInvocation.Open setup
             else
-                return CliInvocation.Attach selection
+                return CliInvocation.Attach(selection, parsed.binding)
         }
 
     let private auth action path =
@@ -580,9 +602,9 @@ module internal CliArgs =
         | "setup" :: _ -> Error "Usage: galatea setup"
         | [ "auth"; action ] -> auth action None
         | [ "auth"; action; path ] -> auth action (Some path)
-        | [ "attach" ] -> Ok(CliInvocation.Attach SessionSelection.New)
+        | [ "attach" ] -> Ok(CliInvocation.Attach(SessionSelection.New, BindingRequest.empty))
         | [ "attach"; selector ] when not (isOption selector) ->
-            Ok(CliInvocation.Attach(SessionSelection.Resume selector))
+            Ok(CliInvocation.Attach(SessionSelection.Resume selector, BindingRequest.empty))
         | "attach" :: _ -> Error "Usage: galatea attach [session]"
         | [ "backup"; destination ] when not (isOption destination) -> Ok(CliInvocation.Backup destination)
         | "backup" :: _ -> Error "Usage: galatea backup <destination>"

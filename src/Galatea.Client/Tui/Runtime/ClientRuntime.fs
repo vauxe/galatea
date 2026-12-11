@@ -144,6 +144,8 @@ module internal ClientRuntime =
                         title = setup.title
                         worktree = setup.worktree
                         extraDirs = setup.extra_dirs
+                        permissionMode = setup.permission_mode
+                        escalation = setup.escalation
                     }
 
                 ClientConversations.change selector (ConversationState.setup draft) initial

@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostLifecycleTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -62,11 +63,231 @@ let inlineDeadlineTest =
 
 let lifecycleRegressions =
     [
+        testCaseTask "Deny and non-interactive turns hide ask_user and resolve every prompt without suspension"
+        <| fun () ->
+            task {
+                for policy, nonInteractive, verdict in
+                    [
+                        EscalationPolicy.Deny, false, None
+                        EscalationPolicy.Ask, true, None
+                        EscalationPolicy.Auto, true, Some(Ok Verdict.Allow)
+                        EscalationPolicy.Auto, true, Some(Ok Verdict.Block)
+                        EscalationPolicy.Auto, true, Some(Error "failure")
+                        EscalationPolicy.Auto, true, None
+                    ] do
+                    let mutable classified = false
+
+                    let classify (_: ClassifyRequest) (cancellation: CancellationToken) =
+                        task {
+                            classified <- true
+
+                            match verdict with
+                            | Some result -> return result |> Result.map (fun value -> value, Usage.zero)
+                            | None ->
+                                do! Task.Delay(1000, cancellation)
+                                return Ok(Verdict.Allow, Usage.zero)
+                        }
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                classifier = Some classify
+                                classifierTimeout = TimeSpan.FromMilliseconds 50.
+                            })
+
+                    let session =
+                        createdIn
+                            f
+                            { settings PermissionMode.Default with
+                                escalation = policy
+                            }
+
+                    f.model.Reply(fun request ->
+                        Expect.isFalse
+                            (request.tools |> List.exists (fun tool -> tool.name = "ask_user"))
+                            "hidden schema"
+
+                        turn "" [ call "a" "ask_user" """{"question":"Continue?"}"""; call "b" "run" "make" ])
+
+                    f.model.Reply(fun _ -> turn "finished" [])
+
+                    f.host.SendWhenIdle(
+                        session.id,
+                        Source.User,
+                        [ Part.Text "go" ],
+                        {
+                            id = "id"
+                            digest = "digest"
+                            nonInteractive = nonInteractive
+                        },
+                        None,
+                        None
+                    )
+                    |> Result.defaultWith failtest
+                    |> ignore
+
+                    do! settle f
+                    Expect.equal classified (policy = EscalationPolicy.Auto) "only Auto consults the classifier"
+                    Expect.equal f.model.Requests.Length 2 "normal completion without an approval"
+                    let records = f.store.Tasks session.id
+                    Expect.hasLength records 2 "both calls settled"
+
+                    for record in records do
+                        match record.name, record.state with
+                        | "run", TaskState.Done(Outcome.Returned _) when verdict = Some(Ok Verdict.Allow) -> ()
+                        | "run", TaskState.Done(Outcome.Denied _) when verdict = Some(Ok Verdict.Allow) ->
+                            failtest "An Auto allow must still run in print mode"
+                        | _, TaskState.Done(Outcome.Denied reason) ->
+                            if nonInteractive then
+                                Expect.stringContains reason "Non-interactive" "explains refusal"
+                        | _ -> failtestf "Unexpected result for %s: %O" record.name record.state
+            }
+
+        testCaseTask "shell classification receives the effect of each requested scope"
+        <| fun () ->
+            task {
+                let reviewed = System.Collections.Concurrent.ConcurrentQueue<Target * ToolEffect>()
+
+                let shell =
+                    { tool "shell" ToolEffect.IsolatedWrite within (fun _ _ -> returned "ok") with
+                        target =
+                            fun _ arguments ->
+                                Ok(
+                                    Target.Scope(
+                                        if arguments = "network" then
+                                            CommandScope.NetworkSandbox
+                                        else
+                                            CommandScope.Unsandboxed
+                                    )
+                                )
+                    }
+
+                use f =
+                    fixture (fun c ->
+                        { c with
+                            toolSnapshot = fun () -> ToolSnapshot.defaults [ shell ]
+                            classifier =
+                                Some(fun request _ ->
+                                    reviewed.Enqueue(request.subject.target, request.subject.effect)
+                                    Task.FromResult(Ok(Verdict.Allow, Usage.zero)))
+                        })
+
+                let s =
+                    createdIn
+                        f
+                        { settings PermissionMode.Default with
+                            tools = Set.singleton "shell"
+                        }
+
+                f.model.Reply(fun _ -> turn "" [ call "network" "shell" "network"; call "host" "shell" "host" ])
+                f.model.Reply(fun _ -> turn "done" [])
+                send f s.id "run"
+                do! settle f
+
+                Expect.sequenceEqual
+                    reviewed
+                    [
+                        Target.Scope CommandScope.NetworkSandbox, ToolEffect.ControlledNetwork
+                        Target.Scope CommandScope.Unsandboxed, ToolEffect.HostOrExternal
+                    ]
+                    "the classifier sees the actual command boundaries"
+            }
+
+        testCaseTask "queued non-interactive input suppresses prompts until the next turn"
+        <| fun () ->
+            task {
+                use f = fixture id
+                let s = createdIn f askSettings
+                f.model.Reply(fun _ -> turn "" [ call "outside" "run" "make" ])
+                f.model.Reply(fun _ -> turn "finished" [])
+
+                let client =
+                    {
+                        id = "queued"
+                        digest = "queued"
+                        nonInteractive = true
+                    }
+
+                f.host.Send(s.id, [ Part.Text "queued" ], client)
+                |> Result.defaultWith failtest
+                |> ignore
+
+                do! settle f
+
+                match outcomeOf f s "outside" with
+                | Outcome.Denied reason -> Expect.stringContains reason "Non-interactive" "no suspension"
+                | other -> failtestf "Expected refusal, got %O" other
+
+                Expect.hasLength f.model.Requests 2 "the model received its refusal"
+
+                for request in f.model.Requests do
+                    Expect.isFalse
+                        (request.tools |> List.exists (fun tool -> tool.name = "ask_user"))
+                        "no prompt schema"
+
+                f.model.Reply(fun _ -> turn "interactive" [])
+                send f s.id "ordinary input"
+                do! settle f
+
+                Expect.exists
+                    (List.last f.model.Requests).tools
+                    (fun tool -> tool.name = "ask_user")
+                    "ordinary tools restored"
+            }
+
+        testCaseTask "entering Deny requires stopping both running and waiting turns"
+        <| fun () ->
+            task {
+                use f = fixture id
+                let session = createdIn f askSettings
+                let entered = signal ()
+
+                f.model.ReplyAsync(fun _ token ->
+                    task {
+                        entered.SetResult()
+                        do! f.release.Task.WaitAsync token
+                        return turn "" [ call "outside" "run" "make" ]
+                    })
+
+                let bind () =
+                    f.host.Bind(
+                        session.id,
+                        fun settings ->
+                            Ok
+                                { settings with
+                                    escalation = EscalationPolicy.Deny
+                                }
+                    )
+
+                let refused = Error "Stop the current turn before switching escalation to Deny."
+                send f session.id "start"
+
+                try
+                    do! entered.Task.WaitAsync within
+                    Expect.equal (bind ()) refused "model step"
+                finally
+                    f.release.TrySetResult() |> ignore
+
+                do! settle f
+                let prompt = f.events |> Seq.choose permissionPrompt |> Seq.exactlyOne
+                Expect.equal (bind ()) refused "permission prompt"
+
+                Expect.equal
+                    (f.store.RequireSession session.id).settings.escalation
+                    EscalationPolicy.Ask
+                    "binding intact"
+
+                f.model.Reply(fun _ -> turn "finished" [])
+                Expect.isOk (f.host.Answer(prompt.id, false)) "resolve the prompt"
+                do! settle f
+                Expect.isOk (bind ()) "idle Session can enter Deny"
+            }
+
         testCaseTask "isolated admission validates a response schema before committing the binding and input"
         <| fun () ->
             task {
                 use f = fixture id
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
                 let next = { session.settings with model = "next" }
 
                 let sendStructured schema =
@@ -74,7 +295,11 @@ let lifecycleRegressions =
                         session.id,
                         Source.User,
                         [ Part.Text "Question" ],
-                        { id = "structured"; digest = schema },
+                        {
+                            id = "structured"
+                            nonInteractive = false
+                            digest = schema
+                        },
                         Some(fun _ -> Ok next),
                         Some 1_000L,
                         responseSchema = schema
@@ -108,7 +333,7 @@ let lifecycleRegressions =
                 use f =
                     fixture (fun config ->
                         let probe =
-                            tool "probe" ToolKind.Read within (fun _ token ->
+                            tool "probe" ToolEffect.ReadOnly within (fun _ token ->
                                 task {
                                     toolEntered.SetResult()
                                     do! releaseTool.Task.WaitAsync token
@@ -137,7 +362,7 @@ let lifecycleRegressions =
                                     }
                         })
 
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
 
                 let later = MessageBody.Input(Source.User, [ Part.Text "queued during tool" ])
                 let duringHook = MessageBody.Input(Source.User, [ Part.Text "queued during hook" ])
@@ -266,7 +491,7 @@ let lifecycleRegressions =
                                     }
                         })
 
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
 
                 for n in 1..9 do
                     f.model.Reply(fun _ -> turn (string n) [])
@@ -297,7 +522,7 @@ let lifecycleRegressions =
             task {
                 for waiting in [ false; true ] do
                     use f = fixture id
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
 
                     let holdNext =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -373,7 +598,7 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
 
                 let entered =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -417,7 +642,7 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "starting" [ call "background" "slow" "{}" ])
 
                 f.model.Reply(fun request ->
@@ -462,14 +687,18 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
 
                 let accept (host: Host) =
                     host.SendWhenIdle(
                         session.id,
                         Source.User,
                         [ Part.Text "persistent prompt" ],
-                        { id = "print"; digest = "digest" },
+                        {
+                            id = "print"
+                            nonInteractive = true
+                            digest = "digest"
+                        },
                         None,
                         (None: int64 option)
                     )
@@ -492,14 +721,35 @@ let lifecycleRegressions =
                 use reopened = Store.Open f.directory
                 use restarted = HostTestSupport.recoverHost (reopened, f.config)
                 Expect.isTrue (isAttached reopened session.id receipt) "startup preserves the receipt"
-                Expect.equal (accept restarted).message.id receipt "redelivery can find the original input"
+                let replayed = accept restarted
+                Expect.equal replayed.message.id receipt "redelivery can find the original input"
+                Expect.isTrue replayed.nonInteractive "the stored receipt retains the turn policy"
+
+                Expect.equal
+                    (reopened.RequireSession session.id).settings.escalation
+                    EscalationPolicy.Ask
+                    "persisted escalation"
+
+                f.model.Reply(fun _ -> turn "interactive again" [])
+
+                restarted.Send(session.id, [ Part.Text "next" ])
+                |> Result.defaultWith failtest
+                |> ignore
+
+                let! idle = restarted.WhenIdle within
+                Expect.isTrue idle "the interactive follow-up finished"
+
+                Expect.exists
+                    (List.exactlyOne f.model.Requests).tools
+                    (fun tool -> tool.name = "ask_user")
+                    "interactive after restart"
             }
 
         testCaseTask "closing an attached Waiting receipt publishes closure before completion"
         <| fun () ->
             task {
                 use f = fixture id
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"Proceed?"}""" ])
                 let receipt = (sendWhenIdle f session.id "close this").message.id
                 do! settle f
@@ -532,7 +782,7 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let session = createdIn f (settings PermissionMode.Ask)
+                let session = createdIn f askSettings
 
                 let entered =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -609,7 +859,7 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "should stay queued" [])
 
                 f.host.Bind(
@@ -631,7 +881,7 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "question" "ask_user" """{"question":"Proceed?"}""" ])
                 send f s.id "ask"
                 do! settle f
@@ -678,7 +928,7 @@ let lifecycleRegressions =
                                     | _ -> ()
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"Ready?"}""" ])
                 let receipt = (sendWhenIdle f s.id "begin").message.id
                 do! settle f
@@ -734,7 +984,7 @@ let lifecycleRegressions =
                                     | _ -> ()
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"Ready?"}""" ])
                 let receipt = (sendWhenIdle f s.id "begin").message.id
                 do! settle f
@@ -764,7 +1014,7 @@ let lifecycleRegressions =
                 use f =
                     fixture (fun c ->
                         let adapter =
-                            tool "run" ToolKind.External Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                            tool "run" ToolEffect.HostOrExternal Timeout.InfiniteTimeSpan (fun _ cancellation ->
                                 task {
                                     entered.SetResult()
                                     do! finish.Task.WaitAsync cancellation
@@ -779,7 +1029,7 @@ let lifecycleRegressions =
                                     }
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
 
                 f.model.Reply(fun _ -> turn "" [ call "approved" "run" "first"; call "waiting" "run" "second" ])
 
@@ -810,7 +1060,7 @@ let lifecycleRegressions =
                     use f =
                         fixture (fun c ->
                             let probe =
-                                tool "run" ToolKind.External TimeSpan.Zero (fun _ _ ->
+                                tool "run" ToolEffect.HostOrExternal TimeSpan.Zero (fun _ _ ->
                                     ran <- true
                                     returned "unexpected")
 
@@ -903,7 +1153,7 @@ let lifecycleRegressions =
                 let finish = signal ()
 
                 let adapter =
-                    { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                    { tool "probe" ToolEffect.ReadOnly Timeout.InfiniteTimeSpan (fun _ cancellation ->
                           task {
                               entered.SetResult()
                               do! finish.Task.WaitAsync cancellation
@@ -928,7 +1178,7 @@ let lifecycleRegressions =
                                     }
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
 
                 f.model.Reply(fun _ ->
                     turn
@@ -971,7 +1221,7 @@ let lifecycleRegressions =
                 use f =
                     fixture (fun c ->
                         let adapter =
-                            tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "worked")
+                            tool "probe" ToolEffect.ReadOnly Timeout.InfiniteTimeSpan (fun _ _ -> returned "worked")
 
                         { c with
                             toolSnapshot =
@@ -986,7 +1236,7 @@ let lifecycleRegressions =
                                     | _ -> c.publish event
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "read" "probe" "{}" ])
                 f.model.Reply(fun _ -> turn "done" [])
                 send f s.id "go"
@@ -1005,9 +1255,16 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 use f = fixture id
-                let parent = createdIn f (settings PermissionMode.Ask)
+                let parent = createdIn f askSettings
                 let child = childOf f parent
-                let client = { id = "send"; digest = "same" }
+
+                let client =
+                    {
+                        id = "send"
+                        nonInteractive = false
+                        digest = "same"
+                    }
+
                 let parts = [ Part.Text "child work" ]
                 f.model.Reply(fun _ -> turn "child result" [])
                 f.model.Reply(fun _ -> turn "parent handled it" [])
@@ -1065,12 +1322,7 @@ let lifecycleRegressions =
                                         }
                             })
 
-                    let s =
-                        createdIn
-                            f
-                            { settings PermissionMode.Ask with
-                                tools = Set.empty
-                            }
+                    let s = createdIn f { askSettings with tools = Set.empty }
 
                     seedCompaction f s.id 2_500 |> ignore
 
@@ -1105,7 +1357,7 @@ let lifecycleRegressions =
         <| fun () ->
             task {
                 let adapter =
-                    { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "") with
+                    { tool "probe" ToolEffect.ReadOnly Timeout.InfiniteTimeSpan (fun _ _ -> returned "") with
                         run =
                             fun context _ _ ->
                                 task {
@@ -1136,7 +1388,7 @@ let lifecycleRegressions =
                                     }
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "images" "probe" "{}" ])
                 f.model.Reply(fun _ -> turn "done" [])
                 send f s.id "get images"
@@ -1169,7 +1421,7 @@ let lifecycleRegressions =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                 let adapter =
-                    tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                    tool "probe" ToolEffect.ReadOnly Timeout.InfiniteTimeSpan (fun _ cancellation ->
                         task {
                             entered.SetResult()
                             do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
@@ -1186,7 +1438,7 @@ let lifecycleRegressions =
                                     }
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "closing" "probe" "{}" ])
                 send f s.id "go"
                 do! entered.Task.WaitAsync within
@@ -1235,8 +1487,8 @@ let lifecycleRegressions =
                                     "instructions"
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
-                let other = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
+                let other = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "done" [])
                 send f s.id "go"
                 do! entered.Task.WaitAsync within
@@ -1257,7 +1509,7 @@ let lifecycleRegressions =
 
 let yieldTests =
     let park =
-        { tool "probe" ToolKind.Harness within (fun _ _ -> returned "posted") with
+        { tool "probe" ToolEffect.ReadOnly within (fun _ _ -> returned "posted") with
             run =
                 fun context _ _ ->
                     context.yieldTurn ()
@@ -1265,9 +1517,10 @@ let yieldTests =
         }
 
     let failed =
-        tool "slow" ToolKind.Read within (fun _ _ -> Task.FromResult(Outcome.Failed "sibling failed"))
+        tool "slow" ToolEffect.ReadOnly within (fun _ _ -> Task.FromResult(Outcome.Failed "sibling failed"))
 
-    let run = tool "run" ToolKind.External within (fun _ _ -> returned "approved")
+    let run =
+        tool "run" ToolEffect.HostOrExternal within (fun _ _ -> returned "approved")
 
     testList
         "tool yield/integration"
@@ -1285,7 +1538,7 @@ let yieldTests =
                                         }
                             })
 
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
 
                     f.model.Reply(fun _ ->
                         { turn "" [ call "park" "probe" "{}" ] with
@@ -1352,7 +1605,7 @@ let yieldTests =
                                         }
                             })
 
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
 
                     f.host.Bind(
@@ -1383,7 +1636,7 @@ let yieldTests =
             testCaseTask "input attached before a yielding continuation does not wake it again"
             <| fun () ->
                 task {
-                    let read = tool "slow" ToolKind.Read within (fun _ _ -> returned "read")
+                    let read = tool "slow" ToolEffect.ReadOnly within (fun _ _ -> returned "read")
 
                     use f =
                         fixture (fun c ->
@@ -1395,7 +1648,7 @@ let yieldTests =
                                         }
                             })
 
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
 
                     f.model.ReplyAsync(fun _ token ->
                         task {
@@ -1453,7 +1706,7 @@ let yieldTests =
                                         }
                             })
 
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
                     f.model.Reply(fun _ -> turn "finished" [])
                     send f s.id "first"
@@ -1493,7 +1746,7 @@ let yieldTests =
                                     rules = fun () -> { Permissions.empty with deny = deny }
                                 })
 
-                        let s = createdIn f (settings PermissionMode.Ask)
+                        let s = createdIn f askSettings
                         f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; call "sibling" "slow" "{}" ])
                         f.model.Reply(fun _ -> turn "handled" [])
                         send f s.id "coordinate"
@@ -1528,7 +1781,7 @@ let yieldTests =
                                             }
                                 })
 
-                        let s = createdIn f (settings PermissionMode.Ask)
+                        let s = createdIn f askSettings
 
                         let blocking =
                             if permission then
@@ -1598,7 +1851,7 @@ let retirementTests =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                 let adapter =
-                    { tool "run" ToolKind.External TimeSpan.Zero (fun _ cancellation ->
+                    { tool "run" ToolEffect.HostOrExternal TimeSpan.Zero (fun _ cancellation ->
                           task {
                               entered.SetResult()
                               do! release.Task.WaitAsync cancellation
@@ -1617,7 +1870,7 @@ let retirementTests =
 
                 let mode =
                     if waiting then
-                        PermissionMode.Ask
+                        PermissionMode.Default
                     else
                         PermissionMode.Bypass
 

@@ -1,5 +1,6 @@
 namespace Galatea.App
 
+open Galatea.Core
 open System
 open System.Collections.Generic
 open System.Threading
@@ -11,25 +12,11 @@ open Galatea.App.Common
 open Galatea.App.Providers
 open Galatea.App.Tools
 
-module internal PermissionModes =
-    let ofCore =
-        function
-        | Galatea.Agent.PermissionMode.Auto -> SessionPermissionMode.Auto
-        | Galatea.Agent.PermissionMode.Ask -> SessionPermissionMode.Ask
-        | Galatea.Agent.PermissionMode.Plan -> SessionPermissionMode.Plan
-        | Galatea.Agent.PermissionMode.Bypass -> SessionPermissionMode.Bypass
-
-    let toCore =
-        function
-        | SessionPermissionMode.Auto -> Galatea.Agent.PermissionMode.Auto
-        | SessionPermissionMode.Ask -> Galatea.Agent.PermissionMode.Ask
-        | SessionPermissionMode.Plan -> Galatea.Agent.PermissionMode.Plan
-        | SessionPermissionMode.Bypass -> Galatea.Agent.PermissionMode.Bypass
-
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =
     {
-        mode: Galatea.Agent.PermissionMode
+        mode: PermissionMode
+        escalation: EscalationPolicy
         allowUnsandboxed: bool
         rules: Galatea.Agent.Rules
         classifier: Galatea.Agent.ClassifierPolicy
@@ -38,7 +25,8 @@ type PermissionPolicy =
 module PermissionPolicy =
     let defaults =
         {
-            mode = Galatea.Agent.PermissionMode.Auto
+            mode = PermissionMode.Default
+            escalation = EscalationPolicy.Auto
             allowUnsandboxed = true
             rules = Galatea.Agent.Permissions.empty
             classifier = Galatea.Agent.ClassifierPolicy.empty
@@ -495,7 +483,7 @@ module Config =
 
             let! transport =
                 match mount with
-                | McpMountDto.Stdio(_, _, command, args, env) ->
+                | McpMountDto.Stdio(_, _, _, command, args, env) ->
                     result {
                         do!
                             require
@@ -514,7 +502,7 @@ module Config =
                         let! env = environmentNames (path + ".env") env
                         return McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, args, env)
                     }
-                | McpMountDto.Http(_, _, url, auth, headers) ->
+                | McpMountDto.Http(_, _, _, url, auth, headers) ->
                     result {
                         do!
                             require
@@ -532,6 +520,7 @@ module Config =
                 {
                     prefix = mount.prefix
                     required = mount.required |> Option.defaultValue false
+                    readOnly = defaultArg mount.read_only false
                     transport = transport
                     discoveryTimeout = HostLimits.mcpDiscoveryTimeout
                     callTimeout = HostLimits.mcpCallTimeout
@@ -545,17 +534,18 @@ module Config =
             |> List.indexed
             |> traverse (fun (index, text) ->
                 Galatea.Agent.Rule.parse text
+                |> Result.bind (fun rule ->
+                    if name = "allow" && rule.tool = "shell" && rule.pattern.IsSome then
+                        Error
+                            "Shell scopes support only ask and deny rules. Use permissions.classifier_allow for commands."
+                    else
+                        Ok rule)
                 |> Result.mapError (fun reason -> $"$.permissions.%s{name}[%d{index}] %s{reason}"))
 
         let guidance name =
             Option.defaultValue [] >> PermissionsDto.validateClassifierEntries name
 
         result {
-            let mode =
-                dto.mode
-                |> Option.map PermissionModes.toCore
-                |> Option.defaultValue Galatea.Agent.PermissionMode.Auto
-
             let! allow = rules "allow" dto.allow
             let! ask = rules "ask" dto.ask
             let! deny = rules "deny" dto.deny
@@ -565,7 +555,8 @@ module Config =
 
             return
                 {
-                    mode = mode
+                    mode = defaultArg dto.mode PermissionPolicy.defaults.mode
+                    escalation = defaultArg dto.escalation PermissionPolicy.defaults.escalation
                     allowUnsandboxed =
                         dto.allow_unsandboxed
                         |> Option.defaultValue PermissionPolicy.defaults.allowUnsandboxed

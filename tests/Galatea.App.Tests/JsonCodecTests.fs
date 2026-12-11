@@ -1,5 +1,6 @@
 module Galatea.App.JsonCodecTests
 
+open Galatea.Core
 open System.Threading
 open System
 open System.Diagnostics
@@ -226,7 +227,8 @@ let tests =
                             profile = None
                             rawPrompt = false
                             tools = Set.empty
-                            mode = Galatea.Agent.PermissionMode.Auto
+                            mode = PermissionMode.Default
+                            escalation = EscalationPolicy.Auto
                         }
 
                     Expect.equal
@@ -524,6 +526,7 @@ let tests =
                                     McpMountDto.Http(
                                         "tool",
                                         Some false,
+                                        None,
                                         "https://example.test",
                                         Some(CredentialSource.Environment "A"),
                                         None
@@ -532,7 +535,8 @@ let tests =
                         permissions =
                             Some
                                 { PermissionsDto.empty with
-                                    mode = Some SessionPermissionMode.Ask
+                                    mode = Some PermissionMode.Default
+                                    escalation = Some EscalationPolicy.Ask
                                     allow_unsandboxed = Some false
                                     allow = Some []
                                 }
@@ -560,7 +564,7 @@ let tests =
                     bytes
                     (let expected =
                         JsonElement.Parse
-                            """{"providers":{"模型":{"kind":"openai","key_env":"K"}},"model":{"provider":"模型","model":"🌊","max_tokens":8,"context_window":32,"reasoning_summary":"auto"},"shell":{"pass_env":[]},"mcp":[{"prefix":"tool","required":false,"auth":{"env":"A"},"url":"https://example.test"}],"permissions":{"mode":"ask","allow_unsandboxed":false,"allow":[]},"hooks":{"pre_tool_use":[{"command":"x","timeout_ms":12}],"stop":[]}}"""
+                            """{"providers":{"模型":{"kind":"openai","key_env":"K"}},"model":{"provider":"模型","model":"🌊","max_tokens":8,"context_window":32,"reasoning_summary":"auto"},"shell":{"pass_env":[]},"mcp":[{"prefix":"tool","required":false,"auth":{"env":"A"},"url":"https://example.test"}],"permissions":{"mode":"default","escalation":"ask","allow_unsandboxed":false,"allow":[]},"hooks":{"pre_tool_use":[{"command":"x","timeout_ms":12}],"stop":[]}}"""
 
                      C.writeBytes C.indented expected.WriteTo)
                     "including ordering, escaping and omission"

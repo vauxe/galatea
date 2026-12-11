@@ -14,7 +14,14 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
     let offeredTools (adapters: Map<string, ToolAdapter>) (current: Session) =
         let member_ = store.GroupMember current.id
 
-        HostTools.offered config current.parent.IsSome member_ adapters current.settings current.activatedTools
+        HostTools.offered
+            config
+            (runtime.NonInteractive current.id)
+            current.parent.IsSome
+            member_
+            adapters
+            current.settings
+            current.activatedTools
 
     let instructionKey (current: Session) (tools: ToolSpec list) =
         let offered = tools |> List.map _.name |> Set.ofList
@@ -75,15 +82,15 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
                 | _ -> ())
 
     let contextView id =
-        runtime.Run(fun () -> runtime.ContextView id)
+        runtime.Run(fun () -> runtime.ContextView(id))
 
     let renderPrefix current (tools: ToolSpec list) frozen =
         frozen
         |> Option.defaultWith (fun () -> config.instructions (instructionKey current tools))
 
     let captureRequest (current: Session) adapters =
-        let view = runtime.ContextView current.id
         let tools = offeredTools adapters current
+        let view = runtime.ContextView(current.id, tools)
 
         let frozen =
             cachedInstructions current (instructionKey current tools)
@@ -124,7 +131,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
 
     let captureEstimate (current: Session) =
         let tools = offeredTools (catalog.Adapters current) current
-        runtime.ContextView current.id, tools, cachedInstructions current (instructionKey current tools)
+        runtime.ContextView(current.id, tools), tools, cachedInstructions current (instructionKey current tools)
 
     let liveLength current tools instructions =
         match instructions with

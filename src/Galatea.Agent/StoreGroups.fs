@@ -179,6 +179,7 @@ module internal GroupStore =
                         (Some
                             {
                                 id = "turn:" + inputId
+                                nonInteractive = false
                                 digest = inputId
                             })
                         now
@@ -462,6 +463,7 @@ module internal GroupStore =
 
                         {
                             id = "client:" + key
+                            nonInteractive = false
                             digest = digest
                         })
 
@@ -674,7 +676,16 @@ module internal GroupStore =
                         MessageBody.Input(Source.Peer(PeerOrigin.Group row.id), [ Part.Text text ])
 
                     let stored =
-                        StoreMessages.insertMessageWithId true wake.inputId tx sid current.head 0L None None body now
+                        StoreMessages.insertMessageWithId
+                            true
+                            wake.inputId
+                            tx
+                            sid
+                            current.head
+                            0L
+                            (StoreMessages.Admission.Internal None)
+                            body
+                            now
 
                     StoreMessages.setHead tx sid stored.message true
                     let args = [ session sid; "@seq", box through ]
@@ -740,6 +751,7 @@ module internal GroupStore =
                         (Some
                             {
                                 id = "recover:" + receipt
+                                nonInteractive = false
                                 digest = notice
                             })
                         now

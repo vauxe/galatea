@@ -1,5 +1,6 @@
 module Galatea.App.TerminalLayoutInteractionTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Collections.Concurrent
@@ -215,7 +216,7 @@ let tests =
                                 { QueryResponseFixtures.snapshot "s" with
                                     selector = "main"
                                     binding.model = "echo"
-                                    workspace = WorkspaceSnapshot.Dir(initial.workdir, SnapshotAccess.ReadWrite)
+                                    workspace = WorkspaceSnapshot.Dir(initial.workdir, WorkspaceAccess.ReadWrite)
                                     context.estimated_tokens = Some 48000L
                                     context.window_tokens = 200000L
                                 }

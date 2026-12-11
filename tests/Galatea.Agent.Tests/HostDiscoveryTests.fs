@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostDiscoveryTests
 
+open Galatea.Core
 open System
 open System.Threading
 open System.Threading.Tasks
@@ -13,7 +14,7 @@ module J = JsonOutput
 let discoveryTests =
     let adapter server name description =
         let tool =
-            tool name ToolKind.External Timeout.InfiniteTimeSpan (fun _ _ -> returned name)
+            tool name ToolEffect.HostOrExternal Timeout.InfiniteTimeSpan (fun _ _ -> returned name)
 
         { tool with
             source = ToolSource.External(server, server)
@@ -196,7 +197,9 @@ let discoveryTests =
             task {
                 let mutable adapters = catalog
                 let mutable prefix = "original"
-                let local = tool "local" ToolKind.Read TimeSpan.Zero (fun _ _ -> returned "local")
+
+                let local =
+                    tool "local" ToolEffect.ReadOnly TimeSpan.Zero (fun _ _ -> returned "local")
 
                 use f =
                     fixture (fun c ->

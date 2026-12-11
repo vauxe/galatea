@@ -47,12 +47,13 @@ module internal StoreMessages =
 
     let messageColumns = "id, session_id, parent_id, created_at, body"
 
-    let storedMessageColumns = messageColumns + ", seq, queued"
+    let storedMessageColumns = messageColumns + ", seq, queued, non_interactive"
 
     let readStoredMessage (reader: SqliteDataReader) =
         {
             sequence = reader.GetInt64 5
             queued = reader.GetInt64 6 <> 0L
+            nonInteractive = reader.GetBoolean 7
             message = readMessage reader
         }
 
@@ -84,6 +85,12 @@ module internal StoreMessages =
         | MessageBody.Result(_, TaskReply.Started _) -> true
         | _ -> false
 
+    [<RequireQualifiedAccess>]
+    type Admission =
+        | Client of ClientRequest
+        | Delegated of origin: MessageId * nonInteractive: bool
+        | Internal of origin: MessageId option
+
     let insertMessageWithId
         indexPreview
         (MessageId id)
@@ -91,19 +98,24 @@ module internal StoreMessages =
         (SessionId session)
         parent
         queued
-        (client: ClientRequest option)
-        origin
+        admission
         body
         (at: DateTimeOffset)
         =
         let kind = MessageClassification.kind body
 
+        let client, origin, nonInteractive =
+            match admission with
+            | Admission.Client request -> Some request, None, request.nonInteractive
+            | Admission.Delegated(origin, nonInteractive) -> None, Some origin, nonInteractive
+            | Admission.Internal origin -> None, origin, false
+
         let sequence =
             query
                 transaction
-                """INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued,
+                """INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, non_interactive, origin_id, queued,
                        kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)
-                   VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @error, @body, @at,
+                   VALUES (@id, @session, @parent, @client, @digest, @nonInteractive, @origin, @queued, @kind, @error, @body, @at,
                        coalesce((SELECT first_user_id FROM messages WHERE id = @parent),
                            CASE WHEN @preview THEN @id END),
                        CASE WHEN @background IS NOT NULL THEN @id
@@ -116,6 +128,7 @@ module internal StoreMessages =
                     "@session", box session
                     "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
                     "@client", optional (client |> Option.map _.id)
+                    "@nonInteractive", box nonInteractive
                     "@digest", optional (client |> Option.map _.digest)
                     "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                     "@queued", box queued
@@ -146,6 +159,7 @@ module internal StoreMessages =
         {
             sequence = sequence
             queued = queued <> 0L
+            nonInteractive = nonInteractive
             message =
                 {
                     id = MessageId id
@@ -156,8 +170,8 @@ module internal StoreMessages =
                 }
         }
 
-    let insertMessage transaction session parent queued client origin body at =
-        insertMessageWithId true (MessageId(newId ())) transaction session parent queued client origin body at
+    let insertMessage transaction session parent queued admission body at =
+        insertMessageWithId true (MessageId(newId ())) transaction session parent queued admission body at
 
     let setHead transaction (SessionId session) (message: Message) dirty =
         let (MessageId head) = message.id
@@ -175,8 +189,8 @@ module internal StoreMessages =
             ]
         |> ignore
 
-    let queueMessage transaction (SessionId id as session) queued client origin body now =
-        let stored = insertMessage transaction session None queued client origin body now
+    let queueMessage transaction (SessionId id as session) queued admission body now =
+        let stored = insertMessage transaction session None queued admission body now
 
         execute
             transaction
@@ -197,7 +211,7 @@ module internal StoreMessages =
             transaction
             $"SELECT %s{storedMessageColumns}, client_digest FROM messages WHERE session_id = @session AND client_id = @client;"
             [ "@session", box session; "@client", box clientId ]
-            (fun reader -> readStoredMessage reader, text reader 7)
+            (fun reader -> readStoredMessage reader, text reader 8)
         |> List.tryHead
 
     let replayReceipt transaction session (request: ClientRequest) =
@@ -343,8 +357,7 @@ module internal StoreMessages =
                             session
                             head
                             0L
-                            None
-                            origin
+                            (Admission.Internal origin)
                             body
                             now
 
@@ -438,11 +451,11 @@ module internal StoreMessages =
     let queuedReportsIn transaction session =
         queuedRows transaction session messageColumns " AND kind = 'task'" readMessage
 
-    let queueFromAgent transaction child origin parent prompt now =
+    let queueFromAgent transaction child origin parent prompt nonInteractive now =
         let body =
             MessageBody.Input(Source.Peer(PeerOrigin.Session parent), [ Part.Text prompt ])
 
-        queueMessage transaction child 1L None (Some origin) body now
+        queueMessage transaction child 1L (Admission.Delegated(origin, nonInteractive)) body now
 
 
     let isOnBranch transaction session head active (MessageId message) =
@@ -550,7 +563,7 @@ module internal StoreMessages =
         query
             transaction
             (branch
-             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body, b.seq, m.queued
+             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body, b.seq, m.queued, m.non_interactive
                    FROM branch b CROSS JOIN messages m ON m.id = b.id
                    WHERE b.seq > @after AND b.seq <= @watermark LIMIT @take;""")
             (branchParameters session head true false

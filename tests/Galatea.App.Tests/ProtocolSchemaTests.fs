@@ -1,5 +1,6 @@
 module Galatea.App.ProtocolSchemaTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Text.Json
@@ -13,12 +14,12 @@ let private receive = ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes
 let private extraDirectories =
     [
         {
-            path = AbsolutePath.create (Path.Combine(Path.GetTempPath(), "docs"))
-            access = WorkspaceAccessDto.ReadOnly
+            path = (Path.Combine(Path.GetTempPath(), "docs"))
+            access = WorkspaceAccess.ReadOnly
         }
         {
-            path = AbsolutePath.create (Path.Combine(Path.GetTempPath(), "output"))
-            access = WorkspaceAccessDto.ReadWrite
+            path = (Path.Combine(Path.GetTempPath(), "output"))
+            access = WorkspaceAccess.ReadWrite
         }
     ]
 
@@ -111,6 +112,7 @@ let tests =
                     McpMountDto.Http(
                         "tool",
                         None,
+                        None,
                         "https://tool.example",
                         None,
                         Some
@@ -141,7 +143,8 @@ let tests =
                         { SessionSetup.empty with
                             workdir = Some(AbsolutePath.create (Path.GetTempPath()))
                             worktree = worktree
-                            permission_mode = Some SessionPermissionMode.Ask
+                            permission_mode = Some PermissionMode.Default
+                            escalation = Some EscalationPolicy.Ask
                         }
 
                     let request =
@@ -150,6 +153,7 @@ let tests =
                                 id = "create"
                                 text = "Review the change"
                                 attachments = []
+                                non_interactive = false
                                 context_only = false
                                 json_schema = None
                                 admission = MessageAdmission.Default
@@ -167,7 +171,8 @@ let tests =
                         |> Option.map (fun value -> value.GetBoolean())
 
                     Expect.equal flag worktree "only the supplied flag is written"
-                    Expect.equal (TestJson.fieldText "permission_mode" fields) "ask" "canonical wire mode"
+                    Expect.equal (TestJson.fieldText "permission_mode" fields) "default" "canonical wire mode"
+                    Expect.equal (TestJson.fieldText "escalation" fields) "ask" "escalation policy"
 
                     if worktree = Some true then
                         Expect.isError
@@ -221,6 +226,7 @@ let tests =
                                 id = "m"
                                 text = "Review the change"
                                 attachments = []
+                                non_interactive = false
                                 context_only = false
                                 json_schema = None
                                 target = target
@@ -270,7 +276,7 @@ let tests =
             testCase "extra directory wire values require absolute paths, valid access, and at most sixteen entries"
             <| fun () ->
                 let path = extraDirectories.Head.path
-                let address = TestJson.text path.value
+                let address = TestJson.text path
 
                 let grant access =
                     $"""{{"path":{address},"access":"{access}"}}"""

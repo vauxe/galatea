@@ -49,7 +49,8 @@ Set set | $field=value identity
 let effortChange = change "action" "value"
 
 #enum sessionRunState : SessionRunState Idle Running Waiting Closed
-#enum sessionPermissionMode : SessionPermissionMode Auto Ask Plan Bypass
+#enum permissionMode : PermissionMode Plan Default Bypass
+#enum escalationPolicy : EscalationPolicy Auto Ask Deny
 #enum hostTaskState : HostTaskState Pending Running WaitingForPermission WaitingForAnswer
 #raw
 let statusCursor = J.utf8String 4096
@@ -81,16 +82,16 @@ Conversation conversation | conversation_query conversationQuery
 #record historyRead : HistoryRead
 session (J.string |> J.stringPattern @"\S"); view historyReadView
 
-#enum snapshotAccess : SnapshotAccess ReadOnly ReadWrite
-#record extraDirDto : ExtraDirDto
-path AbsolutePath.codec; access snapshotAccess
+#enum workspaceAccess : WorkspaceAccess ReadOnly ReadWrite
+#record extraDir : ExtraDir
+path (AbsolutePath.codec |> J.imap _.value AbsolutePath.create); access workspaceAccess
 #raw
 let extraDirs =
-    J.arrayLength 0 ClientLimits.maxExtraDirs extraDirDto
+    J.arrayLength 0 ClientLimits.maxExtraDirs extraDir
     |> J.imap Array.toList List.toArray
 #record bindingRequest : BindingRequest
 ?provider identity; ?model identity; ?reasoning_effort!Change.Keep effortChange; ?workdir AbsolutePath.codec
-?tools toolNames; ?permission_mode sessionPermissionMode; ?extra_dirs extraDirs
+?tools toolNames; ?permission_mode permissionMode; ?escalation escalationPolicy; ?extra_dirs extraDirs
 #record idleOverrides : IdleOverrides
 ?binding bindingRequest; ?max_budget positive
 #union controlRequest : ControlRequest kind
@@ -187,24 +188,32 @@ name J.string; ?value J.string; ?env J.string; ?file J.string
         | McpHeaderValueDto.Environment env -> header.name, None, Some env, None
         | McpHeaderValueDto.File file -> header.name, None, None, Some file)
 #tuple mcpMountDto : McpMountDto
-prefix J.string; ?required J.bool; ?auth mcpAuthDto; ?command J.string; ?args (J.list J.string)
+prefix J.string; ?required J.bool; ?read_only J.bool; ?auth mcpAuthDto; ?command J.string; ?args (J.list J.string)
 ?env (J.list J.string); ?url J.string; ?headers (J.list mcpHeaderDto)
 |> J.tryMap
     (function
-    | prefix, required, None, Some command, args, env, None, None ->
-        Ok(McpMountDto.Stdio(prefix, required, command, args, env))
-    | prefix, required, auth, None, None, None, Some url, headers ->
-        Ok(McpMountDto.Http(prefix, required, url, auth, headers))
-    | _, _, Some _, Some _, _, _, None, _ -> Error "auth is only supported for HTTP MCP."
-    | _, _, _, Some _, _, _, None, Some _ -> Error "headers are only supported for HTTP MCP."
-    | _, _, _, None, Some _, _, Some _, _ -> Error "args is not accepted by HTTP MCP."
-    | _, _, _, None, _, Some _, Some _, _ -> Error "env is not accepted by HTTP MCP."
+    | prefix, required, readOnly, None, Some command, args, env, None, None ->
+        Ok(McpMountDto.Stdio(prefix, required, readOnly, command, args, env))
+    | prefix, required, readOnly, auth, None, None, None, Some url, headers ->
+        Ok(McpMountDto.Http(prefix, required, readOnly, url, auth, headers))
+    | _, _, _, Some _, Some _, _, _, None, _ -> Error "auth is only supported for HTTP MCP."
+    | _, _, _, _, Some _, _, _, None, Some _ -> Error "headers are only supported for HTTP MCP."
+    | _, _, _, _, None, Some _, _, Some _, _ -> Error "args is not accepted by HTTP MCP."
+    | _, _, _, _, None, _, Some _, Some _, _ -> Error "env is not accepted by HTTP MCP."
     | _ -> Error "needs exactly one of command or url.")
     (fun value ->
-        value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url, value.headers)
+        value.prefix,
+        value.required,
+        value.read_only,
+        value.auth,
+        value.command,
+        value.args,
+        value.env,
+        value.url,
+        value.headers)
 
 #record permissionsDto : PermissionsDto
-?mode sessionPermissionMode; ?allow_unsandboxed J.bool; ?allow (J.list J.string); ?ask (J.list J.string)
+?mode permissionMode; ?escalation escalationPolicy; ?allow_unsandboxed J.bool; ?allow (J.list J.string); ?ask (J.list J.string)
 ?deny (J.list J.string); ?classifier_environment (J.list J.string); ?classifier_allow (J.list J.string); ?classifier_block (J.list J.string)
 #record hookCommandDto : HookCommandDto
 ?matcher J.string; command J.string; ?timeout_ms J.int64
@@ -300,7 +309,7 @@ instance J.string
 
 #record bindingSnapshot : BindingSnapshot
 ?provider J.string; model J.string; ?reasoning_effort J.string; tools (J.list J.string)
-permission_mode sessionPermissionMode
+permission_mode permissionMode; escalation escalationPolicy
 #record contextSnapshot : ContextSnapshot
 ?estimated_tokens J.int64; window_tokens J.int64
 #enum questionKind : QuestionKind Prompt Approval
@@ -313,7 +322,7 @@ title J.string; status todoStatus
 #enum snapshotWorktreeState : SnapshotWorktreeState Creating Active Sealed ReclaimPending Reclaimed
 #union workspaceSnapshot : WorkspaceSnapshot kind
 None none
-Dir dir | path J.string; access snapshotAccess
+Dir dir | path J.string; access workspaceAccess
 Worktree worktree
     path J.string
     worktree_id J.string
@@ -321,7 +330,7 @@ Worktree worktree
     base_commit J.string
     state snapshotWorktreeState
     ?diff_summary J.string
-    access snapshotAccess
+    access workspaceAccess
 
 #record sessionDetail : SessionDetail
 instance J.string; revision nonnegative; session J.string; ?group_id J.string; selector J.string; ?title J.string
@@ -361,7 +370,7 @@ name J.string; description J.string; ?description_truncated J.bool; source J.str
 
 #record profile : Profile
 name profileName; ?display_name identity; ?provider identity; ?model identity; ?reasoning_effort identity
-?permission_mode sessionPermissionMode; ?tools toolNames; ?raw_prompt J.bool
+?permission_mode permissionMode; ?escalation escalationPolicy; ?tools toolNames; ?raw_prompt J.bool
 system_prompt (J.utf8String ClientLimits.maxInstructionsUtf8Bytes)
 #union profileRequest : ProfileRequest kind
 List list
@@ -560,11 +569,34 @@ Pruned pruned | reclaimed_ids (J.list J.string); skipped_ids (J.list J.string); 
 #record sessionSetup : SessionSetup
 ?workdir AbsolutePath.codec; ?provider identity; ?model identity; ?reasoning_effort!Change.Keep effortChange
 ?instructions (J.utf8String ClientLimits.maxInstructionsUtf8Bytes); ?profile profileName; ?raw_prompt J.bool
-?tools toolNames; ?permission_mode sessionPermissionMode; ?max_budget positive; ?worktree J.bool; ?extra_dirs extraDirs
+?tools toolNames; ?permission_mode permissionMode; ?escalation escalationPolicy; ?max_budget positive; ?worktree J.bool; ?extra_dirs extraDirs
 ?title (displayText |> J.stringPattern @"\S")
 #union messageTarget : MessageTarget kind
 Selector selector | selector identity; setup sessionSetup
 Session session | id identity
+#tuple messageArgs : _
+text (J.utf8String (int ClientLimits.maxMessageUtf8Bytes)); attachments (J.list J.string); context_only J.bool
+?require_idle!false J.bool; ?idle_overrides idleOverrides; target messageTarget; ?json_schema J.string
+?non_interactive!false J.bool
+|> J.tryMap
+    (fun (text, paths, contextOnly, idle, overrides, target, schema, nonInteractive) ->
+        if not idle && overrides.IsSome then
+            Error "idle_overrides requires require_idle to be true."
+        else
+            let admission =
+                if idle then
+                    MessageAdmission.RequireIdle overrides
+                else
+                    MessageAdmission.Default
+
+            Ok(struct (text, paths, contextOnly, admission, target, schema, nonInteractive)))
+    (fun struct (text, paths, contextOnly, admission, target, schema, nonInteractive) ->
+        let idle, overrides =
+            match admission with
+            | MessageAdmission.Default -> false, None
+            | MessageAdmission.RequireIdle overrides -> true, overrides
+
+        text, paths, contextOnly, idle, overrides, target, schema, nonInteractive)
 #record renameRequest : RenameRequest
 session_id identity; title J.string
 
@@ -1136,7 +1168,7 @@ let private emitBlock (block: string) =
 let render () =
     let header =
         "// <auto-generated> Generated by tools/Build --target protocol-codecs. Edit tools/Build/ProtocolCodecsGen.fs instead. </auto-generated>\n"
-        + "module internal Galatea.Protocol.ProtocolCodecs\n\nopen System\nopen System.Text.Json\nopen Galatea.App.Common\n\nmodule J = JsonCodec\n\nopen ProtocolFields"
+        + "module internal Galatea.Protocol.ProtocolCodecs\n\nopen System\nopen System.Text.Json\nopen Galatea.App.Common\nopen Galatea.Core\n\nmodule J = JsonCodec\n\nopen ProtocolFields"
 
     schema.Replace("\r\n", "\n", StringComparison.Ordinal).Split("\n#", StringSplitOptions.RemoveEmptyEntries)
     |> Array.map (emitBlock >> String.concat "\n")

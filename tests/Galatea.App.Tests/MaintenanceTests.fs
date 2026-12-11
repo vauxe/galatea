@@ -1,5 +1,6 @@
 module Galatea.App.MaintenanceTests
 
+open Galatea.Core
 open System
 open System.IO
 open Expecto
@@ -20,12 +21,13 @@ let private settings: Galatea.Agent.Settings =
         instructions = None
         model = "fixture"
         effort = None
-        workspace = Galatea.Agent.Workspace.Dir("/work", Galatea.Agent.WorkspaceAccess.ReadWrite)
+        workspace = Galatea.Agent.Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
         extraDirs = []
         profile = None
         rawPrompt = false
         tools = Set.empty
-        mode = Galatea.Agent.PermissionMode.Ask
+        mode = PermissionMode.Default
+        escalation = EscalationPolicy.Ask
     }
 
 /// A store with one Session, one message, and one Session file.
@@ -52,8 +54,7 @@ let private seedWorkspaces home paths =
     use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
 
     for path in paths do
-        let workspace =
-            Galatea.Agent.Workspace.Dir(path, Galatea.Agent.WorkspaceAccess.ReadWrite)
+        let workspace = Galatea.Agent.Workspace.Dir(path, WorkspaceAccess.ReadWrite)
 
         store.CreateSession(
             { settings with workspace = workspace },
@@ -390,13 +391,12 @@ let tests =
                                 let oldDocs = Path.Combine(source, "docs")
                                 let newDocs = Path.Combine(destination, "docs")
 
-                                let workspace =
-                                    Galatea.Agent.Workspace.Dir(primary, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                let workspace = Galatea.Agent.Workspace.Dir(primary, WorkspaceAccess.ReadWrite)
 
-                                let extra: Galatea.Agent.ExtraDir =
+                                let extra: ExtraDir =
                                     {
                                         path = oldDocs
-                                        access = Galatea.Agent.WorkspaceAccess.ReadOnly
+                                        access = WorkspaceAccess.ReadOnly
                                     }
 
                                 let id =
@@ -459,10 +459,10 @@ let tests =
                                 let source = Path.Combine(root, "old")
                                 let managed = WorktreeHost.root home |> ok
 
-                                let extra: Galatea.Agent.ExtraDir =
+                                let extra: ExtraDir =
                                     {
                                         path = Path.Combine(source, "docs")
-                                        access = Galatea.Agent.WorkspaceAccess.ReadOnly
+                                        access = WorkspaceAccess.ReadOnly
                                     }
 
                                 let id =
@@ -554,36 +554,16 @@ let tests =
                                         |> ok
 
                                     let r =
-                                        mk
-                                            (Galatea.Agent.Workspace.Dir(
-                                                oldDir,
-                                                Galatea.Agent.WorkspaceAccess.ReadWrite
-                                            ))
-                                            "root-s"
+                                        mk (Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadWrite)) "root-s"
 
                                     let s1 =
-                                        mk
-                                            (Galatea.Agent.Workspace.Dir(
-                                                oldSub,
-                                                Galatea.Agent.WorkspaceAccess.ReadWrite
-                                            ))
-                                            "sub-s"
+                                        mk (Galatea.Agent.Workspace.Dir(oldSub, WorkspaceAccess.ReadWrite)) "sub-s"
 
                                     let s2 =
-                                        mk
-                                            (Galatea.Agent.Workspace.Dir(
-                                                oldSub2,
-                                                Galatea.Agent.WorkspaceAccess.ReadWrite
-                                            ))
-                                            "sub2-s"
+                                        mk (Galatea.Agent.Workspace.Dir(oldSub2, WorkspaceAccess.ReadWrite)) "sub2-s"
 
                                     let c =
-                                        mk
-                                            (Galatea.Agent.Workspace.Dir(
-                                                oldDir,
-                                                Galatea.Agent.WorkspaceAccess.ReadWrite
-                                            ))
-                                            "closed-s"
+                                        mk (Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadWrite)) "closed-s"
 
                                     store.CloseSessions([ c.id ], now.AddSeconds 1.)
 
@@ -594,10 +574,7 @@ let tests =
                                         store.CreateSession(
                                             { settings with
                                                 workspace =
-                                                    Galatea.Agent.Workspace.Dir(
-                                                        oldDir,
-                                                        Galatea.Agent.WorkspaceAccess.ReadOnly
-                                                    )
+                                                    Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadOnly)
                                             },
                                             Galatea.Agent.SessionLineage.Child(r.id, origin),
                                             None,
@@ -607,10 +584,7 @@ let tests =
 
                                     let sib =
                                         mk
-                                            (Galatea.Agent.Workspace.Dir(
-                                                siblingDir,
-                                                Galatea.Agent.WorkspaceAccess.ReadWrite
-                                            ))
+                                            (Galatea.Agent.Workspace.Dir(siblingDir, WorkspaceAccess.ReadWrite))
                                             "sibling-s"
 
                                     r.id, s1.id, s2.id, c.id, ch.id, sib.id
@@ -638,7 +612,7 @@ let tests =
 
                                 let configText =
                                     sprintf
-                                        """{"permissions":{"allow":["read(/%s/**)","read(/%s/**)","shell(cd %s && make)","shell(git status)"],"ask":["edit(/%s/README.md)","shell(cd %s)"],"deny":["read(/%s)"]}}"""
+                                        """{"permissions":{"allow":["read(/%s/**)","read(/%s/**)","memory(/%s/**)","shell"],"ask":["edit(/%s/README.md)","read(/%s)"],"deny":["read(/%s)"]}}"""
                                         oldDir
                                         siblingDir
                                         oldDir
@@ -701,7 +675,7 @@ let tests =
                                         }
                                         {
                                             section = "allow"
-                                            rule = $"shell(cd {oldDir} && make)"
+                                            rule = $"memory(/{oldDir}/**)"
                                         }
                                         {
                                             section = "ask"
@@ -709,14 +683,14 @@ let tests =
                                         }
                                         {
                                             section = "ask"
-                                            rule = $"shell(cd {alias})"
+                                            rule = $"read(/{alias})"
                                         }
                                         {
                                             section = "deny"
                                             rule = $"read(/{oldDir})"
                                         }
                                     ]
-                                    "exact permission rule reminders (excluding app-2 and git status)"
+                                    "exact permission rule reminders (excluding app-2 and bare shell)"
 
                                 // Live migration.
                                 let report =
@@ -758,14 +732,14 @@ let tests =
 
                                 Expect.equal
                                     (reopened.Session rootSession).Value.settings.workspace
-                                    (Galatea.Agent.Workspace.Dir(newDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                    (Galatea.Agent.Workspace.Dir(newDir, WorkspaceAccess.ReadWrite))
                                     "root session migrated"
 
                                 Expect.equal
                                     (reopened.Session subSession).Value.settings.workspace
                                     (Galatea.Agent.Workspace.Dir(
                                         Path.Combine(newDir, "sub"),
-                                        Galatea.Agent.WorkspaceAccess.ReadWrite
+                                        WorkspaceAccess.ReadWrite
                                     ))
                                     "sub session migrated"
 
@@ -773,23 +747,23 @@ let tests =
                                     (reopened.Session sub2Session).Value.settings.workspace
                                     (Galatea.Agent.Workspace.Dir(
                                         Path.Combine(newDir, "sub2"),
-                                        Galatea.Agent.WorkspaceAccess.ReadWrite
+                                        WorkspaceAccess.ReadWrite
                                     ))
                                     "sub2 session migrated"
 
                                 Expect.equal
                                     (reopened.Session closedSession).Value.settings.workspace
-                                    (Galatea.Agent.Workspace.Dir(newDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                    (Galatea.Agent.Workspace.Dir(newDir, WorkspaceAccess.ReadWrite))
                                     "closed session migrated"
 
                                 Expect.equal
                                     (reopened.Session childSession).Value.settings.workspace
-                                    (Galatea.Agent.Workspace.Dir(newDir, Galatea.Agent.WorkspaceAccess.ReadOnly))
+                                    (Galatea.Agent.Workspace.Dir(newDir, WorkspaceAccess.ReadOnly))
                                     "child session migrated with ReadOnly preserved"
 
                                 Expect.equal
                                     (reopened.Session siblingSession).Value.settings.workspace
-                                    (Galatea.Agent.Workspace.Dir(siblingDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                    (Galatea.Agent.Workspace.Dir(siblingDir, WorkspaceAccess.ReadWrite))
                                     "sibling /app-2 session untouched"))
                     testCase
                         "migrate reports tilde permission rules and handles corrupt config.json gracefully"
@@ -811,7 +785,7 @@ let tests =
 
                                 let tildeConfig =
                                     sprintf
-                                        """{"permissions":{"allow":["read(~/%s/**)","read(~/%s-2/**)","shell(cd ~/%s && make)","shell(~/%s && make)","shell(~/other/bin && cd ~/%s)"]}}"""
+                                        """{"permissions":{"allow":["read(~/%s/**)","read(~/%s-2/**)","memory(~/%s/**)","read(~/%s/a.txt)","read(~/%s/b.txt)"]}}"""
                                         absentName
                                         absentName
                                         absentName
@@ -831,18 +805,18 @@ let tests =
                                         }
                                         {
                                             section = "allow"
-                                            rule = $"shell(cd ~/{absentName} && make)"
+                                            rule = $"memory(~/{absentName}/**)"
                                         }
                                         {
                                             section = "allow"
-                                            rule = $"shell(~/{absentName} && make)"
+                                            rule = $"read(~/{absentName}/a.txt)"
                                         }
                                         {
                                             section = "allow"
-                                            rule = $"shell(~/other/bin && cd ~/{absentName})"
+                                            rule = $"read(~/{absentName}/b.txt)"
                                         }
                                     ]
-                                    "tilde path and shell rules matched while -2 sibling ignored"
+                                    "tilde path rules matched while -2 sibling ignored"
 
                                 Expect.equal (File.ReadAllText configPath) tildeConfig "config.json not modified"
 
@@ -899,11 +873,7 @@ let tests =
 
                                 (store.CreateSession(
                                     { settings with
-                                        workspace =
-                                            Galatea.Agent.Workspace.Dir(
-                                                oldDir,
-                                                Galatea.Agent.WorkspaceAccess.ReadWrite
-                                            )
+                                        workspace = Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadWrite)
                                     },
                                     Galatea.Agent.SessionLineage.Root(Some "s1"),
                                     None,
@@ -958,7 +928,7 @@ let tests =
 
                             Expect.equal
                                 (reopened.Session sid).Value.settings.workspace
-                                (Galatea.Agent.Workspace.Dir(oldDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                (Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadWrite))
                                 "session untouched after lock refusal"))
                     testCase "dry-run detects a supervisor lock created during inspection" (fun () ->
                         withDirectorySync "galatea-migrate-supervisor-" (fun home ->
@@ -1230,11 +1200,7 @@ let tests =
 
                                     (store.CreateSession(
                                         { settings with
-                                            workspace =
-                                                Galatea.Agent.Workspace.Dir(
-                                                    oldDir,
-                                                    Galatea.Agent.WorkspaceAccess.ReadWrite
-                                                )
+                                            workspace = Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadWrite)
                                         },
                                         Galatea.Agent.SessionLineage.Root(Some "s1"),
                                         None,
@@ -1268,7 +1234,7 @@ let tests =
 
                                     Expect.equal
                                         (reopened.Session sid).Value.settings.workspace
-                                        (Galatea.Agent.Workspace.Dir(oldDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                        (Galatea.Agent.Workspace.Dir(oldDir, WorkspaceAccess.ReadWrite))
                                         ("SQLite unchanged when " + label)
 
                                 // 1. memory/ itself is a symlink

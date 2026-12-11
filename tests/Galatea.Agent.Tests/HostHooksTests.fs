@@ -20,7 +20,7 @@ let hookTests =
                             stop = fun _ text _ -> Task.FromResult(Error("revise " + text))
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "before tools" [])
                 f.model.Reply(fun _ -> turn "" [ call "probe" "probe" "read" ])
 
@@ -68,7 +68,7 @@ let hookTests =
                                         Task.FromResult(Ok())
                             })
 
-                    let session = createdIn f (settings PermissionMode.Ask)
+                    let session = createdIn f askSettings
 
                     let partial =
                         { turn "partial answer" calls with
@@ -152,7 +152,7 @@ let hookTests =
                                     }
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "first" [])
                 f.model.Reply(fun _ -> turn "pause" [])
 
@@ -194,7 +194,7 @@ let hookTests =
                                     }
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "first" [])
                 f.model.Reply(fun _ -> turn "wait" [])
                 send f s.id "work"

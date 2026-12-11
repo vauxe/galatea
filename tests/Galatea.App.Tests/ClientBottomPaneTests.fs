@@ -1,5 +1,6 @@
 module Galatea.App.ClientBottomPaneTests
 
+open Galatea.Core
 open System.IO
 open Expecto
 open Galatea.Protocol
@@ -105,7 +106,7 @@ let private existingTests =
                         { original with
                             title = Some title
                             binding = { original.binding with model = model }
-                            workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
+                            workspace = WorkspaceSnapshot.Dir(directory, WorkspaceAccess.ReadWrite)
                         }
 
                     let state, _ =
@@ -196,7 +197,7 @@ let private existingTests =
                 <| fun () ->
                     let empty = draft ""
                     let wide = footer 80 empty
-                    Expect.equal wide.context "auto · project" "quiet context lives on the left"
+                    Expect.equal wide.context "default · auto · project" "quiet context lives on the left"
                     Expect.stringContains wide.hints "Shift+Tab mode · ? keys" "idle key hints live on the right"
                     let narrow = footer 40 empty
                     Expect.stringContains narrow.hints "/ commands" "compact discoverability"
@@ -764,7 +765,7 @@ let private presentationTests =
 
                 Expect.stringStarts
                     row
-                    "── auto · ! No model configured · Enter or /setup"
+                    "── default · auto · ! No model configured · Enter or /setup"
                     "the rule starts symmetrically"
 
                 Expect.isTrue (row.TrimEnd().EndsWith " [Details] ──") "action is separated on the right"
@@ -800,7 +801,7 @@ let private presentationTests =
                             "! No model configured · Enter or /setup"
                             "active errors keep priority"
                     else
-                        Expect.stringStarts datum "── auto · shortcuts " "tray context starts inside the rule"
+                        Expect.stringStarts datum "── default · auto · shortcuts " "tray context starts inside the rule"
                         Expect.stringContains (buffer.RowText 23) "[Esc Close]" "scoped close finishes the tray"
                         Expect.isFalse (datum.Contains "↑↓ scroll") "the datum keeps the tray framing quiet"
             testCase "avatar scrims cover both composer and shortcuts"

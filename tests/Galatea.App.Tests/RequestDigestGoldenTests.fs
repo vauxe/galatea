@@ -1,5 +1,6 @@
 module Galatea.App.RequestDigestGoldenTests
 
+open Galatea.Core
 open Expecto
 open Galatea.Protocol
 open Galatea.App.Backend
@@ -18,6 +19,7 @@ let private plain =
         text = "你好🌊"
         target = selector Change.Keep
         attachments = []
+        non_interactive = false
         context_only = false
         json_schema = None
         admission = MessageAdmission.Default
@@ -50,12 +52,12 @@ let private idleOverrides binding budget =
 let private extraDirectories =
     [
         {
-            path = AbsolutePath.create "/extra/docs"
-            access = WorkspaceAccessDto.ReadOnly
+            path = "/extra/docs"
+            access = WorkspaceAccess.ReadOnly
         }
         {
-            path = AbsolutePath.create "/extra/output"
-            access = WorkspaceAccessDto.ReadWrite
+            path = "/extra/output"
+            access = WorkspaceAccess.ReadWrite
         }
     ]
 
@@ -82,6 +84,30 @@ let tests =
     testList
         "IPC requestDigest golden/unit"
         [
+            testCase "turn interactivity and escalation overrides participate in request identity"
+            <| fun () ->
+                let requests =
+                    [
+                        plain
+                        { plain with non_interactive = true }
+                        for policy in [ EscalationPolicy.Auto; EscalationPolicy.Ask; EscalationPolicy.Deny ] do
+                            withSetup
+                                { SessionSetup.empty with
+                                    escalation = Some policy
+                                }
+
+                            idleOverrides
+                                (Some
+                                    { binding with
+                                        escalation = Some policy
+                                    })
+                                None
+                    ]
+
+                Expect.equal
+                    (requests |> List.map AgentRequests.requestDigest |> List.distinct |> List.length)
+                    requests.Length
+                    "distinct requests"
             for label, expected, request in
                 [
                     "selector and omitted effort",

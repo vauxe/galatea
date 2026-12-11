@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open Galatea.Protocol
 
 module internal HubActions =
@@ -17,12 +18,12 @@ module internal HubActions =
         session id state
         |> Option.bind (fun s ->
             match s.workspace, s.parent with
-            | WorkspaceSnapshot.Worktree(_, wt, _, _, SnapshotWorktreeState.Sealed, _, SnapshotAccess.ReadWrite),
+            | WorkspaceSnapshot.Worktree(_, wt, _, _, SnapshotWorktreeState.Sealed, _, WorkspaceAccess.ReadWrite),
               Some parent ->
                 session parent state
                 |> Option.bind (fun p ->
                     match p.workspace with
-                    | WorkspaceSnapshot.Dir(dir, SnapshotAccess.ReadWrite) -> Some(wt, dir)
+                    | WorkspaceSnapshot.Dir(dir, WorkspaceAccess.ReadWrite) -> Some(wt, dir)
                     | _ -> None)
             | _ -> None)
 
@@ -36,7 +37,7 @@ module internal HubActions =
                                          _,
                                          (SnapshotWorktreeState.Sealed | SnapshotWorktreeState.ReclaimPending),
                                          _,
-                                         SnapshotAccess.ReadWrite) -> Some wt
+                                         WorkspaceAccess.ReadWrite) -> Some wt
             | _ -> None)
 
     let private workspace action browser (panel: ClientPanel) (state: ClientSnapshot) =

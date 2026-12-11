@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.Buffers.Text
 open System.Globalization
@@ -27,7 +28,7 @@ type internal ProjectionContext =
         group: GroupId option
         worktree: WorktreeRecord option
         inlineToolFacts: StoredMessage -> string -> TaskFacts option
-        toolKind: string -> ToolKind option
+        isExternal: string -> bool
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: Session * string option -> string -> string -> string list option
         providerName: Settings -> string option
@@ -465,20 +466,14 @@ module internal BackendProjection =
                 | Ok(Some true) -> Some root
                 | _ -> None)
 
-    let private suggestedRules context (session: Session) (task: TaskRecord<_>) directory =
+    let persistableRules context (session: Session) (task: TaskRecord<_>) directory =
         if
-            session.settings.mode = PermissionMode.Plan
-            && context.toolKind task.name = Some ToolKind.External
+            task.name = "shell"
+            || (session.settings.mode = PermissionMode.Plan && context.isExternal task.name)
         then
             None
         else
             context.suggest (session, directory) task.name task.arguments
-
-    let persistableRules context session task directory =
-        if (hostCommand task).IsSome then
-            None
-        else
-            suggestedRules context session task directory
 
     let question context (session: Session) (task: ActiveTaskRecord) : QuestionSnapshot option =
         match task.state with
@@ -516,7 +511,7 @@ module internal BackendProjection =
                     None
                 | None ->
                     let arguments, _ = capped 24_576L task.arguments
-                    let rules = suggestedRules context session task directory
+                    let rules = persistableRules context session task directory
 
                     let text =
                         "Authorize "
@@ -563,7 +558,8 @@ module internal BackendProjection =
             model = settings.model
             reasoning_effort = settings.effort
             tools = Set.difference settings.tools Host.AutomaticToolNames |> Set.toList
-            permission_mode = PermissionModes.ofCore settings.mode
+            permission_mode = settings.mode
+            escalation = settings.escalation
         }
 
     let worktreeState =
@@ -603,17 +599,10 @@ module internal BackendProjection =
             workspace =
                 match session.settings.workspace with
                 | Workspace.None -> WorkspaceSnapshot.None
-                | Workspace.Dir(path, access) ->
-                    WorkspaceSnapshot.Dir(
-                        path,
-                        if access = WorkspaceAccess.ReadOnly then
-                            SnapshotAccess.ReadOnly
-                        else
-                            SnapshotAccess.ReadWrite
-                    )
+                | Workspace.Dir(path, access) -> WorkspaceSnapshot.Dir(path, access)
                 | Workspace.Worktree(wt, access) ->
                     match (worktree: WorktreeRecord option) with
-                    | None -> WorkspaceSnapshot.Dir(wt.path, SnapshotAccess.ReadOnly)
+                    | None -> WorkspaceSnapshot.Dir(wt.path, WorkspaceAccess.ReadOnly)
                     | Some record ->
                         WorkspaceSnapshot.Worktree(
                             wt.path,
@@ -622,21 +611,9 @@ module internal BackendProjection =
                             wt.baseCommit,
                             worktreeState record.state,
                             record.diffSummary,
-                            if access = WorkspaceAccess.ReadOnly then
-                                SnapshotAccess.ReadOnly
-                            else
-                                SnapshotAccess.ReadWrite
+                            access
                         )
-            extra_dirs =
-                session.settings.extraDirs
-                |> List.map (fun extra ->
-                    {
-                        path = AbsolutePath.create extra.path
-                        access =
-                            match extra.access with
-                            | WorkspaceAccess.ReadOnly -> SnapshotAccess.ReadOnly
-                            | WorkspaceAccess.ReadWrite -> SnapshotAccess.ReadWrite
-                    })
+            extra_dirs = session.settings.extraDirs
             head = session.head |> Option.map messageText
             state = runState state
             stepping = stepping

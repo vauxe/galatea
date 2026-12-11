@@ -1,5 +1,6 @@
 module Galatea.App.TerminalInteractionTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -308,7 +309,7 @@ let private editorSuspendTest =
 
                                 let initial =
                                     { initial with
-                                        workspace = WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite)
+                                        workspace = WorkspaceSnapshot.Dir(root, WorkspaceAccess.ReadWrite)
                                     }
 
                                 do!
@@ -456,7 +457,7 @@ let private editorSocketBurstTest =
                 let session =
                     { initial with
                         state = SessionRunState.Running
-                        workspace = WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite)
+                        workspace = WorkspaceSnapshot.Dir(root, WorkspaceAccess.ReadWrite)
                     }
 
                 notify (
@@ -1999,7 +2000,7 @@ let tests =
                                                         workspace =
                                                             WorkspaceSnapshot.Dir(
                                                                 Path.GetTempPath(),
-                                                                SnapshotAccess.ReadWrite
+                                                                WorkspaceAccess.ReadWrite
                                                             )
                                                         head = Some "2"
                                                         context.window_tokens = 10000L
@@ -3420,7 +3421,7 @@ let tests =
                                         { QueryResponseFixtures.snapshot rootId with
                                             selector = (Message.selector message).Value
                                             binding.model = "review-model"
-                                            workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
+                                            workspace = WorkspaceSnapshot.Dir(directory, WorkspaceAccess.ReadWrite)
                                             context.window_tokens = 10000L
                                         }
 
@@ -3609,7 +3610,7 @@ let tests =
                                                                     box (
                                                                         WorkspaceSnapshot.Dir(
                                                                             directory,
-                                                                            SnapshotAccess.ReadWrite
+                                                                            WorkspaceAccess.ReadWrite
                                                                         )
                                                                     )
                                                                 ])
@@ -3628,7 +3629,7 @@ let tests =
                                                                     box (
                                                                         WorkspaceSnapshot.Dir(
                                                                             directory,
-                                                                            SnapshotAccess.ReadWrite
+                                                                            WorkspaceAccess.ReadWrite
                                                                         )
                                                                     )
                                                                 ])

@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
@@ -20,6 +21,7 @@ module internal ModelFixture =
             extraDirs = []
             tools = Set.ofList tools
             mode = mode
+            escalation = EscalationPolicy.Auto
         }
 
     /// A text turn that stops for tool use exactly when it calls tools.

@@ -1,5 +1,6 @@
 module Galatea.App.ClientSettingsTests
 
+open Galatea.Core
 open Galatea.App.Fixtures
 open Galatea.App.Providers
 open Galatea.App.Common
@@ -372,7 +373,7 @@ let private integrationTests =
                     let live =
                         """{"providers":{"a":{"kind":"openai","key_env":"KEY_A"},"b":{"kind":"anthropic","key_env":"KEY_B"}},
                           "model":{"provider":"a","model":"main"},"classifier_model":{"provider":"b","model":"review","max_tokens":1024},
-                          "permissions":{"mode":"ask","deny":["shell(excluded)"]},"shell":{"pass_env":["TASK_SETTING"]},
+                          "permissions":{"mode":"default","escalation":"ask","deny":["shell(network)"]},"shell":{"pass_env":["TASK_SETTING"]},
                           "hooks":{"stop":[{"command":"true"}]}}"""
 
                     let configured = update before.version live |> ok
@@ -382,7 +383,7 @@ let private integrationTests =
                     Expect.contains configured.provider_models["a"] "main" "main choice tagged with provider"
                     Expect.contains configured.provider_models["b"] "review" "classifier choice tagged with provider"
                     Expect.equal state.Current.classifierModel.Value.provider "b" "classifier uses named provider"
-                    Expect.equal state.Current.permissions.mode Galatea.Agent.PermissionMode.Ask "permission snapshot"
+                    Expect.equal state.Current.permissions.mode PermissionMode.Default "permission snapshot"
                     Expect.equal state.Current.passEnvironment (set [ "TASK_SETTING" ]) "shell snapshot"
                     Expect.equal state.Current.hooks.stop.Head.command "true" "hook snapshot"
 
@@ -2628,6 +2629,29 @@ let private classifierConfig =
     testList
         "classifier configuration/unit"
         [
+            testCase "shell rules accept scopes for ask and deny only and reject command syntax"
+            <| fun () ->
+                let parse section rule =
+                    Config.parse ($"""{{"permissions":{{"{section}":["{rule}"]}}}}""")
+
+                for section in [ "allow"; "ask"; "deny" ] do
+                    Expect.isOk (parse section "shell") "bare shell"
+
+                    for scope in [ "offline"; "network"; "unsandboxed" ] do
+                        let result = parse section $"shell({scope})"
+
+                        if section = "allow" then
+                            Expect.isError result "no persistent scope allow"
+                        else
+                            Expect.isOk result "scope rule"
+
+                    for rule in [ "shell(git *)"; "shell()"; "shell(*)" ] do
+                        match parse section rule with
+                        | Ok _ -> failtest "accepted a command rule"
+                        | Error reason ->
+                            Expect.stringContains reason "permissions.classifier_allow" "allow guidance"
+                            Expect.stringContains reason "permissions.classifier_block" "block guidance"
+
             testCase "omitted guidance stays empty and configured guidance is trimmed in order"
             <| fun () ->
                 let legacy = Config.parse "{}" |> ok
@@ -2715,14 +2739,15 @@ let private reasoningSummaryConfig =
                 let settings: Galatea.Agent.Settings =
                     {
                         providerProfile = profile
-                        workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                        workspace = Galatea.Agent.Workspace.Dir("/tmp", WorkspaceAccess.ReadWrite)
                         extraDirs = []
                         profile = None
                         rawPrompt = false
                         model = "m"
                         effort = None
                         tools = Set.empty
-                        mode = Galatea.Agent.PermissionMode.Ask
+                        mode = PermissionMode.Default
+                        escalation = EscalationPolicy.Ask
                         instructions = None
                     }
 
@@ -2748,14 +2773,15 @@ let private reasoningSummaryConfig =
                 let settings: Galatea.Agent.Settings =
                     {
                         providerProfile = profile
-                        workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                        workspace = Galatea.Agent.Workspace.Dir("/tmp", WorkspaceAccess.ReadWrite)
                         extraDirs = []
                         profile = None
                         rawPrompt = false
                         model = "m"
                         effort = None
                         tools = Set.empty
-                        mode = Galatea.Agent.PermissionMode.Ask
+                        mode = PermissionMode.Default
+                        escalation = EscalationPolicy.Ask
                         instructions = None
                     }
 

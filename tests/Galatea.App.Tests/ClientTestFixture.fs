@@ -1,5 +1,6 @@
 module internal Galatea.App.ClientTestFixture
 
+open Galatea.Core
 open System.Collections.Generic
 open Expecto
 open Galatea.Protocol
@@ -22,6 +23,29 @@ let receive frame state =
     update (ClientEvent.Received frame) state
 
 let note frame state = receive frame state |> fst
+
+let resolveProfile (state, effects) =
+    let id, name =
+        effects
+        |> List.pick (function
+            | ClientEffect.Send(Request.Profile(id, ProfileRequest.Get name)) -> Some(id, name.value)
+            | _ -> None)
+
+    let profile: Profile =
+        {
+            name = name
+            display_name = None
+            provider = None
+            model = None
+            reasoning_effort = None
+            permission_mode = Some PermissionMode.Bypass
+            escalation = Some EscalationPolicy.Auto
+            tools = None
+            raw_prompt = None
+            system_prompt = "Review"
+        }
+
+    note (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Found profile))) state
 
 let private projectState selector = ClientState.create "/project" selector
 
@@ -234,7 +258,7 @@ module View =
             binding.provider = Some "custom-provider"
             binding.model = "Custom/Model-ID"
             binding.reasoning_effort = Some "high"
-            binding.permission_mode = SessionPermissionMode.Auto
+            binding.permission_mode = PermissionMode.Default
             tokens_charged = 12000L
             context.estimated_tokens = Some 18000L
             context.window_tokens = 100000L

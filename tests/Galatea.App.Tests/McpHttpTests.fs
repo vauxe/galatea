@@ -1,5 +1,6 @@
 module Galatea.App.McpHttpTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -22,6 +23,7 @@ let private mountOptions transport =
     {
         prefix = "fixture"
         required = true
+        readOnly = false
         discoveryTimeout = TimeSpan.FromSeconds 3.
         callTimeout = TimeSpan.FromSeconds 3.
         transport = transport
@@ -38,17 +40,19 @@ let private context: ToolContext =
                 instructions = None
                 model = ""
                 effort = None
-                workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
+                workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), WorkspaceAccess.ReadWrite)
                 extraDirs = []
                 profile = None
                 rawPrompt = false
                 tools = Set.empty
-                mode = PermissionMode.Auto
+                mode = PermissionMode.Default
+                escalation = EscalationPolicy.Auto
             }
         directory = Some "/"
         sessionDirectory = "/"
         worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
         reviewedPath = None
+        offeredTools = fun () -> []
         commitObservation = fun commit -> commit ()
         yieldTurn = ignore
         write = ignore
@@ -242,11 +246,112 @@ let private validateTool (tool: ToolAdapter) =
     Expect.equal tool.spec.name "mcp__fixture__echo" "tool names include the mount prefix"
     Expect.equal tool.spec.schema """{"type":"object"}""" "input schema is normalized"
     Expect.equal tool.spec.description "Echo." "description is published"
-    Expect.equal tool.kind ToolKind.External "MCP tools require external authority"
+    Expect.equal tool.effect ToolEffect.HostOrExternal "MCP tools require external authority"
     Expect.equal (tool.inlineWait "{}") (ToolInlineWait.milliseconds 30000u) "inline wait"
 
 let private stdioCases =
     [
+        testCaseTask "only configured MCP read_only grants workspace-free read access"
+        <| fun () ->
+            task {
+                let annotated =
+                    """{"name":"echo","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"""
+
+                let scope: Scope =
+                    {
+                        directory = None
+                        sessionDirectory = "/session"
+                        projectMemory = None
+                        worktreeRoot = None
+                        readablePaths = []
+                        deniedPaths = []
+                        extraDirs = []
+                        readOnlyExtraPaths = []
+                        protectedPaths = []
+                        home = "/home"
+                    }
+
+                for trusted in [ false; true ] do
+                    let entry =
+                        TestJson.objectValue
+                            [
+                                "prefix", box "fixture"
+                                "command", box "/bin/sh"
+                                "args", box [ "-c"; stdioScript; "fixture"; listResult [ annotated ] ]
+                                if trusted then
+                                    "read_only", box true
+                            ]
+
+                    let configuration =
+                        TestJson.objectValue [ "mcp", box [ entry ] ]
+                        |> TestJson.text
+                        |> Config.parse
+                        |> Result.defaultWith failtest
+
+                    let! mounted =
+                        McpToolAdapters.mount
+                            (ExecutionEnvironment.keepEnvironment Set.empty)
+                            noImages
+                            configuration.mcp.Head
+                            CancellationToken.None
+
+                    use mount = mounted |> Result.defaultWith failtest
+                    let tool = List.exactlyOne mount.tools
+
+                    Expect.equal
+                        tool.effect
+                        (if trusted then
+                             ToolEffect.ReadOnly
+                         else
+                             ToolEffect.HostOrExternal)
+                        "user-controlled effect"
+
+                    Expect.equal tool.requiresWorkspace (not trusted) "workspace requirement"
+
+                    let subject =
+                        {
+                            tool = tool.spec.name
+                            effect = tool.effect
+                            target = Target.Nothing
+                        }
+
+                    for mode in [ PermissionMode.Plan; PermissionMode.Default ] do
+                        let caps =
+                            {
+                                workspace = Workspace.None
+                                mode = mode
+                                isChild = false
+                                allowUnsandboxed = false
+                            }
+
+                        let tools = ToolCatalog.SelectAdapters(ToolSnapshot.defaults mount.tools, caps)
+
+                        Expect.equal
+                            (tools.ContainsKey tool.spec.name)
+                            trusted
+                            "only trusted mounts advertised without a workspace"
+
+                        let child =
+                            { caps with
+                                workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
+                                isChild = true
+                            }
+
+                        Expect.isEmpty
+                            (ToolCatalog.SelectAdapters(ToolSnapshot.defaults mount.tools, child))
+                            "external tools stay root-only"
+
+                        let decision =
+                            Permissions.decide mode EscalationPolicy.Ask Permissions.empty scope subject
+
+                        Expect.equal
+                            decision
+                            (if trusted then Decision.Allow else Decision.Ask)
+                            "server hints grant no trust"
+
+                    do! mount.close ()
+            }
+
         testCaseTask "MCP stdio forwards only the configured host variable names"
         <| fun () ->
             task {

@@ -4,6 +4,7 @@ module internal Galatea.Protocol.ProtocolCodecs
 open System
 open System.Text.Json
 open Galatea.App.Common
+open Galatea.Core
 
 module J = JsonCodec
 
@@ -282,13 +283,13 @@ let sessionRunState =
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
-let sessionPermissionMode =
-    [
-        SessionPermissionMode.Auto
-        SessionPermissionMode.Ask
-        SessionPermissionMode.Plan
-        SessionPermissionMode.Bypass
-    ]
+let permissionMode =
+    [ PermissionMode.Plan; PermissionMode.Default; PermissionMode.Bypass ]
+    |> List.map (fun value -> value, value.key)
+    |> J.enumeration
+
+let escalationPolicy =
+    [ EscalationPolicy.Auto; EscalationPolicy.Ask; EscalationPolicy.Deny ]
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
@@ -1297,18 +1298,18 @@ let historyRead: J.Codec<HistoryRead> =
 
     J.codec write read
 
-let snapshotAccess =
-    [ SnapshotAccess.ReadOnly; SnapshotAccess.ReadWrite ]
+let workspaceAccess =
+    [ WorkspaceAccess.ReadOnly; WorkspaceAccess.ReadWrite ]
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
-let extraDirDto: J.Codec<ExtraDirDto> =
+let extraDir: J.Codec<ExtraDir> =
     let name0 = JsonEncodedText.Encode "path"
     let name1 = JsonEncodedText.Encode "access"
-    let fieldCodec0 = AbsolutePath.codec
-    let fieldCodec1 = snapshotAccess
+    let fieldCodec0 = (AbsolutePath.codec |> J.imap _.value AbsolutePath.create)
+    let fieldCodec1 = workspaceAccess
 
-    let write (w: Utf8JsonWriter) (value: ExtraDirDto) =
+    let write (w: Utf8JsonWriter) (value: ExtraDir) =
         w.WriteStartObject()
         J.writeName w "path" name0
         J.encode fieldCodec0 w value.path
@@ -1357,7 +1358,7 @@ let extraDirDto: J.Codec<ExtraDirDto> =
     J.codec write read
 
 let extraDirs =
-    J.arrayLength 0 ClientLimits.maxExtraDirs extraDirDto
+    J.arrayLength 0 ClientLimits.maxExtraDirs extraDir
     |> J.imap Array.toList List.toArray
 
 let bindingRequest: J.Codec<BindingRequest> =
@@ -1367,15 +1368,17 @@ let bindingRequest: J.Codec<BindingRequest> =
     let name3 = JsonEncodedText.Encode "workdir"
     let name4 = JsonEncodedText.Encode "tools"
     let name5 = JsonEncodedText.Encode "permission_mode"
-    let name6 = JsonEncodedText.Encode "extra_dirs"
+    let name6 = JsonEncodedText.Encode "escalation"
+    let name7 = JsonEncodedText.Encode "extra_dirs"
     let fieldCodec0 = identity
     let fieldCodec1 = identity
     let fieldCodec2 = effortChange
     let fallback2 = J.validatedFallback fieldCodec2 Change.Keep
     let fieldCodec3 = AbsolutePath.codec
     let fieldCodec4 = toolNames
-    let fieldCodec5 = sessionPermissionMode
-    let fieldCodec6 = extraDirs
+    let fieldCodec5 = permissionMode
+    let fieldCodec6 = escalationPolicy
+    let fieldCodec7 = extraDirs
 
     let write (w: Utf8JsonWriter) (value: BindingRequest) =
         w.WriteStartObject()
@@ -1414,10 +1417,16 @@ let bindingRequest: J.Codec<BindingRequest> =
             J.encode fieldCodec5 w item
         | None -> ()
 
+        match value.escalation with
+        | Some item ->
+            J.writeName w "escalation" name6
+            J.encode fieldCodec6 w item
+        | None -> ()
+
         match value.extra_dirs with
         | Some item ->
-            J.writeName w "extra_dirs" name6
-            J.encode fieldCodec6 w item
+            J.writeName w "extra_dirs" name7
+            J.encode fieldCodec7 w item
         | None -> ()
 
         w.WriteEndObject()
@@ -1433,6 +1442,7 @@ let bindingRequest: J.Codec<BindingRequest> =
             let mutable slot4 = ValueNone
             let mutable slot5 = ValueNone
             let mutable slot6 = ValueNone
+            let mutable slot7 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -1456,7 +1466,9 @@ let bindingRequest: J.Codec<BindingRequest> =
                 elif property.NameEquals name5.EncodedUtf8Bytes then
                     failure <- J.storeField path "permission_mode" property.Value &slot5
                 elif property.NameEquals name6.EncodedUtf8Bytes then
-                    failure <- J.storeField path "extra_dirs" property.Value &slot6
+                    failure <- J.storeField path "escalation" property.Value &slot6
+                elif property.NameEquals name7.EncodedUtf8Bytes then
+                    failure <- J.storeField path "extra_dirs" property.Value &slot7
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -1465,7 +1477,8 @@ let bindingRequest: J.Codec<BindingRequest> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
-                    let value6 = J.readOptional path "extra_dirs" fieldCodec6 slot6 &failure
+                    let value7 = J.readOptional path "extra_dirs" fieldCodec7 slot7 &failure
+                    let value6 = J.readOptional path "escalation" fieldCodec6 slot6 &failure
                     let value5 = J.readOptional path "permission_mode" fieldCodec5 slot5 &failure
                     let value4 = J.readOptional path "tools" fieldCodec4 slot4 &failure
                     let value3 = J.readOptional path "workdir" fieldCodec3 slot3 &failure
@@ -1487,7 +1500,8 @@ let bindingRequest: J.Codec<BindingRequest> =
                                 workdir = value3
                                 tools = value4
                                 permission_mode = value5
-                                extra_dirs = value6
+                                escalation = value6
+                                extra_dirs = value7
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -3720,22 +3734,24 @@ let mcpHeaderDto: J.Codec<McpHeaderDto> =
 let mcpMountDto: J.Codec<McpMountDto> =
     let name0 = JsonEncodedText.Encode "prefix"
     let name1 = JsonEncodedText.Encode "required"
-    let name2 = JsonEncodedText.Encode "auth"
-    let name3 = JsonEncodedText.Encode "command"
-    let name4 = JsonEncodedText.Encode "args"
-    let name5 = JsonEncodedText.Encode "env"
-    let name6 = JsonEncodedText.Encode "url"
-    let name7 = JsonEncodedText.Encode "headers"
+    let name2 = JsonEncodedText.Encode "read_only"
+    let name3 = JsonEncodedText.Encode "auth"
+    let name4 = JsonEncodedText.Encode "command"
+    let name5 = JsonEncodedText.Encode "args"
+    let name6 = JsonEncodedText.Encode "env"
+    let name7 = JsonEncodedText.Encode "url"
+    let name8 = JsonEncodedText.Encode "headers"
     let fieldCodec0 = J.string
     let fieldCodec1 = J.bool
-    let fieldCodec2 = mcpAuthDto
-    let fieldCodec3 = J.string
-    let fieldCodec4 = (J.list J.string)
+    let fieldCodec2 = J.bool
+    let fieldCodec3 = mcpAuthDto
+    let fieldCodec4 = J.string
     let fieldCodec5 = (J.list J.string)
-    let fieldCodec6 = J.string
-    let fieldCodec7 = (J.list mcpHeaderDto)
+    let fieldCodec6 = (J.list J.string)
+    let fieldCodec7 = J.string
+    let fieldCodec8 = (J.list mcpHeaderDto)
 
-    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6, value7) =
+    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6, value7, value8) =
         w.WriteStartObject()
         J.writeName w "prefix" name0
         J.encode fieldCodec0 w value0
@@ -3748,38 +3764,44 @@ let mcpMountDto: J.Codec<McpMountDto> =
 
         match value2 with
         | Some item ->
-            J.writeName w "auth" name2
+            J.writeName w "read_only" name2
             J.encode fieldCodec2 w item
         | None -> ()
 
         match value3 with
         | Some item ->
-            J.writeName w "command" name3
+            J.writeName w "auth" name3
             J.encode fieldCodec3 w item
         | None -> ()
 
         match value4 with
         | Some item ->
-            J.writeName w "args" name4
+            J.writeName w "command" name4
             J.encode fieldCodec4 w item
         | None -> ()
 
         match value5 with
         | Some item ->
-            J.writeName w "env" name5
+            J.writeName w "args" name5
             J.encode fieldCodec5 w item
         | None -> ()
 
         match value6 with
         | Some item ->
-            J.writeName w "url" name6
+            J.writeName w "env" name6
             J.encode fieldCodec6 w item
         | None -> ()
 
         match value7 with
         | Some item ->
-            J.writeName w "headers" name7
+            J.writeName w "url" name7
             J.encode fieldCodec7 w item
+        | None -> ()
+
+        match value8 with
+        | Some item ->
+            J.writeName w "headers" name8
+            J.encode fieldCodec8 w item
         | None -> ()
 
         w.WriteEndObject()
@@ -3796,6 +3818,7 @@ let mcpMountDto: J.Codec<McpMountDto> =
             let mutable slot5 = ValueNone
             let mutable slot6 = ValueNone
             let mutable slot7 = ValueNone
+            let mutable slot8 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -3811,17 +3834,19 @@ let mcpMountDto: J.Codec<McpMountDto> =
                 elif property.NameEquals name1.EncodedUtf8Bytes then
                     failure <- J.storeField path "required" property.Value &slot1
                 elif property.NameEquals name2.EncodedUtf8Bytes then
-                    failure <- J.storeField path "auth" property.Value &slot2
+                    failure <- J.storeField path "read_only" property.Value &slot2
                 elif property.NameEquals name3.EncodedUtf8Bytes then
-                    failure <- J.storeField path "command" property.Value &slot3
+                    failure <- J.storeField path "auth" property.Value &slot3
                 elif property.NameEquals name4.EncodedUtf8Bytes then
-                    failure <- J.storeField path "args" property.Value &slot4
+                    failure <- J.storeField path "command" property.Value &slot4
                 elif property.NameEquals name5.EncodedUtf8Bytes then
-                    failure <- J.storeField path "env" property.Value &slot5
+                    failure <- J.storeField path "args" property.Value &slot5
                 elif property.NameEquals name6.EncodedUtf8Bytes then
-                    failure <- J.storeField path "url" property.Value &slot6
+                    failure <- J.storeField path "env" property.Value &slot6
                 elif property.NameEquals name7.EncodedUtf8Bytes then
-                    failure <- J.storeField path "headers" property.Value &slot7
+                    failure <- J.storeField path "url" property.Value &slot7
+                elif property.NameEquals name8.EncodedUtf8Bytes then
+                    failure <- J.storeField path "headers" property.Value &slot8
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -3830,53 +3855,64 @@ let mcpMountDto: J.Codec<McpMountDto> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
-                    let value7 = J.readOptional path "headers" fieldCodec7 slot7 &failure
-                    let value6 = J.readOptional path "url" fieldCodec6 slot6 &failure
-                    let value5 = J.readOptional path "env" fieldCodec5 slot5 &failure
-                    let value4 = J.readOptional path "args" fieldCodec4 slot4 &failure
-                    let value3 = J.readOptional path "command" fieldCodec3 slot3 &failure
-                    let value2 = J.readOptional path "auth" fieldCodec2 slot2 &failure
+                    let value8 = J.readOptional path "headers" fieldCodec8 slot8 &failure
+                    let value7 = J.readOptional path "url" fieldCodec7 slot7 &failure
+                    let value6 = J.readOptional path "env" fieldCodec6 slot6 &failure
+                    let value5 = J.readOptional path "args" fieldCodec5 slot5 &failure
+                    let value4 = J.readOptional path "command" fieldCodec4 slot4 &failure
+                    let value3 = J.readOptional path "auth" fieldCodec3 slot3 &failure
+                    let value2 = J.readOptional path "read_only" fieldCodec2 slot2 &failure
                     let value1 = J.readOptional path "required" fieldCodec1 slot1 &failure
                     let value0 = J.readPresent path "prefix" fieldCodec0 slot0 &failure
                     J.checkRequired path "prefix" slot0 &failure
 
                     match failure with
                     | ValueSome detail -> Error detail
-                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6, value7)
+                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6, value7, value8)
                 | name -> J.fieldError path name "is not a known field"
 
     J.codec write read
     |> J.tryMap
         (function
-        | prefix, required, None, Some command, args, env, None, None ->
-            Ok(McpMountDto.Stdio(prefix, required, command, args, env))
-        | prefix, required, auth, None, None, None, Some url, headers ->
-            Ok(McpMountDto.Http(prefix, required, url, auth, headers))
-        | _, _, Some _, Some _, _, _, None, _ -> Error "auth is only supported for HTTP MCP."
-        | _, _, _, Some _, _, _, None, Some _ -> Error "headers are only supported for HTTP MCP."
-        | _, _, _, None, Some _, _, Some _, _ -> Error "args is not accepted by HTTP MCP."
-        | _, _, _, None, _, Some _, Some _, _ -> Error "env is not accepted by HTTP MCP."
+        | prefix, required, readOnly, None, Some command, args, env, None, None ->
+            Ok(McpMountDto.Stdio(prefix, required, readOnly, command, args, env))
+        | prefix, required, readOnly, auth, None, None, None, Some url, headers ->
+            Ok(McpMountDto.Http(prefix, required, readOnly, url, auth, headers))
+        | _, _, _, Some _, Some _, _, _, None, _ -> Error "auth is only supported for HTTP MCP."
+        | _, _, _, _, Some _, _, _, None, Some _ -> Error "headers are only supported for HTTP MCP."
+        | _, _, _, _, None, Some _, _, Some _, _ -> Error "args is not accepted by HTTP MCP."
+        | _, _, _, _, None, _, Some _, Some _, _ -> Error "env is not accepted by HTTP MCP."
         | _ -> Error "needs exactly one of command or url.")
         (fun value ->
-            value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url, value.headers)
+            value.prefix,
+            value.required,
+            value.read_only,
+            value.auth,
+            value.command,
+            value.args,
+            value.env,
+            value.url,
+            value.headers)
 
 let permissionsDto: J.Codec<PermissionsDto> =
     let name0 = JsonEncodedText.Encode "mode"
-    let name1 = JsonEncodedText.Encode "allow_unsandboxed"
-    let name2 = JsonEncodedText.Encode "allow"
-    let name3 = JsonEncodedText.Encode "ask"
-    let name4 = JsonEncodedText.Encode "deny"
-    let name5 = JsonEncodedText.Encode "classifier_environment"
-    let name6 = JsonEncodedText.Encode "classifier_allow"
-    let name7 = JsonEncodedText.Encode "classifier_block"
-    let fieldCodec0 = sessionPermissionMode
-    let fieldCodec1 = J.bool
-    let fieldCodec2 = (J.list J.string)
+    let name1 = JsonEncodedText.Encode "escalation"
+    let name2 = JsonEncodedText.Encode "allow_unsandboxed"
+    let name3 = JsonEncodedText.Encode "allow"
+    let name4 = JsonEncodedText.Encode "ask"
+    let name5 = JsonEncodedText.Encode "deny"
+    let name6 = JsonEncodedText.Encode "classifier_environment"
+    let name7 = JsonEncodedText.Encode "classifier_allow"
+    let name8 = JsonEncodedText.Encode "classifier_block"
+    let fieldCodec0 = permissionMode
+    let fieldCodec1 = escalationPolicy
+    let fieldCodec2 = J.bool
     let fieldCodec3 = (J.list J.string)
     let fieldCodec4 = (J.list J.string)
     let fieldCodec5 = (J.list J.string)
     let fieldCodec6 = (J.list J.string)
     let fieldCodec7 = (J.list J.string)
+    let fieldCodec8 = (J.list J.string)
 
     let write (w: Utf8JsonWriter) (value: PermissionsDto) =
         w.WriteStartObject()
@@ -3887,46 +3923,52 @@ let permissionsDto: J.Codec<PermissionsDto> =
             J.encode fieldCodec0 w item
         | None -> ()
 
+        match value.escalation with
+        | Some item ->
+            J.writeName w "escalation" name1
+            J.encode fieldCodec1 w item
+        | None -> ()
+
         match value.allow_unsandboxed with
         | Some item ->
-            J.writeName w "allow_unsandboxed" name1
-            J.encode fieldCodec1 w item
+            J.writeName w "allow_unsandboxed" name2
+            J.encode fieldCodec2 w item
         | None -> ()
 
         match value.allow with
         | Some item ->
-            J.writeName w "allow" name2
-            J.encode fieldCodec2 w item
+            J.writeName w "allow" name3
+            J.encode fieldCodec3 w item
         | None -> ()
 
         match value.ask with
         | Some item ->
-            J.writeName w "ask" name3
-            J.encode fieldCodec3 w item
+            J.writeName w "ask" name4
+            J.encode fieldCodec4 w item
         | None -> ()
 
         match value.deny with
         | Some item ->
-            J.writeName w "deny" name4
-            J.encode fieldCodec4 w item
+            J.writeName w "deny" name5
+            J.encode fieldCodec5 w item
         | None -> ()
 
         match value.classifier_environment with
         | Some item ->
-            J.writeName w "classifier_environment" name5
-            J.encode fieldCodec5 w item
+            J.writeName w "classifier_environment" name6
+            J.encode fieldCodec6 w item
         | None -> ()
 
         match value.classifier_allow with
         | Some item ->
-            J.writeName w "classifier_allow" name6
-            J.encode fieldCodec6 w item
+            J.writeName w "classifier_allow" name7
+            J.encode fieldCodec7 w item
         | None -> ()
 
         match value.classifier_block with
         | Some item ->
-            J.writeName w "classifier_block" name7
-            J.encode fieldCodec7 w item
+            J.writeName w "classifier_block" name8
+            J.encode fieldCodec8 w item
         | None -> ()
 
         w.WriteEndObject()
@@ -3943,6 +3985,7 @@ let permissionsDto: J.Codec<PermissionsDto> =
             let mutable slot5 = ValueNone
             let mutable slot6 = ValueNone
             let mutable slot7 = ValueNone
+            let mutable slot8 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -3956,19 +3999,21 @@ let permissionsDto: J.Codec<PermissionsDto> =
                 elif property.NameEquals name0.EncodedUtf8Bytes then
                     failure <- J.storeField path "mode" property.Value &slot0
                 elif property.NameEquals name1.EncodedUtf8Bytes then
-                    failure <- J.storeField path "allow_unsandboxed" property.Value &slot1
+                    failure <- J.storeField path "escalation" property.Value &slot1
                 elif property.NameEquals name2.EncodedUtf8Bytes then
-                    failure <- J.storeField path "allow" property.Value &slot2
+                    failure <- J.storeField path "allow_unsandboxed" property.Value &slot2
                 elif property.NameEquals name3.EncodedUtf8Bytes then
-                    failure <- J.storeField path "ask" property.Value &slot3
+                    failure <- J.storeField path "allow" property.Value &slot3
                 elif property.NameEquals name4.EncodedUtf8Bytes then
-                    failure <- J.storeField path "deny" property.Value &slot4
+                    failure <- J.storeField path "ask" property.Value &slot4
                 elif property.NameEquals name5.EncodedUtf8Bytes then
-                    failure <- J.storeField path "classifier_environment" property.Value &slot5
+                    failure <- J.storeField path "deny" property.Value &slot5
                 elif property.NameEquals name6.EncodedUtf8Bytes then
-                    failure <- J.storeField path "classifier_allow" property.Value &slot6
+                    failure <- J.storeField path "classifier_environment" property.Value &slot6
                 elif property.NameEquals name7.EncodedUtf8Bytes then
-                    failure <- J.storeField path "classifier_block" property.Value &slot7
+                    failure <- J.storeField path "classifier_allow" property.Value &slot7
+                elif property.NameEquals name8.EncodedUtf8Bytes then
+                    failure <- J.storeField path "classifier_block" property.Value &slot8
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -3977,13 +4022,14 @@ let permissionsDto: J.Codec<PermissionsDto> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
-                    let value7 = J.readOptional path "classifier_block" fieldCodec7 slot7 &failure
-                    let value6 = J.readOptional path "classifier_allow" fieldCodec6 slot6 &failure
-                    let value5 = J.readOptional path "classifier_environment" fieldCodec5 slot5 &failure
-                    let value4 = J.readOptional path "deny" fieldCodec4 slot4 &failure
-                    let value3 = J.readOptional path "ask" fieldCodec3 slot3 &failure
-                    let value2 = J.readOptional path "allow" fieldCodec2 slot2 &failure
-                    let value1 = J.readOptional path "allow_unsandboxed" fieldCodec1 slot1 &failure
+                    let value8 = J.readOptional path "classifier_block" fieldCodec8 slot8 &failure
+                    let value7 = J.readOptional path "classifier_allow" fieldCodec7 slot7 &failure
+                    let value6 = J.readOptional path "classifier_environment" fieldCodec6 slot6 &failure
+                    let value5 = J.readOptional path "deny" fieldCodec5 slot5 &failure
+                    let value4 = J.readOptional path "ask" fieldCodec4 slot4 &failure
+                    let value3 = J.readOptional path "allow" fieldCodec3 slot3 &failure
+                    let value2 = J.readOptional path "allow_unsandboxed" fieldCodec2 slot2 &failure
+                    let value1 = J.readOptional path "escalation" fieldCodec1 slot1 &failure
                     let value0 = J.readOptional path "mode" fieldCodec0 slot0 &failure
 
                     match failure with
@@ -3992,13 +4038,14 @@ let permissionsDto: J.Codec<PermissionsDto> =
                         Ok
                             {
                                 mode = value0
-                                allow_unsandboxed = value1
-                                allow = value2
-                                ask = value3
-                                deny = value4
-                                classifier_environment = value5
-                                classifier_allow = value6
-                                classifier_block = value7
+                                escalation = value1
+                                allow_unsandboxed = value2
+                                allow = value3
+                                ask = value4
+                                deny = value5
+                                classifier_environment = value6
+                                classifier_allow = value7
+                                classifier_block = value8
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -6293,11 +6340,13 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
     let name2 = JsonEncodedText.Encode "reasoning_effort"
     let name3 = JsonEncodedText.Encode "tools"
     let name4 = JsonEncodedText.Encode "permission_mode"
+    let name5 = JsonEncodedText.Encode "escalation"
     let fieldCodec0 = J.string
     let fieldCodec1 = J.string
     let fieldCodec2 = J.string
     let fieldCodec3 = (J.list J.string)
-    let fieldCodec4 = sessionPermissionMode
+    let fieldCodec4 = permissionMode
+    let fieldCodec5 = escalationPolicy
 
     let write (w: Utf8JsonWriter) (value: BindingSnapshot) =
         w.WriteStartObject()
@@ -6321,6 +6370,8 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
         J.encode fieldCodec3 w value.tools
         J.writeName w "permission_mode" name4
         J.encode fieldCodec4 w value.permission_mode
+        J.writeName w "escalation" name5
+        J.encode fieldCodec5 w value.escalation
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -6332,6 +6383,7 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
             let mutable slot2 = ValueNone
             let mutable slot3 = ValueNone
             let mutable slot4 = ValueNone
+            let mutable slot5 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -6352,6 +6404,8 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
                     failure <- J.storeField path "tools" property.Value &slot3
                 elif property.NameEquals name4.EncodedUtf8Bytes then
                     failure <- J.storeField path "permission_mode" property.Value &slot4
+                elif property.NameEquals name5.EncodedUtf8Bytes then
+                    failure <- J.storeField path "escalation" property.Value &slot5
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -6360,6 +6414,7 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value5 = J.readPresent path "escalation" fieldCodec5 slot5 &failure
                     let value4 = J.readPresent path "permission_mode" fieldCodec4 slot4 &failure
                     let value3 = J.readPresent path "tools" fieldCodec3 slot3 &failure
                     let value2 = J.readOptional path "reasoning_effort" fieldCodec2 slot2 &failure
@@ -6368,6 +6423,7 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
                     J.checkRequired path "model" slot1 &failure
                     J.checkRequired path "tools" slot3 &failure
                     J.checkRequired path "permission_mode" slot4 &failure
+                    J.checkRequired path "escalation" slot5 &failure
 
                     match failure with
                     | ValueSome detail -> Error detail
@@ -6379,6 +6435,7 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
                                 reasoning_effort = value2
                                 tools = value3
                                 permission_mode = value4
+                                escalation = value5
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -6612,7 +6669,7 @@ let workspaceSnapshot: J.Codec<WorkspaceSnapshot> =
     let encodedTag1 = JsonEncodedText.Encode "dir"
     let encodedTag2 = JsonEncodedText.Encode "worktree"
     let fieldCodec0 = J.string
-    let fieldCodec1 = snapshotAccess
+    let fieldCodec1 = workspaceAccess
     let fieldCodec2 = J.string
     let fieldCodec3 = J.string
     let fieldCodec4 = J.string
@@ -7545,18 +7602,20 @@ let profile: J.Codec<Profile> =
     let name3 = JsonEncodedText.Encode "model"
     let name4 = JsonEncodedText.Encode "reasoning_effort"
     let name5 = JsonEncodedText.Encode "permission_mode"
-    let name6 = JsonEncodedText.Encode "tools"
-    let name7 = JsonEncodedText.Encode "raw_prompt"
-    let name8 = JsonEncodedText.Encode "system_prompt"
+    let name6 = JsonEncodedText.Encode "escalation"
+    let name7 = JsonEncodedText.Encode "tools"
+    let name8 = JsonEncodedText.Encode "raw_prompt"
+    let name9 = JsonEncodedText.Encode "system_prompt"
     let fieldCodec0 = profileName
     let fieldCodec1 = identity
     let fieldCodec2 = identity
     let fieldCodec3 = identity
     let fieldCodec4 = identity
-    let fieldCodec5 = sessionPermissionMode
-    let fieldCodec6 = toolNames
-    let fieldCodec7 = J.bool
-    let fieldCodec8 = (J.utf8String ClientLimits.maxInstructionsUtf8Bytes)
+    let fieldCodec5 = permissionMode
+    let fieldCodec6 = escalationPolicy
+    let fieldCodec7 = toolNames
+    let fieldCodec8 = J.bool
+    let fieldCodec9 = (J.utf8String ClientLimits.maxInstructionsUtf8Bytes)
 
     let write (w: Utf8JsonWriter) (value: Profile) =
         w.WriteStartObject()
@@ -7593,20 +7652,26 @@ let profile: J.Codec<Profile> =
             J.encode fieldCodec5 w item
         | None -> ()
 
+        match value.escalation with
+        | Some item ->
+            J.writeName w "escalation" name6
+            J.encode fieldCodec6 w item
+        | None -> ()
+
         match value.tools with
         | Some item ->
-            J.writeName w "tools" name6
-            J.encode fieldCodec6 w item
+            J.writeName w "tools" name7
+            J.encode fieldCodec7 w item
         | None -> ()
 
         match value.raw_prompt with
         | Some item ->
-            J.writeName w "raw_prompt" name7
-            J.encode fieldCodec7 w item
+            J.writeName w "raw_prompt" name8
+            J.encode fieldCodec8 w item
         | None -> ()
 
-        J.writeName w "system_prompt" name8
-        J.encode fieldCodec8 w value.system_prompt
+        J.writeName w "system_prompt" name9
+        J.encode fieldCodec9 w value.system_prompt
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -7622,6 +7687,7 @@ let profile: J.Codec<Profile> =
             let mutable slot6 = ValueNone
             let mutable slot7 = ValueNone
             let mutable slot8 = ValueNone
+            let mutable slot9 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -7645,11 +7711,13 @@ let profile: J.Codec<Profile> =
                 elif property.NameEquals name5.EncodedUtf8Bytes then
                     failure <- J.storeField path "permission_mode" property.Value &slot5
                 elif property.NameEquals name6.EncodedUtf8Bytes then
-                    failure <- J.storeField path "tools" property.Value &slot6
+                    failure <- J.storeField path "escalation" property.Value &slot6
                 elif property.NameEquals name7.EncodedUtf8Bytes then
-                    failure <- J.storeField path "raw_prompt" property.Value &slot7
+                    failure <- J.storeField path "tools" property.Value &slot7
                 elif property.NameEquals name8.EncodedUtf8Bytes then
-                    failure <- J.storeField path "system_prompt" property.Value &slot8
+                    failure <- J.storeField path "raw_prompt" property.Value &slot8
+                elif property.NameEquals name9.EncodedUtf8Bytes then
+                    failure <- J.storeField path "system_prompt" property.Value &slot9
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -7658,9 +7726,10 @@ let profile: J.Codec<Profile> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
-                    let value8 = J.readPresent path "system_prompt" fieldCodec8 slot8 &failure
-                    let value7 = J.readOptional path "raw_prompt" fieldCodec7 slot7 &failure
-                    let value6 = J.readOptional path "tools" fieldCodec6 slot6 &failure
+                    let value9 = J.readPresent path "system_prompt" fieldCodec9 slot9 &failure
+                    let value8 = J.readOptional path "raw_prompt" fieldCodec8 slot8 &failure
+                    let value7 = J.readOptional path "tools" fieldCodec7 slot7 &failure
+                    let value6 = J.readOptional path "escalation" fieldCodec6 slot6 &failure
                     let value5 = J.readOptional path "permission_mode" fieldCodec5 slot5 &failure
                     let value4 = J.readOptional path "reasoning_effort" fieldCodec4 slot4 &failure
                     let value3 = J.readOptional path "model" fieldCodec3 slot3 &failure
@@ -7668,7 +7737,7 @@ let profile: J.Codec<Profile> =
                     let value1 = J.readOptional path "display_name" fieldCodec1 slot1 &failure
                     let value0 = J.readPresent path "name" fieldCodec0 slot0 &failure
                     J.checkRequired path "name" slot0 &failure
-                    J.checkRequired path "system_prompt" slot8 &failure
+                    J.checkRequired path "system_prompt" slot9 &failure
 
                     match failure with
                     | ValueSome detail -> Error detail
@@ -7681,9 +7750,10 @@ let profile: J.Codec<Profile> =
                                 model = value3
                                 reasoning_effort = value4
                                 permission_mode = value5
-                                tools = value6
-                                raw_prompt = value7
-                                system_prompt = value8
+                                escalation = value6
+                                tools = value7
+                                raw_prompt = value8
+                                system_prompt = value9
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -11295,10 +11365,11 @@ let sessionSetup: J.Codec<SessionSetup> =
     let name6 = JsonEncodedText.Encode "raw_prompt"
     let name7 = JsonEncodedText.Encode "tools"
     let name8 = JsonEncodedText.Encode "permission_mode"
-    let name9 = JsonEncodedText.Encode "max_budget"
-    let name10 = JsonEncodedText.Encode "worktree"
-    let name11 = JsonEncodedText.Encode "extra_dirs"
-    let name12 = JsonEncodedText.Encode "title"
+    let name9 = JsonEncodedText.Encode "escalation"
+    let name10 = JsonEncodedText.Encode "max_budget"
+    let name11 = JsonEncodedText.Encode "worktree"
+    let name12 = JsonEncodedText.Encode "extra_dirs"
+    let name13 = JsonEncodedText.Encode "title"
     let fieldCodec0 = AbsolutePath.codec
     let fieldCodec1 = identity
     let fieldCodec2 = identity
@@ -11308,11 +11379,12 @@ let sessionSetup: J.Codec<SessionSetup> =
     let fieldCodec5 = profileName
     let fieldCodec6 = J.bool
     let fieldCodec7 = toolNames
-    let fieldCodec8 = sessionPermissionMode
-    let fieldCodec9 = positive
-    let fieldCodec10 = J.bool
-    let fieldCodec11 = extraDirs
-    let fieldCodec12 = (displayText |> J.stringPattern @"\S")
+    let fieldCodec8 = permissionMode
+    let fieldCodec9 = escalationPolicy
+    let fieldCodec10 = positive
+    let fieldCodec11 = J.bool
+    let fieldCodec12 = extraDirs
+    let fieldCodec13 = (displayText |> J.stringPattern @"\S")
 
     let write (w: Utf8JsonWriter) (value: SessionSetup) =
         w.WriteStartObject()
@@ -11369,28 +11441,34 @@ let sessionSetup: J.Codec<SessionSetup> =
             J.encode fieldCodec8 w item
         | None -> ()
 
+        match value.escalation with
+        | Some item ->
+            J.writeName w "escalation" name9
+            J.encode fieldCodec9 w item
+        | None -> ()
+
         match value.max_budget with
         | Some item ->
-            J.writeName w "max_budget" name9
-            J.encode fieldCodec9 w item
+            J.writeName w "max_budget" name10
+            J.encode fieldCodec10 w item
         | None -> ()
 
         match value.worktree with
         | Some item ->
-            J.writeName w "worktree" name10
-            J.encode fieldCodec10 w item
+            J.writeName w "worktree" name11
+            J.encode fieldCodec11 w item
         | None -> ()
 
         match value.extra_dirs with
         | Some item ->
-            J.writeName w "extra_dirs" name11
-            J.encode fieldCodec11 w item
+            J.writeName w "extra_dirs" name12
+            J.encode fieldCodec12 w item
         | None -> ()
 
         match value.title with
         | Some item ->
-            J.writeName w "title" name12
-            J.encode fieldCodec12 w item
+            J.writeName w "title" name13
+            J.encode fieldCodec13 w item
         | None -> ()
 
         w.WriteEndObject()
@@ -11412,6 +11490,7 @@ let sessionSetup: J.Codec<SessionSetup> =
             let mutable slot10 = ValueNone
             let mutable slot11 = ValueNone
             let mutable slot12 = ValueNone
+            let mutable slot13 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -11441,13 +11520,15 @@ let sessionSetup: J.Codec<SessionSetup> =
                 elif property.NameEquals name8.EncodedUtf8Bytes then
                     failure <- J.storeField path "permission_mode" property.Value &slot8
                 elif property.NameEquals name9.EncodedUtf8Bytes then
-                    failure <- J.storeField path "max_budget" property.Value &slot9
+                    failure <- J.storeField path "escalation" property.Value &slot9
                 elif property.NameEquals name10.EncodedUtf8Bytes then
-                    failure <- J.storeField path "worktree" property.Value &slot10
+                    failure <- J.storeField path "max_budget" property.Value &slot10
                 elif property.NameEquals name11.EncodedUtf8Bytes then
-                    failure <- J.storeField path "extra_dirs" property.Value &slot11
+                    failure <- J.storeField path "worktree" property.Value &slot11
                 elif property.NameEquals name12.EncodedUtf8Bytes then
-                    failure <- J.storeField path "title" property.Value &slot12
+                    failure <- J.storeField path "extra_dirs" property.Value &slot12
+                elif property.NameEquals name13.EncodedUtf8Bytes then
+                    failure <- J.storeField path "title" property.Value &slot13
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -11456,10 +11537,11 @@ let sessionSetup: J.Codec<SessionSetup> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
-                    let value12 = J.readOptional path "title" fieldCodec12 slot12 &failure
-                    let value11 = J.readOptional path "extra_dirs" fieldCodec11 slot11 &failure
-                    let value10 = J.readOptional path "worktree" fieldCodec10 slot10 &failure
-                    let value9 = J.readOptional path "max_budget" fieldCodec9 slot9 &failure
+                    let value13 = J.readOptional path "title" fieldCodec13 slot13 &failure
+                    let value12 = J.readOptional path "extra_dirs" fieldCodec12 slot12 &failure
+                    let value11 = J.readOptional path "worktree" fieldCodec11 slot11 &failure
+                    let value10 = J.readOptional path "max_budget" fieldCodec10 slot10 &failure
+                    let value9 = J.readOptional path "escalation" fieldCodec9 slot9 &failure
                     let value8 = J.readOptional path "permission_mode" fieldCodec8 slot8 &failure
                     let value7 = J.readOptional path "tools" fieldCodec7 slot7 &failure
                     let value6 = J.readOptional path "raw_prompt" fieldCodec6 slot6 &failure
@@ -11487,10 +11569,11 @@ let sessionSetup: J.Codec<SessionSetup> =
                                 raw_prompt = value6
                                 tools = value7
                                 permission_mode = value8
-                                max_budget = value9
-                                worktree = value10
-                                extra_dirs = value11
-                                title = value12
+                                escalation = value9
+                                max_budget = value10
+                                worktree = value11
+                                extra_dirs = value12
+                                title = value13
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -11613,6 +11696,147 @@ let messageTarget: J.Codec<MessageTarget> =
                 | Ok _ -> J.fieldError path "kind" "is not a known case"
 
     J.codec write read
+
+let messageArgs: J.Codec<_> =
+    let name0 = JsonEncodedText.Encode "text"
+    let name1 = JsonEncodedText.Encode "attachments"
+    let name2 = JsonEncodedText.Encode "context_only"
+    let name3 = JsonEncodedText.Encode "require_idle"
+    let name4 = JsonEncodedText.Encode "idle_overrides"
+    let name5 = JsonEncodedText.Encode "target"
+    let name6 = JsonEncodedText.Encode "json_schema"
+    let name7 = JsonEncodedText.Encode "non_interactive"
+    let fieldCodec0 = (J.utf8String (int ClientLimits.maxMessageUtf8Bytes))
+    let fieldCodec1 = (J.list J.string)
+    let fieldCodec2 = J.bool
+    let fieldCodec3 = J.bool
+    let fallback3 = J.validatedFallback fieldCodec3 false
+    let fieldCodec4 = idleOverrides
+    let fieldCodec5 = messageTarget
+    let fieldCodec6 = J.string
+    let fieldCodec7 = J.bool
+    let fallback7 = J.validatedFallback fieldCodec7 false
+
+    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6, value7) =
+        w.WriteStartObject()
+        J.writeName w "text" name0
+        J.encode fieldCodec0 w value0
+        J.writeName w "attachments" name1
+        J.encode fieldCodec1 w value1
+        J.writeName w "context_only" name2
+        J.encode fieldCodec2 w value2
+
+        if value3 <> fallback3 then
+            J.writeName w "require_idle" name3
+            J.encode fieldCodec3 w value3
+
+        match value4 with
+        | Some item ->
+            J.writeName w "idle_overrides" name4
+            J.encode fieldCodec4 w item
+        | None -> ()
+
+        J.writeName w "target" name5
+        J.encode fieldCodec5 w value5
+
+        match value6 with
+        | Some item ->
+            J.writeName w "json_schema" name6
+            J.encode fieldCodec6 w item
+        | None -> ()
+
+        if value7 <> fallback7 then
+            J.writeName w "non_interactive" name7
+            J.encode fieldCodec7 w value7
+
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable slot2 = ValueNone
+            let mutable slot3 = ValueNone
+            let mutable slot4 = ValueNone
+            let mutable slot5 = ValueNone
+            let mutable slot6 = ValueNone
+            let mutable slot7 = ValueNone
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "text" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    failure <- J.storeField path "attachments" property.Value &slot1
+                elif property.NameEquals name2.EncodedUtf8Bytes then
+                    failure <- J.storeField path "context_only" property.Value &slot2
+                elif property.NameEquals name3.EncodedUtf8Bytes then
+                    failure <- J.storeField path "require_idle" property.Value &slot3
+                elif property.NameEquals name4.EncodedUtf8Bytes then
+                    failure <- J.storeField path "idle_overrides" property.Value &slot4
+                elif property.NameEquals name5.EncodedUtf8Bytes then
+                    failure <- J.storeField path "target" property.Value &slot5
+                elif property.NameEquals name6.EncodedUtf8Bytes then
+                    failure <- J.storeField path "json_schema" property.Value &slot6
+                elif property.NameEquals name7.EncodedUtf8Bytes then
+                    failure <- J.storeField path "non_interactive" property.Value &slot7
+                else
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match firstUnknown with
+                | null ->
+                    let value7 =
+                        J.readDefault path "non_interactive" fieldCodec7 fallback7 slot7 &failure
+
+                    let value6 = J.readOptional path "json_schema" fieldCodec6 slot6 &failure
+                    let value5 = J.readPresent path "target" fieldCodec5 slot5 &failure
+                    let value4 = J.readOptional path "idle_overrides" fieldCodec4 slot4 &failure
+                    let value3 = J.readDefault path "require_idle" fieldCodec3 fallback3 slot3 &failure
+                    let value2 = J.readPresent path "context_only" fieldCodec2 slot2 &failure
+                    let value1 = J.readPresent path "attachments" fieldCodec1 slot1 &failure
+                    let value0 = J.readPresent path "text" fieldCodec0 slot0 &failure
+                    J.checkRequired path "text" slot0 &failure
+                    J.checkRequired path "attachments" slot1 &failure
+                    J.checkRequired path "context_only" slot2 &failure
+                    J.checkRequired path "target" slot5 &failure
+
+                    match failure with
+                    | ValueSome detail -> Error detail
+                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6, value7)
+                | name -> J.fieldError path name "is not a known field"
+
+    J.codec write read
+    |> J.tryMap
+        (fun (text, paths, contextOnly, idle, overrides, target, schema, nonInteractive) ->
+            if not idle && overrides.IsSome then
+                Error "idle_overrides requires require_idle to be true."
+            else
+                let admission =
+                    if idle then
+                        MessageAdmission.RequireIdle overrides
+                    else
+                        MessageAdmission.Default
+
+                Ok(struct (text, paths, contextOnly, admission, target, schema, nonInteractive)))
+        (fun struct (text, paths, contextOnly, admission, target, schema, nonInteractive) ->
+            let idle, overrides =
+                match admission with
+                | MessageAdmission.Default -> false, None
+                | MessageAdmission.RequireIdle overrides -> true, overrides
+
+            text, paths, contextOnly, idle, overrides, target, schema, nonInteractive)
 
 let renameRequest: J.Codec<RenameRequest> =
     let name0 = JsonEncodedText.Encode "session_id"

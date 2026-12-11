@@ -19,7 +19,7 @@ module internal ToolSearch =
     let deferred threshold (adapters: Map<string, ToolAdapter>) (settings: Settings) =
         let selected =
             adapters
-            |> Map.filter (fun name adapter -> adapter.kind = ToolKind.External && settings.tools.Contains name)
+            |> Map.filter (fun name adapter -> adapter.source.Group.IsSome && settings.tools.Contains name)
 
         if selected.Count > threshold && not selected.IsEmpty then
             Some selected

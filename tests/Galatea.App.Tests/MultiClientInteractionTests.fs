@@ -1,5 +1,6 @@
 module Galatea.App.MultiClientInteractionTests
 
+open Galatea.Core
 open System
 open System.Diagnostics
 open System.IO
@@ -168,7 +169,7 @@ let tests =
                                             stepping = true
                                             binding.model = "echo"
                                             workspace =
-                                                WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                                                WorkspaceSnapshot.Dir(Path.GetTempPath(), WorkspaceAccess.ReadWrite)
                                             context.window_tokens = 10000L
                                         }
 

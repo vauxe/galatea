@@ -98,7 +98,9 @@ module internal PanelPickers =
 
         match state.panel, PathPickerLaunch.tryCreate field, field with
         | Some {
-                   state = PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) }
+                   state = PanelPage.ProfileDetail {
+                                                       mode = ProfileDetail.Edit(name, _, _)
+                                                   }
                },
           Some target,
           FormField.ProfileDirectory profile when profile = name -> openPicker target workdir state
@@ -186,9 +188,10 @@ module internal PanelPickers =
                             rejected "The field is no longer available."
 
                     match parent.state, field with
-                    | PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) }, FormField.ProfileDirectory profile when
-                        name = profile
-                        ->
+                    | PanelPage.ProfileDetail {
+                                                  mode = ProfileDetail.Edit(name, _, _)
+                                              },
+                      FormField.ProfileDirectory profile when name = profile ->
                         finish (ClientState.startProfile profile value)
                     | PanelPage.Profiles { names = names }, FormField.ProfileDirectory profile when
                         List.contains profile names

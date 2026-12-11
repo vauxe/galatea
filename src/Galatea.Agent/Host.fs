@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -706,6 +707,9 @@ type Host
 
                                         runtime.ClearRerun id
 
+                                        if attached |> List.exists _.nonInteractive then
+                                            runtime.ActivateNonInteractive id
+
                                         if
                                             attached
                                             |> List.exists (fun stored ->
@@ -841,6 +845,7 @@ type Host
                         config
                         effective
                         task
+                        (fun () -> context.OfferedTools (catalog.Adapters effective) effective |> List.map _.name)
                         (store.SessionDirectory current.id)
                         write
                         commitObservation
@@ -852,12 +857,16 @@ type Host
                          else
                              yieldTurn.Request)
 
-                if not (Workspace.isWritable workspace) && adapter.kind = ToolKind.Edit then
+                if
+                    not (Workspace.isWritable workspace)
+                    && adapter.effect = ToolEffect.IsolatedWrite
+                    && adapter.spec.name <> "shell"
+                then
                     Task.FromResult(ToolResult.ofOutcome (Outcome.Denied "The workspace is read-only."))
                 elif
                     not (Workspace.isWritable workspace)
                     && (match reviewedTarget with
-                        | Target.Command((CommandScope.NetworkSandbox | CommandScope.Unsandboxed), _) -> true
+                        | Target.Scope(CommandScope.NetworkSandbox | CommandScope.Unsandboxed) -> true
                         | _ -> false)
                 then
                     Task.FromResult(
@@ -994,6 +1003,15 @@ type Host
                     adapters
                     tool
                     cancellation
+
+            let decision =
+                if
+                    runtime.NonInteractive current.id
+                    && (decision = Decision.Ask || call.name = BuiltInTool.AskUser)
+                then
+                    Decision.Deny $"Non-interactive turns cannot prompt for {call.name}."
+                else
+                    decision
 
             let initial =
                 match decision with
@@ -1545,11 +1563,12 @@ type Host
     member private this.CommitModelTurn
         adapters
         (current: Session)
-        responseSchema
+        (request: ModelRequest)
         turn
         (cancellation: CancellationToken)
         =
         task {
+            let responseSchema = request.responseSchema
             let turn, completion = AssistantTurn.prepare turn
 
             let validation =
@@ -1622,7 +1641,7 @@ type Host
                                 && latest.settings = current.settings
                                 && (context.FrozenInstructions latest).IsSome
                             then
-                                runtime.RecordReportedInput(current.id, stored.message.id)
+                                runtime.RecordReportedInput(current.id, stored.message.id, request.tools)
 
                             Some(stored, groupPost)
                         | _ -> None)
@@ -1730,7 +1749,7 @@ type Host
                 let charge invoke =
                     runtime.ChargeTurn(store, current.id, cancellation, invoke)
 
-                let! result =
+                let! result, sent =
                     task {
                         match! HostModel.stream charge config current.id after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
@@ -1741,18 +1760,13 @@ type Host
 
                             if compacted then
                                 let path = store.Path current.id
-
-                                return!
-                                    HostModel.stream
-                                        charge
-                                        config
-                                        current.id
-                                        (List.tryLast path |> Option.map _.id)
-                                        (snd (buildRequest path))
-                                        cancellation
+                                let after = List.tryLast path |> Option.map _.id
+                                let _, retry = buildRequest path
+                                let! result = HostModel.stream charge config current.id after retry cancellation
+                                return result, retry
                             else
-                                return Error error
-                        | other -> return other
+                                return Error error, request
+                        | other -> return other, request
                     }
 
                 match result with
@@ -1761,7 +1775,7 @@ type Host
                     |> ignore
 
                     return false
-                | Ok turn -> return! this.CommitModelTurn adapters current responseSchema turn cancellation
+                | Ok turn -> return! this.CommitModelTurn adapters current sent turn cancellation
         }
 
     member private this.RefreshBinding id (previous: Settings) (next: Settings) =
@@ -1770,7 +1784,7 @@ type Host
 
     member private this.StartClientTurn(stored: StoredMessage, responseSchema: string option) =
         let id = stored.message.session
-        runtime.StartClientTurn(id, stored.message.id, responseSchema)
+        runtime.StartClientTurn(id, stored.message.id, responseSchema, stored.nonInteractive)
         this.ScheduleLoop id false (Some stored)
 
     member internal this.CreateRootInput
@@ -1986,10 +2000,16 @@ type Host
 
                         let enteringPlan = modeChanged && next.mode = PermissionMode.Plan
 
+                        let enteringDeny =
+                            next.escalation = EscalationPolicy.Deny
+                            && current.settings.escalation <> EscalationPolicy.Deny
+
                         if (extrasChanged || defaultArg requiresIdle false) && not (runtime.IsIdle id) then
                             Error "The Session must be idle before changing extra directories."
                         elif enteringPlan && (isStepping id || runtime.HasSuspendedTurn id) then
                             Error "Stop the current turn before entering Plan mode."
+                        elif enteringDeny && (isStepping id || runtime.HasSuspendedTurn id) then
+                            Error "Stop the current turn before switching escalation to Deny."
                         elif directoryChanged && runtime.HasSuspendedTurn id then
                             Error "Finish the waiting turn before changing the working directory."
                         else
@@ -2597,7 +2617,7 @@ type Host
             |> Set.ofArray)
 
     member _.NewRootTools(settings, activatedTools) =
-        HostTools.offered config false None (catalog.RootAdapters settings) settings activatedTools
+        HostTools.offered config false false None (catalog.RootAdapters settings) settings activatedTools
 
     member _.SessionAdapters(session) =
         catalog.Adapters session |> Map.values |> Seq.toList
@@ -2631,7 +2651,7 @@ type Host
                 (fun name ->
                     adapters.TryFind name
                     |> Option.bind (fun adapter ->
-                        if adapter.kind = ToolKind.External then
+                        if adapter.source.Group.IsSome then
                             Some(ToolSearch.server adapter)
                         else
                             adapter.source.Group))

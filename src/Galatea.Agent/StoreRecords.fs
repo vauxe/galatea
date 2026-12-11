@@ -91,7 +91,12 @@ type RecoveryPlan =
 
 /// A client's request identity and a digest of its content. Redelivering the same identity with the
 /// same digest returns the original message; a different digest is a conflict the caller reports.
-type ClientRequest = { id: string; digest: string }
+type ClientRequest =
+    {
+        id: string
+        digest: string
+        nonInteractive: bool
+    }
 
 /// A message with its storage sequence. Sequences increase in arrival order across the store;
 /// queued input has a sequence from its arrival but no place in the tree until it is attached.
@@ -99,6 +104,7 @@ type StoredMessage =
     {
         sequence: int64
         queued: bool
+        nonInteractive: bool
         message: Message
     }
 

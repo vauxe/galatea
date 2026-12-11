@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open System.IO
 open Galatea.App.Common
@@ -323,7 +324,19 @@ module internal ClientState =
 
         current
         |> Option.orElseWith (fun () -> defaults |> Option.bind _.config.permissions |> Option.bind _.mode)
-        |> Option.defaultValue SessionPermissionMode.Auto
+        |> Option.defaultValue PermissionMode.Default
+
+    let escalation settings (state: ClientSnapshot) =
+        let defaults = settings |> Option.orElse state.conversationDefaults
+        let view = conversation state
+
+        view.session
+        |> Option.bind state.sessions.detail
+        |> Option.map _.binding.escalation
+        |> Option.orElse view.setup.escalation
+        |> Option.orElse view.setup.profileEscalation
+        |> Option.orElseWith (fun () -> defaults |> Option.bind _.config.permissions |> Option.bind _.escalation)
+        |> Option.defaultValue EscalationPolicy.Auto
 
     let desiredSubscription state =
         match state.active with
@@ -1019,10 +1032,10 @@ module internal ClientState =
                            workspace = WorkspaceSnapshot.Dir(path, _)
                        }
                 | Some {
-                           workspace = WorkspaceSnapshot.Worktree(path, _, _, _, _, _, SnapshotAccess.ReadOnly)
+                           workspace = WorkspaceSnapshot.Worktree(path, _, _, _, _, _, WorkspaceAccess.ReadOnly)
                        } -> Ok(path, ProjectMemoryWorkspace.Bound path)
                 | Some {
-                           workspace = WorkspaceSnapshot.Worktree(_, _, root, _, _, _, SnapshotAccess.ReadWrite)
+                           workspace = WorkspaceSnapshot.Worktree(_, _, root, _, _, _, WorkspaceAccess.ReadWrite)
                        } ->
                     let projectDirectory = Galatea.HostPaths.projectDirectoryFromGitCommon root
                     Ok(projectDirectory, ProjectMemoryWorkspace.Bound projectDirectory)
@@ -1767,17 +1780,16 @@ module internal ClientState =
         let send = if initiatedByUser then sendAs else sendBackground
         send next.selected None RequestContext.Configuration (Request.Settings(id, SettingsRequest.Get directory)) next
 
-    let startProfile profile workdir (state: ClientSnapshot) =
-        let id, next = requestId state
+    let requestProfile context name (state: ClientSnapshot) =
+        if state.connected then
+            let id, next = requestId state
+            sendPanelRequest context (Request.Profile(id, ProfileRequest.Get(ProfileName.create name))) next
+        else
+            PanelRouter.attention "Reconnect to load the profile." state
 
-        let profilePermissionMode =
-            match state.panel with
-            | Some {
-                       state = PanelPage.ProfileDetail {
-                                                           mode = ProfileDetail.Edit(name, mode)
-                                                       }
-                   } when name = profile -> mode
-            | _ -> None
+    let startProfileDraft profile mode policy workdir (state: ClientSnapshot) =
+        let id, next = requestId state
+        let setup = DraftSetup.withProfile (Some profile) mode policy DraftSetup.empty
 
         { next with
             feedback =
@@ -1785,21 +1797,20 @@ module internal ClientState =
                     progress = None
                     actionOwner = None
                 }
-            conversations =
-                next.conversations.Add(
-                    id,
-                    ((fresh workdir)
-                     |> ConversationState.setup (
-                         { DraftSetup.empty with
-                             profile = Some profile
-                             profilePermissionMode = profilePermissionMode
-                         }
-                     ))
-                )
+            conversations = next.conversations.Add(id, fresh workdir |> ConversationState.setup setup)
             presentationUpdates = Set.add id next.presentationUpdates
         }
         |> switchSurface (ActiveSurface.Session id) None FocusIntent.Composer
         |> queryConfiguration true
+
+    let startProfile profile workdir (state: ClientSnapshot) =
+        match state.panel with
+        | Some {
+                   state = PanelPage.ProfileDetail {
+                                                       mode = ProfileDetail.Edit(name, mode, policy)
+                                                   }
+               } when name = profile -> startProfileDraft profile mode policy workdir state
+        | _ -> requestProfile (RequestContext.StartProfile workdir) profile state
 
     let compactingNotice = "Compacting context…"
 
@@ -1989,6 +2000,18 @@ module internal ClientState =
             let loaded, read = requestCapabilities (local.filter.Text.Trim()) None next
             loaded, effects @ read
         | _ -> next, effects
+
+    let submitSetup (update: DraftSetup -> DraftSetup) (state: ClientSnapshot) =
+        let view = conversation state
+
+        match view.session with
+        | Some _ -> state, []
+        | None ->
+            let value = update view.setup
+
+            match SessionSetup.validateDetails value.instructions value.profile value.tools with
+            | Ok() -> change state.selected (ConversationState.setup value) state |> closePanel
+            | Error reason -> PanelRouter.attention reason state
 
     let applyPickerSetting unavailable apply rejected (state: ClientSnapshot) =
         let parent, cleanup = closePanel state

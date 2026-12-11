@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostWorktreesTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -233,7 +234,7 @@ let worktreeReclamationTests =
                         ask = [ rule ]
                     }
 
-                f.host.Bind(parent.id, fun s -> Ok { s with mode = PermissionMode.Ask })
+                f.host.Bind(parent.id, fun s -> Ok { s with mode = PermissionMode.Default })
                 |> Result.defaultWith failtest
 
                 apply parent "keep" None
@@ -361,7 +362,7 @@ let worktreeReclamationTests =
                                 return
                                     f.host.CreateSession(
                                         f.store,
-                                        { settings PermissionMode.Auto with
+                                        { settings PermissionMode.Default with
                                             workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                                         }
                                     )
@@ -604,12 +605,12 @@ let worktreeReclamationTests =
             let now = f.config.clock ()
 
             let mount =
-                { settings PermissionMode.Auto with
+                { settings PermissionMode.Default with
                     workspace = Workspace.Dir("/managed", WorkspaceAccess.ReadOnly)
                 }
 
             let mounted = createdIn f mount
-            let other = createdIn f (settings PermissionMode.Auto)
+            let other = createdIn f (settings PermissionMode.Default)
 
             Expect.isError (f.store.ReserveWorktree(wt, now)) "an open read-only directory blocks reservation"
             f.host.Close mounted.id

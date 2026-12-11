@@ -15,7 +15,8 @@ module internal SettingsPanel =
         | FormField.Session SettingField.ReasoningEffort -> "Reasoning depth for this chat and new chats."
         | FormField.Session SettingField.Workdir -> "Folder the agent works in."
         | FormField.Session SettingField.Tools -> "Tools the agent can use in this chat."
-        | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> "Approval mode for this chat and new chats."
+        | FormField.SettingsRow SettingsRowId.Escalation -> "How to handle calls that need approval."
+        | FormField.SettingsRow SettingsRowId.PermissionMode -> "Approval mode for this chat and new chats."
         | FormField.SettingsRow SettingsRowId.Providers -> "Configure API endpoints and provider credentials."
         | FormField.SettingsRow SettingsRowId.ClassifierModel -> "Model used to review tool approval requests."
         | FormField.SettingsRow SettingsRowId.PermissionRules -> "Allow, ask, or deny matching tool requests."
@@ -171,15 +172,19 @@ module internal SettingsPanel =
                 | ReasoningSupport.Unknown, effort ->
                     row field "Reasoning effort" (defaultArg effort "Manual") (openDetail SettingsDetail.SessionEffort)
 
-                let permission =
-                    choiceRow (sf SettingsRowId.SessionPermissionMode) "Permission mode"
+                for field, label in
+                    [
+                        SettingsRowId.PermissionMode, "Permission mode"
+                        SettingsRowId.Escalation, "Escalation policy"
+                    ] do
+                    let permission = choiceRow (sf field) label
 
-                if closed then
-                    { permission with
-                        mode = RowMode.ReadOnly
-                    }
-                else
-                    permission
+                    if closed then
+                        { permission with
+                            mode = RowMode.ReadOnly
+                        }
+                    else
+                        permission
 
                 row
                     (session SettingField.Workdir)

@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostCompactionTests
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -36,7 +37,7 @@ let compactionTests =
                         contextLimits = withWindow 12L config
                     })
 
-            let s = createdIn f (settings PermissionMode.Ask)
+            let s = createdIn f askSettings
             let now = DateTimeOffset.UtcNow
             let append body = f.store.Append(s.id, body, now).message
             let abandoned = append (MessageBody.Assistant(turn "abandoned" []))
@@ -102,12 +103,12 @@ let compactionTests =
         testCase "context tool groups use structured origins independently of display labels"
         <| fun () ->
             let remote =
-                { tool "remote" ToolKind.External TimeSpan.Zero (fun _ _ -> returned "remote") with
+                { tool "remote" ToolEffect.HostOrExternal TimeSpan.Zero (fun _ _ -> returned "remote") with
                     source = ToolSource.External("fixture", "Remote tools")
                 }
 
             let local =
-                { tool "local" ToolKind.Read TimeSpan.Zero (fun _ _ -> returned "local") with
+                { tool "local" ToolEffect.ReadOnly TimeSpan.Zero (fun _ _ -> returned "local") with
                     source = ToolSource.Local "MCP (misleading label)"
                 }
 
@@ -120,7 +121,7 @@ let compactionTests =
             let session =
                 createdIn
                     f
-                    { settings PermissionMode.Ask with
+                    { askSettings with
                         tools = Set.ofList [ "remote"; "local" ]
                     }
 
@@ -151,12 +152,7 @@ let compactionTests =
                             contextLimits = fun _ -> limits window 100L
                         })
 
-                let s =
-                    createdIn
-                        f
-                        { settings PermissionMode.Ask with
-                            tools = Set.empty
-                        }
+                let s = createdIn f { askSettings with tools = Set.empty }
 
                 let old, recent, head = seedCompaction f s.id 1_200
                 expectObservation f s.id "before the microcompaction view is pinned" |> ignore
@@ -259,10 +255,31 @@ let compactionTests =
                 expectObservation f s.id "same-head tool changes retain the pinned view"
                 |> ignore
 
+                f.model.Reply(fun _ -> turn "print" [])
+
+                f.host.SendWhenIdle(
+                    s.id,
+                    Source.User,
+                    [ Part.Text "print" ],
+                    {
+                        id = "print"
+                        digest = "print"
+                        nonInteractive = true
+                    },
+                    None,
+                    None
+                )
+                |> Result.defaultWith failtest
+                |> ignore
+
+                do! settle f
+                Expect.equal (List.last f.model.Requests).messages[2] cleared "print sees the pinned result"
+                Expect.equal (f.host.PreviewRequest s.id).Value.cutoff (Some old.id) "print preserves the pin"
+
                 let reader =
                     createdIn
                         f
-                        { settings PermissionMode.Ask with
+                        { askSettings with
                             workspace = Workspace.Dir("/reader", WorkspaceAccess.ReadWrite)
                         }
 
@@ -292,6 +309,84 @@ let compactionTests =
                 Expect.equal request.messages[2] old "the pinned view is cleared by rewind"
             }
 
+        testCaseTask "print tools invalidate provider anchors without replacing frozen interactive instructions"
+        <| fun () ->
+            task {
+                let mutable workspace = "original"
+
+                let instructions (key: InstructionKey) =
+                    workspace
+                    + (if key.offeredTools.Contains "ask_user" then
+                           " interactive"
+                       else
+                           " print")
+
+                use f = fixture (fun c -> { c with instructions = instructions })
+                let session = createdIn f askSettings
+
+                let preview () =
+                    (f.host.PreviewRequest session.id).Value
+
+                let answer () =
+                    { turn "reply" [] with
+                        usage = { Usage.zero with input = 10000L }
+                    }
+
+                f.model.Reply(fun _ -> answer ())
+                send f session.id "first"
+                do! settle f
+                Expect.isTrue (preview ()).anchored "interactive usage trusted"
+
+                workspace <- "changed"
+                let mutable anchoredDuringPrint = true
+
+                f.model.Reply(fun _ ->
+                    anchoredDuringPrint <- (preview ()).anchored
+                    workspace <- "changed again"
+
+                    { turn "" [ call "ask" "ask_user" """{"question":"Continue?"}""" ] with
+                        usage = { Usage.zero with input = 10000L }
+                    })
+
+                f.model.Reply(fun _ -> answer ())
+
+                f.host.SendWhenIdle(
+                    session.id,
+                    Source.User,
+                    [ Part.Text "print" ],
+                    {
+                        id = "print"
+                        digest = "print"
+                        nonInteractive = true
+                    },
+                    None,
+                    None
+                )
+                |> Result.defaultWith failtest
+                |> ignore
+
+                do! settle f
+                Expect.isFalse anchoredDuringPrint "print cannot use the interactive input count"
+                Expect.isFalse (preview ()).anchored "interactive cannot use the print input count"
+                Expect.isTrue (preview ()).frozen "the original snapshot survives"
+
+                f.model.Reply(fun _ -> answer ())
+                send f session.id "last"
+                do! settle f
+
+                Expect.equal
+                    (f.model.Requests |> List.map _.instructions)
+                    [
+                        "original interactive"
+                        "changed print"
+                        "changed print"
+                        "original interactive"
+                    ]
+                    "each turn uses its own frozen prefix"
+
+                Expect.isTrue (preview ()).anchored "new interactive usage is trusted"
+            }
+
         testCaseTask "rebinding or syncing tools invalidates reported input for the old prefix"
         <| fun () ->
             task {
@@ -303,12 +398,7 @@ let compactionTests =
                             instructions = fun key -> prefix + defaultArg key.instructions ""
                         })
 
-                let s =
-                    createdIn
-                        f
-                        { settings PermissionMode.Ask with
-                            tools = Set.empty
-                        }
+                let s = createdIn f { askSettings with tools = Set.empty }
 
                 let report () = f.host.ContextBreakdown(s.id).Value
 
@@ -387,7 +477,7 @@ let compactionTests =
             <| fun () ->
                 task {
                     use f = fixture id
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
 
                     f.model.Reply(fun _ ->
                         if sync then
@@ -422,12 +512,7 @@ let compactionTests =
                                 contextLimits = fun _ -> limits 1_000L 100L
                             })
 
-                    let s =
-                        createdIn
-                            f
-                            { settings PermissionMode.Ask with
-                                tools = Set.empty
-                            }
+                    let s = createdIn f { askSettings with tools = Set.empty }
 
                     let old, _, _ = seedCompaction f s.id 1_200
 
@@ -515,12 +600,7 @@ let compactionTests =
                             contextLimits = fun _ -> limits 1_000L 100L
                         })
 
-                let s =
-                    createdIn
-                        f
-                        { settings PermissionMode.Ask with
-                            tools = Set.empty
-                        }
+                let s = createdIn f { askSettings with tools = Set.empty }
 
                 let old, _, _ = seedCompaction f s.id 2_500
 
@@ -592,7 +672,7 @@ let compactionTests =
                                     prefix + " " + current.directory.Value
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 let other = createdIn f s.settings
 
                 let reply id =
@@ -705,7 +785,7 @@ let compactionFallbackTests =
         <| fun () ->
             task {
                 use f = fixture id
-                let root = createdIn f (settings PermissionMode.Ask)
+                let root = createdIn f askSettings
                 let s = childOf f root
 
                 let ask session =
@@ -748,7 +828,7 @@ let compactionFallbackTests =
                         "discarded turn charged including root"
 
                 let callsBeforeRefusals = f.model.Requests.Length
-                let queued = createdIn f (settings PermissionMode.Ask)
+                let queued = createdIn f askSettings
 
                 f.store.Queue(queued.id, MessageBody.Input(Source.User, [ Part.Text "queued" ]), DateTimeOffset.UtcNow)
                 |> Result.defaultWith failtest
@@ -756,7 +836,7 @@ let compactionFallbackTests =
 
                 let! refused = ask queued.id
                 Expect.isError refused "queued work rejected"
-                let orphan = createdIn f (settings PermissionMode.Ask)
+                let orphan = createdIn f askSettings
 
                 f.store.Append(
                     orphan.id,
@@ -767,7 +847,7 @@ let compactionFallbackTests =
 
                 let! refused = ask orphan.id
                 Expect.isError refused "unanswered call rejected"
-                let waiting = createdIn f (settings PermissionMode.Ask)
+                let waiting = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"continue?"}""" ])
                 send f waiting.id "ask me"
                 do! settle f
@@ -792,7 +872,7 @@ let compactionFallbackTests =
                             contextLimits = fun settings -> withWindow window config settings
                         })
 
-                let root = createdIn f (settings PermissionMode.Ask)
+                let root = createdIn f askSettings
                 let child = childOf f root
 
                 let ask () =
@@ -838,7 +918,7 @@ let compactionFallbackTests =
                             retryDelays = [ TimeSpan.Zero ]
                         })
 
-                let root = createdIn f (settings PermissionMode.Ask)
+                let root = createdIn f askSettings
 
                 let error =
                     {
@@ -872,7 +952,7 @@ let compactionFallbackTests =
         <| fun () ->
             task {
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 let before = f.host.PreviewRequest(s.id).Value
 
                 f.model.ReplyAsync(fun _ cancel ->
@@ -918,7 +998,7 @@ let compactionFallbackTests =
                 let s =
                     createdIn
                         f
-                        { settings PermissionMode.Ask with
+                        { askSettings with
                             tools = set [ "run"; "probe" ]
                         }
 
@@ -982,7 +1062,7 @@ let compactionFallbackTests =
                             contextLimits = fun _ -> limits window reserved
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Reply(fun _ -> turn "answer" [])
                 send f s.id "question"
                 do! settle f
@@ -1024,7 +1104,7 @@ let compactionFallbackTests =
             task {
                 for invalid in None :: List.map Some invalidTurns do
                     use f = fixture id
-                    let root = createdIn f (settings PermissionMode.Ask)
+                    let root = createdIn f askSettings
                     let child = childOf f root
 
                     f.store.Append(child.id, MessageBody.Notice "history", DateTimeOffset.UnixEpoch)
@@ -1106,7 +1186,7 @@ let compactionFallbackTests =
                                     Task.FromResult(Ok())
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
 
                 let append body =
                     (f.store.Append(s.id, body, DateTimeOffset.UnixEpoch)).message
@@ -1165,7 +1245,7 @@ let compactionFallbackTests =
                             contextLimits = fun _ -> limits window 0L
                         })
 
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
 
                 f.store.Append(s.id, MessageBody.Notice "history", DateTimeOffset.UnixEpoch)
                 |> ignore
@@ -1195,7 +1275,7 @@ let compactionFallbackTests =
         testCase "manual compaction refuses a spent Session or root budget before reserving a step"
         <| fun () ->
             use f = fixture id
-            let root = createdIn f (settings PermissionMode.Ask)
+            let root = createdIn f askSettings
             let child = childOf f root
             f.store.AddSpend(child.id, (turn "previous" []).usage)
 
@@ -1233,7 +1313,7 @@ let compactionFallbackTests =
                                 instructions = fun _ -> instructions
                             })
 
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
                     let answer = turn "answer" []
                     f.model.Reply(fun _ -> answer)
                     send f s.id "question"
@@ -1293,7 +1373,7 @@ let compactionFallbackTests =
                     let s =
                         createdIn
                             f
-                            { settings PermissionMode.Ask with
+                            { askSettings with
                                 tools = Set.singleton "probe"
                             }
 
@@ -1363,12 +1443,7 @@ let compactionFallbackTests =
                             contextLimits = fun _ -> limits 1_000L 100L
                         })
 
-                let s =
-                    createdIn
-                        f
-                        { settings PermissionMode.Ask with
-                            tools = Set.empty
-                        }
+                let s = createdIn f { askSettings with tools = Set.empty }
 
                 let old, recent, _ = seedCompaction f s.id 1_200
                 f.model.Reply(fun _ -> turn "first answer" [])
@@ -1414,7 +1489,7 @@ let compactionFallbackTests =
         <| fun () ->
             task {
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 f.model.Fail(contextLimit true)
                 send f s.id "question"
                 do! settle f
@@ -1430,7 +1505,7 @@ let compactionFallbackTests =
         <| fun () ->
             task {
                 use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
+                let s = createdIn f askSettings
                 let old, _, _ = seedCompaction f s.id 1_200
 
                 f.model.Fail(contextLimit false)
@@ -1483,7 +1558,7 @@ let compactionFallbackTests =
                 let reader =
                     createdIn
                         f
-                        { settings PermissionMode.Ask with
+                        { askSettings with
                             workspace = Workspace.Dir("/reader", WorkspaceAccess.ReadWrite)
                         }
 
@@ -1502,7 +1577,7 @@ let compactionFallbackTests =
             task {
                 for started, expected in [ false, 4; true, 1 ] do
                     use f = fixture id
-                    let s = createdIn f (settings PermissionMode.Ask)
+                    let s = createdIn f askSettings
 
                     for index in 1..8 do
                         f.store.Append(s.id, MessageBody.Notice(string index), DateTimeOffset.UnixEpoch)

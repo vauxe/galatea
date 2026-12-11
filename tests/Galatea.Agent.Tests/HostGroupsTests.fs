@@ -1,5 +1,6 @@
 module internal Galatea.Agent.HostGroupsTests
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.IO
@@ -309,7 +310,7 @@ let groupTests =
                 let entered, finishWake = gate (), gate ()
 
                 let probe =
-                    { tool "probe" ToolKind.Read TimeSpan.Zero (fun _ token ->
+                    { tool "probe" ToolEffect.ReadOnly TimeSpan.Zero (fun _ token ->
                           task {
                               run.SetResult()
                               do! release.Task.WaitAsync token
@@ -582,7 +583,11 @@ let groupTests =
                         root.id,
                         Source.User,
                         [],
-                        { id = "p"; digest = "p" },
+                        {
+                            id = "p"
+                            nonInteractive = false
+                            digest = "p"
+                        },
                         None,
                         (None: int64 option)
                     ))
@@ -1081,7 +1086,7 @@ let groupTests =
                 let writes = ConcurrentQueue<string>()
 
                 let writer =
-                    { tool "edit" ToolKind.Edit within (fun path _ ->
+                    { tool "edit" ToolEffect.IsolatedWrite within (fun path _ ->
                           writes.Enqueue path
                           returned "ok") with
                         target = fun _ path -> Ok(Target.Path path)

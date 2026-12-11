@@ -300,7 +300,7 @@ module internal HookRunner =
                     {
                         outcome = Outcome.Denied reason
                         facts =
-                            if adapter.kind = ToolKind.Shell then
+                            if adapter.spec.name = "shell" then
                                 Some(TaskFacts.Shell(None, false))
                             else
                                 None

@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.IO
 
@@ -285,35 +286,6 @@ type Message =
         body: MessageBody
     }
 
-[<RequireQualifiedAccess>]
-type PermissionMode =
-    | Plan
-    | Auto
-    | Ask
-    | Bypass
-
-module PermissionMode =
-    let restrict parent requested =
-        match parent, requested with
-        | PermissionMode.Plan, _
-        | _, PermissionMode.Plan -> PermissionMode.Plan
-        | PermissionMode.Ask, _
-        | _, PermissionMode.Ask -> PermissionMode.Ask
-        | PermissionMode.Auto, _
-        | _, PermissionMode.Auto -> PermissionMode.Auto
-        | _ -> PermissionMode.Bypass
-
-[<RequireQualifiedAccess>]
-type WorkspaceAccess =
-    | ReadOnly
-    | ReadWrite
-
-type ExtraDir =
-    {
-        path: string
-        access: WorkspaceAccess
-    }
-
 type WorktreeRef =
     {
         id: string
@@ -511,6 +483,7 @@ type Settings =
         rawPrompt: bool
         tools: Set<string>
         mode: PermissionMode
+        escalation: EscalationPolicy
     }
 
     member this.directory = Workspace.directory this.workspace

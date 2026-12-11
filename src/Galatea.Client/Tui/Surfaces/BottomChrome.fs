@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Core
 open System
 open Galatea.Protocol
 open Galatea.App.Common
@@ -299,8 +300,9 @@ module BottomChrome =
             ClientChrome.permissionLabel state
         else
             match ClientState.permissionMode None state with
-            | SessionPermissionMode.Bypass -> "bypass permissions"
-            | mode -> mode.key
+            | PermissionMode.Bypass -> "bypass permissions"
+            | PermissionMode.Plan
+            | PermissionMode.Default -> ClientChrome.permissionLabel state
 
     let private fitHints columns parts =
         (([], 0), parts)
@@ -497,10 +499,16 @@ module BottomChrome =
         let privateChat =
             snapshot.activeGroup.IsNone && not (ClientState.shellMode snapshot)
 
-        let modeLabel, modeColor =
+        let mode, modeColor =
             ClientChrome.permissionStyle palette (ClientState.permissionMode None snapshot)
 
-        let modeReserve = if privateChat then TextWidth.measure modeLabel + 3 else 0
+        let modeLabel =
+            if columns < 60 then
+                mode
+            else
+                ClientChrome.permissionLabel snapshot
+
+        let modeReserve = if privateChat then TextWidth.measure modeLabel else 0
 
         let left, color =
             match footer.noticeTone with
@@ -511,20 +519,23 @@ module BottomChrome =
 
         let hints =
             if
-                footer.noticeTone <> FooterTone.Quiet
-                && TextWidth.measure (left + footer.hints) + 10 + modeReserve > columns
+                not footer.hub
+                && TextWidth.measure (left + footer.hints) + 13 + modeReserve > columns
             then
                 []
             else
                 footer.hintParts
                 |> List.filter (fun hint -> stageAvailable || hint <> "Alt+V Hide UI")
-                |> fitHints (columns - 7 - modeReserve)
+                |> fitHints (columns - 6 - modeReserve)
+
+        // Give the last three columns to the mode and shortcuts on narrow terminals.
+        let hintsWidth = TextWidth.measure (String.concat " · " hints)
+        let trailingRule = hintsWidth + modeReserve + 9 <= columns
 
         let rightWidth =
-            if hints.IsEmpty then
-                0
-            else
-                TextWidth.measure (String.concat " · " hints) + 4
+            if hints.IsEmpty then 0
+            elif trailingRule then hintsWidth + 4
+            else hintsWidth + 1
 
         let leftWidth = max 0 (columns - rightWidth - 5)
 
@@ -580,16 +591,32 @@ module BottomChrome =
                                 yield muted (" · " + ClientChrome.abbreviate width branch)
                 ]
             else if privateChat then
-                let mode = ClientChrome.abbreviate leftWidth modeLabel
+                let mode =
+                    if TextWidth.measure left + modeReserve + 3 <= leftWidth then
+                        modeLabel
+                    elif
+                        footer.noticeTone = FooterTone.Attention
+                        && TextWidth.measure left + TextWidth.measure mode + 3 > leftWidth
+                    then
+                        ""
+                    else
+                        ClientChrome.abbreviate leftWidth mode
 
-                let notice =
-                    ClientChrome.abbreviate (max 0 (leftWidth - TextWidth.measure mode - 3)) left
+                let noticeWidth =
+                    if mode = "" then
+                        leftWidth
+                    else
+                        max 0 (leftWidth - TextWidth.measure mode - 3)
+
+                let notice = ClientChrome.abbreviate noticeWidth left
 
                 [
                     if mode <> "" then
                         yield segment modeColor mode None
                     if notice <> "" then
-                        yield muted " · "
+                        if mode <> "" then
+                            yield muted " · "
+
                         yield segment color notice None
                 ]
             else
@@ -624,7 +651,8 @@ module BottomChrome =
 
                     yield segment palette.Muted hint action
 
-                yield hairline " ──"
+                if trailingRule then
+                    yield hairline " ──"
         ]
 
     let datumSpans palette columns state =

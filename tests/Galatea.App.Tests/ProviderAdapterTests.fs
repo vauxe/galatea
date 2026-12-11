@@ -1,5 +1,6 @@
 module Galatea.App.ProviderAdapterTests
 
+open Galatea.Core
 open Galatea.App.Common
 open System
 open System.Collections.Generic
@@ -56,12 +57,13 @@ let private settings model : Settings =
         instructions = None
         model = model
         effort = None
-        workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+        workspace = Galatea.Agent.Workspace.Dir("/tmp", WorkspaceAccess.ReadWrite)
         extraDirs = []
         profile = None
         rawPrompt = false
         tools = Set.empty
-        mode = PermissionMode.Ask
+        mode = PermissionMode.Default
+        escalation = EscalationPolicy.Ask
     }
 
 let private session = SessionId "fixture-session"
@@ -2490,6 +2492,7 @@ let private httpTests =
                                                 target = Galatea.Protocol.MessageTarget.Selector(selector, setup)
                                                 text = "save"
                                                 admission = Galatea.Protocol.MessageAdmission.Default
+                                                non_interactive = false
                                                 context_only = true
                                                 json_schema = None
                                                 attachments = []
@@ -6133,7 +6136,8 @@ let private boundaryRegressionTests =
                             let tool =
                                 {
                                     spec = sumTool
-                                    kind = ToolKind.Read
+                                    effect = ToolEffect.ReadOnly
+                                    requiresWorkspace = true
                                     source = ToolSource.Local "test"
                                     target = fun _ _ -> Ok(Target.Path "/tmp")
                                     inlineWait = fun _ -> ToolInlineWait.milliseconds 1000u

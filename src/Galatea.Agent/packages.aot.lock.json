@@ -74,6 +74,9 @@
         "dependencies": {
           "SQLitePCLRaw.core": "3.0.5"
         }
+      },
+      "galatea.core": {
+        "type": "Project"
       }
     },
     "net11.0/linux-x64": {

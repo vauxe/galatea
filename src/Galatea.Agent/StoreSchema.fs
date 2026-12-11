@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 4L
+    let schemaVersion = 5L
 
     let auxiliaryIndexes =
         """CREATE INDEX IF NOT EXISTS tasks_turn ON tasks(turn_id);
@@ -55,6 +55,7 @@ module internal StoreSchema =
             parent_id TEXT,
             client_id TEXT,
             client_digest TEXT,
+            non_interactive INTEGER NOT NULL DEFAULT 0 CHECK(non_interactive IN (0, 1)),
             origin_id TEXT,
             queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0, 1)),
             kind TEXT NOT NULL,

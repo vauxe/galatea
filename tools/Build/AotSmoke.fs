@@ -273,7 +273,7 @@ let run token repo binary root =
             File.Delete(store + suffix)
 
         do
-            use file = File.OpenRead(path repo "tests/Galatea.Agent.Tests/Golden/v4.sqlite.gz")
+            use file = File.OpenRead(path repo "tests/Galatea.Agent.Tests/Golden/v5.sqlite.gz")
             use gzip = new GZipStream(file, CompressionMode.Decompress)
             use database = File.Create store
             gzip.CopyTo database
@@ -304,7 +304,7 @@ let run token repo binary root =
         require
             (listing.StartsWith("golden\tidle\t", StringComparison.Ordinal)
              && listing.TrimEnd().EndsWith("\t/work", StringComparison.Ordinal))
-            $"Unexpected frozen v4 list: {listing}"
+            $"Unexpected frozen v5 list: {listing}"
 
         do! AotProvider.verify server cli work
         let marker = readJson (path root "mcp.pid")
@@ -376,7 +376,7 @@ let run token repo binary root =
         let extraDirs =
             """[{"path":"/extra/reference","access":"read_only"},{"path":"/extra/output","access":"read_write"}]"""
 
-        require (result = $"4\nwal\n{extraDirs}\nfts-golden\n") $"Unexpected restored SQLite rows: {result}"
+        require (result = $"5\nwal\n{extraDirs}\nfts-golden\n") $"Unexpected restored SQLite rows: {result}"
         noChildren ()
-        printfn "Clean stop: host exit 0, socket and descendants gone; restored WAL/FTS5 v4 row"
+        printfn "Clean stop: host exit 0, socket and descendants gone; restored WAL/FTS5 v5 row"
     }

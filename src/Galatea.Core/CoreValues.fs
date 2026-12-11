@@ -1,0 +1,84 @@
+namespace Galatea.Core
+
+[<RequireQualifiedAccess>]
+type PermissionMode =
+    | Plan
+    | Default
+    | Bypass
+
+    member this.key =
+        match this with
+        | PermissionMode.Plan -> "plan"
+        | PermissionMode.Default -> "default"
+        | PermissionMode.Bypass -> "bypass"
+
+    static member tryOfKey(value: string) : PermissionMode option =
+        match value with
+        | "plan" -> Some PermissionMode.Plan
+        | "default" -> Some PermissionMode.Default
+        | "bypass" -> Some PermissionMode.Bypass
+        | _ -> None
+
+    static member restrict (parent: PermissionMode) (requested: PermissionMode) : PermissionMode =
+        match parent, requested with
+        | PermissionMode.Plan, _
+        | _, PermissionMode.Plan -> PermissionMode.Plan
+        | PermissionMode.Default, _
+        | _, PermissionMode.Default -> PermissionMode.Default
+        | PermissionMode.Bypass, PermissionMode.Bypass -> PermissionMode.Bypass
+
+[<RequireQualifiedAccess>]
+type EscalationPolicy =
+    | Auto
+    | Ask
+    | Deny
+
+    member this.key =
+        match this with
+        | EscalationPolicy.Auto -> "auto"
+        | EscalationPolicy.Ask -> "ask"
+        | EscalationPolicy.Deny -> "deny"
+
+    static member tryOfKey(value: string) : EscalationPolicy option =
+        match value with
+        | "auto" -> Some EscalationPolicy.Auto
+        | "ask" -> Some EscalationPolicy.Ask
+        | "deny" -> Some EscalationPolicy.Deny
+        | _ -> None
+
+    static member restrict (parent: EscalationPolicy) (requested: EscalationPolicy) : EscalationPolicy =
+        match parent, requested with
+        | EscalationPolicy.Deny, _
+        | _, EscalationPolicy.Deny -> EscalationPolicy.Deny
+        | EscalationPolicy.Ask, _
+        | _, EscalationPolicy.Ask -> EscalationPolicy.Ask
+        | EscalationPolicy.Auto, EscalationPolicy.Auto -> EscalationPolicy.Auto
+
+[<RequireQualifiedAccess>]
+type WorkspaceAccess =
+    | ReadOnly
+    | ReadWrite
+
+    member this.key =
+        match this with
+        | WorkspaceAccess.ReadOnly -> "read_only"
+        | WorkspaceAccess.ReadWrite -> "read_write"
+
+    static member tryOfKey(value: string) : WorkspaceAccess option =
+        match value with
+        | "read_only" -> Some WorkspaceAccess.ReadOnly
+        | "read_write" -> Some WorkspaceAccess.ReadWrite
+        | _ -> None
+
+type ExtraDir =
+    {
+        path: string
+        access: WorkspaceAccess
+    }
+
+[<RequireQualifiedAccess>]
+type ToolEffect =
+    | ReadOnly
+    | IsolatedWrite
+    | ControlledNetwork
+    | HostOrExternal
