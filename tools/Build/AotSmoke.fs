@@ -55,6 +55,7 @@ let private configure token repo root data url terminal cli =
                 do! term.Expect(@"environment\s*key\s*is\s*ready", 12.)
                 term.Send "\r"
                 do! term.Expect(@"Save\s*&\s*launch", 12.)
+                do! term.Expect(@"gpt-4o", 12.)
                 term.Send "\u0013"
                 do! term.Expect(@"Model\s*saved", 12.)
                 let! status = cli [ "status"; "--json" ]
