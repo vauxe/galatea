@@ -8,459 +8,306 @@ module J = JsonCodec
 
 let version = 6
 
+let private field name codec = J.record id |> J.req name codec id
+let private empty = J.record () |> J.objectCodec
+
+let private pair first second =
+    J.record (fun a b -> a, b) |> first fst |> second snd
+
+let private triple first second third =
+    J.record (fun a b c -> a, b, c)
+    |> first (fun (a, _, _) -> a)
+    |> second (fun (_, b, _) -> b)
+    |> third (fun (_, _, c) -> c)
+
 let private envelope family fields =
     fields
     |> J.literalField "v" version J.int
     |> J.literalField "type" family J.string
 
-
-let private requestCase name args inject =
-    J.record (fun id args -> id, args)
-    |> envelope "request"
+let private correlated family =
+    J.record (fun id payload -> id, payload)
+    |> envelope family
     |> J.req "id" identity fst
+
+let private register (cases: ResizeArray<_>) name inject codec =
+    let variant, write = J.variant name inject codec
+    cases.Add variant
+    write
+
+let private variants discriminatorPath discriminate define =
+    let cases = ResizeArray()
+    let select = define cases
+    J.variants discriminatorPath discriminate (List.ofSeq cases) select
+
+let private requestCase cases name args inject =
+    correlated "request"
     |> J.literalField "op" name J.string
     |> J.req "args" args snd
     |> J.objectCodec
-    |> J.variant name inject
+    |> register cases name inject
 
-let private eventCase name data inject =
+let private eventCase cases name data inject =
     J.record id
     |> envelope "event"
     |> J.literalField "event" name J.string
     |> J.req "data" data id
     |> J.objectCodec
-    |> J.variant name inject
+    |> register cases name inject
 
-let private replyFields name build inject =
+let private replyCase cases name build inject =
     let result = build (J.literalField "op" name J.string) |> J.objectCodec
 
-    J.record (fun id args -> id, args)
-    |> envelope "reply"
-    |> J.req "id" identity fst
+    correlated "reply"
     |> J.req "result" result snd
     |> J.objectCodec
-    |> J.variant name (fun (id, payload) -> id, inject payload)
-
-
-let private replyCase name fields =
-    replyFields name (fun tag -> tag fields)
+    |> register cases name (fun (id, payload) -> id, inject payload)
 
 let request: J.Codec<Request> =
-    let answerFields =
-        J.record (fun session question text -> (session, question, text))
-        |> J.req "session" identity (fun (session, _, _) -> session)
-        |> J.req "question" identity (fun (_, question, _) -> question)
-        |> J.req "text" (boundedNonblank (int ClientLimits.maxMessageUtf8Bytes)) (fun (_, _, text) -> text)
+    variants [ "op" ] (StrictJson.tryTextProperty "op") (fun cases ->
+        let add name args inject = requestCase cases name args inject
+        let addObject name fields inject = add name (J.objectCodec fields) inject
 
-    let answerCase, writeAnswer =
-        requestCase "session.answer" (answerFields |> J.objectCodec) (fun (id, (session, question, text)) ->
-            Request.Answer(id, session, question, text))
+        let writeGetSession =
+            addObject "session.get" (field "target" identity) Request.GetSession
 
-    let quitAgentFields = J.record ()
+        let writeContinueSession =
+            addObject "session.continue" (field "workdir" AbsolutePath.codec) Request.ContinueSession
 
-    let quitAgentCase, writeQuitAgent =
-        requestCase "host.quit" (quitAgentFields |> J.objectCodec) (fun (id, ()) -> Request.QuitAgent id)
+        let writeAnswer =
+            let fields =
+                triple
+                    (J.req "session" identity)
+                    (J.req "question" identity)
+                    (J.req "text" (boundedNonblank (int ClientLimits.maxMessageUtf8Bytes)))
 
-    let messageFields =
-        J.record (fun text attachments context_only require_idle idle_overrides target ->
-            (text, attachments, context_only, require_idle, idle_overrides, target))
-        |> J.req "text" (J.utf8String (int ClientLimits.maxMessageUtf8Bytes)) (fun (text, _, _, _, _, _) -> text)
-        |> J.req "attachments" (J.list J.string) (fun (_, attachments, _, _, _, _) -> attachments)
-        |> J.req "context_only" J.bool (fun (_, _, context_only, _, _, _) -> context_only)
-        |> J.opt "require_idle" J.bool (fun (_, _, _, require_idle, _, _) -> require_idle)
-        |> J.opt "idle_overrides" idleOverrides (fun (_, _, _, _, idle_overrides, _) -> idle_overrides)
-        |> J.req "target" messageTarget (fun (_, _, _, _, _, target) -> target)
+            addObject "session.answer" fields (fun (id, (session, question, text)) ->
+                Request.Answer(id, session, question, text))
 
-    let messageCase, writeMessage =
-        requestCase
-            "session.message"
-            (messageFields
-             |> J.objectCodec
-             |> J.requiresTrue "idle_overrides" "require_idle" (fun (_, _, _, idle, overrides, _) ->
-                 Option.isNone overrides || idle = Some true))
-            (fun (id, (text, attachments, context_only, require_idle, idle_overrides, target)) ->
+        let writeQuitAgent = add "host.quit" empty (fun (id, ()) -> Request.QuitAgent id)
+
+        let writeMessage =
+            let args =
+                J.record (fun text attachments contextOnly requireIdle overrides target ->
+                    text, attachments, contextOnly, requireIdle, overrides, target)
+                |> J.req "text" (J.utf8String (int ClientLimits.maxMessageUtf8Bytes)) (fun (text, _, _, _, _, _) ->
+                    text)
+                |> J.req "attachments" (J.list J.string) (fun (_, attachments, _, _, _, _) -> attachments)
+                |> J.req "context_only" J.bool (fun (_, _, contextOnly, _, _, _) -> contextOnly)
+                |> J.opt "require_idle" J.bool (fun (_, _, _, requireIdle, _, _) -> requireIdle)
+                |> J.opt "idle_overrides" idleOverrides (fun (_, _, _, _, overrides, _) -> overrides)
+                |> J.req "target" messageTarget (fun (_, _, _, _, _, target) -> target)
+                |> J.objectCodec
+                |> J.requiresTrue "idle_overrides" "require_idle" (fun (_, _, _, requireIdle, overrides, _) ->
+                    overrides.IsNone || requireIdle = Some true)
+
+            add "session.message" args (fun (id, (text, attachments, contextOnly, requireIdle, overrides, target)) ->
                 Request.Message
                     {
                         id = id
                         text = text
                         attachments = attachments
-                        context_only = context_only
+                        context_only = contextOnly
                         admission =
-                            if require_idle = Some true then
-                                MessageAdmission.RequireIdle idle_overrides
+                            if requireIdle = Some true then
+                                MessageAdmission.RequireIdle overrides
                             else
                                 MessageAdmission.Default
                         target = target
                     })
 
-    let getSessionCase, writeGetSession =
-        requestCase "session.get" (J.record id |> J.req "target" identity id |> J.objectCodec) Request.GetSession
+        let writeSessions = add "session.list" sessionsQuery Request.Sessions
+        let writeControl = add "session.control" controlRequest Request.Control
+        let writeSettings = add "settings" settingsRequest Request.Settings
+        let writeReadHistory = add "session.history" historyRead Request.ReadHistory
+        let writeRename = add "session.rename" renameRequest Request.Rename
+        let writeProfile = add "profile" profileRequest Request.Profile
+        let writeWorktree = add "worktree" worktreeRequest Request.Worktree
+        let writeGroupPreset = add "group.preset" groupPresetRequest Request.GroupPreset
+        let writeGroup = add "group" groupRequest Request.Group
 
-    let continueSessionCase, writeContinueSession =
-        requestCase
-            "session.continue"
-            (J.record id |> J.req "workdir" AbsolutePath.codec id |> J.objectCodec)
-            Request.ContinueSession
+        let writeSubscribe =
+            let args =
+                pair (J.opt "session_id" identity) (J.opt "canonical_id" identity)
+                |> J.objectCodec
+                |> J.exclusiveFields "session_id" "canonical_id" (fun (selector, canonical) ->
+                    selector.IsSome && canonical.IsSome)
 
-    let sessionsCase, writeSessions =
-        requestCase "session.list" sessionsQuery (fun (id, query) -> Request.Sessions(id, query))
+            add "session.subscribe" args (fun (id, (selector, canonical)) ->
+                match canonical with
+                | Some session -> Request.SubscribeSession(id, session)
+                | None -> Request.Subscribe(id, selector))
 
-    let controlCase, writeControl =
-        requestCase "session.control" controlRequest (fun (id, request) -> Request.Control(id, request))
+        let writeHostStatus =
+            let fields = pair (J.opt "cursor" statusCursor) (J.opt "page_size" (sizedPage 1024))
+            addObject "host.status" fields (fun (id, (cursor, size)) -> Request.HostStatus(id, cursor, size))
 
-    let settingsCase, writeSettings =
-        requestCase "settings" settingsRequest (fun (id, request) -> Request.Settings(id, request))
+        let writeDeleteSession =
+            let fields = pair (J.req "session_id" identity) (J.req "force" J.bool)
+            addObject "session.delete" fields (fun (id, (session, force)) -> Request.DeleteSession(id, session, force))
 
-    let readHistoryCase, writeReadHistory =
-        requestCase "session.history" historyRead (fun (id, request) -> Request.ReadHistory(id, request))
+        let writeBtw =
+            let fields =
+                pair
+                    (J.req "session_id" identity)
+                    (J.req "question" (boundedNonblank ClientLimits.maxQuestionUtf8Bytes))
 
-    let renameCase, writeRename =
-        requestCase "session.rename" renameRequest (fun (id, request) -> Request.Rename(id, request))
+            addObject "session.btw" fields (fun (id, (session, question)) -> Request.Btw(id, session, question))
 
-    let profileCase, writeProfile =
-        requestCase "profile" profileRequest (fun (id, request) -> Request.Profile(id, request))
+        function
+        | Request.Answer(id, session, question, text) -> writeAnswer (id, (session, question, text))
+        | Request.QuitAgent id -> writeQuitAgent (id, ())
+        | Request.Message m ->
+            let idle, overrides =
+                match m.admission with
+                | MessageAdmission.Default -> None, None
+                | MessageAdmission.RequireIdle overrides -> Some true, overrides
 
-    let worktreeCase, writeWorktree =
-        requestCase "worktree" worktreeRequest (fun (id, request) -> Request.Worktree(id, request))
-
-    let groupPresetCase, writeGroupPreset =
-        requestCase "group.preset" groupPresetRequest (fun (id, request) -> Request.GroupPreset(id, request))
-
-    let groupCase, writeGroup =
-        requestCase "group" groupRequest (fun (id, request) -> Request.Group(id, request))
-
-    let subscribeFields =
-        J.record (fun target canonical -> target, canonical)
-        |> J.opt "session_id" identity fst
-        |> J.opt "canonical_id" identity snd
-        |> J.objectCodec
-        |> J.exclusiveFields "session_id" "canonical_id" (fun (target, canonical) -> target.IsSome && canonical.IsSome)
-
-    let subscribeCase, writeSubscribe =
-        requestCase "session.subscribe" subscribeFields (fun (id, (target, canonical)) ->
-            match canonical with
-            | Some session -> Request.SubscribeSession(id, session)
-            | None -> Request.Subscribe(id, target))
-
-    let hostStatusFields =
-        J.record (fun cursor size -> cursor, size)
-        |> J.opt "cursor" statusCursor fst
-        |> J.opt "page_size" (sizedPage 1024) snd
-
-    let hostStatusCase, writeHostStatus =
-        requestCase "host.status" (hostStatusFields |> J.objectCodec) (fun (id, (cursor, size)) ->
-            Request.HostStatus(id, cursor, size))
-
-    let deleteSessionFields =
-        J.record (fun session_id force -> (session_id, force))
-        |> J.req "session_id" identity (fun (session_id, _) -> session_id)
-        |> J.req "force" J.bool (fun (_, force) -> force)
-
-    let deleteSessionCase, writeDeleteSession =
-        requestCase "session.delete" (deleteSessionFields |> J.objectCodec) (fun (id, (session_id, force)) ->
-            Request.DeleteSession(id, session_id, force))
-
-    let btwFields =
-        J.record (fun session_id question -> (session_id, question))
-        |> J.req "session_id" identity (fun (session_id, _) -> session_id)
-        |> J.req "question" (boundedNonblank ClientLimits.maxQuestionUtf8Bytes) (fun (_, question) -> question)
-
-    let btwCase, writeBtw =
-        requestCase "session.btw" (btwFields |> J.objectCodec) (fun (id, (session_id, question)) ->
-            Request.Btw(id, session_id, question))
-
-    J.variants
-        [ "op" ]
-        (StrictJson.tryTextProperty "op")
-        [
-            getSessionCase
-            continueSessionCase
-            answerCase
-            quitAgentCase
-            messageCase
-            sessionsCase
-            controlCase
-            settingsCase
-            readHistoryCase
-            renameCase
-            profileCase
-            worktreeCase
-            groupPresetCase
-            groupCase
-            subscribeCase
-            hostStatusCase
-            deleteSessionCase
-            btwCase
-        ]
-        (function
-         | Request.Answer(id, session, question, text) -> writeAnswer (id, (session, question, text))
-         | Request.QuitAgent id -> writeQuitAgent (id, ())
-         | Request.Message m ->
-             let idle, overrides =
-                 match m.admission with
-                 | MessageAdmission.Default -> None, None
-                 | MessageAdmission.RequireIdle overrides -> Some true, overrides
-
-             writeMessage (m.id, (m.text, m.attachments, m.context_only, idle, overrides, m.target))
-         | Request.GetSession(id, target) -> writeGetSession (id, target)
-         | Request.ContinueSession(id, workdir) -> writeContinueSession (id, workdir)
-         | Request.Sessions(id, query) -> writeSessions (id, query)
-         | Request.Control(id, request) -> writeControl (id, request)
-         | Request.Settings(id, request) -> writeSettings (id, request)
-         | Request.ReadHistory(id, request) -> writeReadHistory (id, request)
-         | Request.Rename(id, request) -> writeRename (id, request)
-         | Request.Profile(id, request) -> writeProfile (id, request)
-         | Request.Worktree(id, request) -> writeWorktree (id, request)
-         | Request.GroupPreset(id, request) -> writeGroupPreset (id, request)
-         | Request.Group(id, request) -> writeGroup (id, request)
-         | Request.Subscribe(id, session_id) -> writeSubscribe (id, (session_id, None))
-         | Request.SubscribeSession(id, session) -> writeSubscribe (id, (None, Some session))
-         | Request.HostStatus(id, cursor, size) -> writeHostStatus (id, (cursor, size))
-         | Request.DeleteSession(id, session_id, force) -> writeDeleteSession (id, (session_id, force))
-         | Request.Btw(id, session_id, question) -> writeBtw (id, (session_id, question)))
+            writeMessage (m.id, (m.text, m.attachments, m.context_only, idle, overrides, m.target))
+        | Request.GetSession(id, target) -> writeGetSession (id, target)
+        | Request.ContinueSession(id, workdir) -> writeContinueSession (id, workdir)
+        | Request.Sessions(id, query) -> writeSessions (id, query)
+        | Request.Control(id, request) -> writeControl (id, request)
+        | Request.Settings(id, request) -> writeSettings (id, request)
+        | Request.ReadHistory(id, request) -> writeReadHistory (id, request)
+        | Request.Rename(id, request) -> writeRename (id, request)
+        | Request.Profile(id, request) -> writeProfile (id, request)
+        | Request.Worktree(id, request) -> writeWorktree (id, request)
+        | Request.GroupPreset(id, request) -> writeGroupPreset (id, request)
+        | Request.Group(id, request) -> writeGroup (id, request)
+        | Request.Subscribe(id, selector) -> writeSubscribe (id, (selector, None))
+        | Request.SubscribeSession(id, session) -> writeSubscribe (id, (None, Some session))
+        | Request.HostStatus(id, cursor, size) -> writeHostStatus (id, (cursor, size))
+        | Request.DeleteSession(id, session, force) -> writeDeleteSession (id, (session, force))
+        | Request.Btw(id, session, question) -> writeBtw (id, (session, question)))
 
 let event: J.Codec<HostEvent> =
-    let summaryCase, writeSummary =
-        eventCase "session.updated" sessionListEntry HostEvent.SummaryUpdated
+    variants [ "event" ] (StrictJson.tryTextProperty "event") (fun cases ->
+        let add name data inject = eventCase cases name data inject
+        let addObject name fields inject = add name (J.objectCodec fields) inject
 
-    let removeCase, writeRemove =
-        eventCase
-            "session.removed"
-            (J.record id |> J.req "session_id" identity id |> J.objectCodec)
-            HostEvent.SessionRemoved
+        let writeSummary = add "session.updated" sessionListEntry HostEvent.SummaryUpdated
 
-    let hostCase, writeHost = eventCase "host.hello" hostSnapshot HostEvent.Host
+        let writeRemove =
+            addObject "session.removed" (field "session_id" identity) HostEvent.SessionRemoved
 
-    let sessionCase, writeSession =
-        eventCase "session.detail" sessionDetail HostEvent.Session
+        let writeHost = add "host.hello" hostSnapshot HostEvent.Host
+        let writeSession = add "session.detail" sessionDetail HostEvent.Session
+        let writeMessage = add "session.message" messageSnapshot HostEvent.Message
+        let writeTask = add "session.task" taskSnapshot HostEvent.Task
 
-    let messageCase, writeMessage =
-        eventCase "session.message" messageSnapshot HostEvent.Message
+        let writeDelta =
+            let fields =
+                J.record (fun session after reasoning text -> session, after, reasoning, text)
+                |> J.req "session" identity (fun (session, _, _, _) -> session)
+                |> J.opt "after" J.string (fun (_, after, _, _) -> after)
+                |> J.req "reasoning" J.bool (fun (_, _, reasoning, _) -> reasoning)
+                |> J.req "text" J.string (fun (_, _, _, text) -> text)
 
-    let taskCase, writeTask = eventCase "session.task" taskSnapshot HostEvent.Task
+            addObject "session.delta" fields HostEvent.Delta
 
-    let deltaFields =
-        J.record (fun session after reasoning text -> (session, after, reasoning, text))
-        |> J.req "session" identity (fun (session, _, _, _) -> session)
-        |> J.opt "after" J.string (fun (_, after, _, _) -> after)
-        |> J.req "reasoning" J.bool (fun (_, _, reasoning, _) -> reasoning)
-        |> J.req "text" J.string (fun (_, _, _, text) -> text)
+        let writeTurnFinished =
+            addObject "turn_finished" (pair (J.req "session" identity) (J.req "input" identity)) HostEvent.TurnFinished
 
-    let deltaCase, writeDelta =
-        eventCase "session.delta" (deltaFields |> J.objectCodec) HostEvent.Delta
+        let writeStartupNotice =
+            let fields =
+                triple (J.req "instance" J.string) (J.req "index" J.int) (J.req "text" J.string)
 
-    let turnFinishedFields =
-        J.record (fun session input -> (session, input))
-        |> J.req "session" identity (fun (session, _) -> session)
-        |> J.req "input" identity (fun (_, input) -> input)
+            addObject "host.notice" fields HostEvent.StartupNotice
 
-    let turnFinishedCase, writeTurnFinished =
-        eventCase "turn_finished" (turnFinishedFields |> J.objectCodec) HostEvent.TurnFinished
+        let writeToolCatalogChanged =
+            add "tools.changed" empty (fun () -> HostEvent.ToolCatalogChanged)
 
-    let startupNoticeFields =
-        J.record (fun instance index text -> (instance, index, text))
-        |> J.req "instance" J.string (fun (instance, _, _) -> instance)
-        |> J.req "index" J.int (fun (_, index, _) -> index)
-        |> J.req "text" J.string (fun (_, _, text) -> text)
+        let writeStopping = add "host.stopping" empty (fun () -> HostEvent.Stopping)
+        let writeGroupUpdated = add "group.updated" groupSnapshot HostEvent.GroupUpdated
 
-    let startupNoticeCase, writeStartupNotice =
-        eventCase "host.notice" (startupNoticeFields |> J.objectCodec) HostEvent.StartupNotice
+        let writeGroupDeleted =
+            addObject "group.deleted" (field "group_id" identity) HostEvent.GroupDeleted
 
-    let stoppingCase, writeStopping =
-        eventCase "host.stopping" (J.record () |> J.objectCodec) (fun () -> HostEvent.Stopping)
+        let writeGroupMessage = add "group.message" groupMessage HostEvent.GroupMessage
 
-    let toolCatalogChangedFields = J.record ()
-
-    let toolCatalogChangedCase, writeToolCatalogChanged =
-        eventCase "tools.changed" (toolCatalogChangedFields |> J.objectCodec) (fun () -> HostEvent.ToolCatalogChanged)
-
-    let groupUpdatedCase, writeGroupUpdated =
-        eventCase "group.updated" groupSnapshot HostEvent.GroupUpdated
-
-    let groupDeletedFields =
-        J.record (fun group_id -> group_id) |> J.req "group_id" identity id
-
-    let groupDeletedCase, writeGroupDeleted =
-        eventCase "group.deleted" (groupDeletedFields |> J.objectCodec) HostEvent.GroupDeleted
-
-    let groupMessageCase, writeGroupMessage =
-        eventCase "group.message" groupMessage HostEvent.GroupMessage
-
-    J.variants
-        [ "event" ]
-        (StrictJson.tryTextProperty "event")
-        [
-            summaryCase
-            removeCase
-            hostCase
-            sessionCase
-            messageCase
-            taskCase
-            deltaCase
-            turnFinishedCase
-            startupNoticeCase
-            toolCatalogChangedCase
-            stoppingCase
-            groupUpdatedCase
-            groupDeletedCase
-            groupMessageCase
-        ]
-        (function
-         | HostEvent.SummaryUpdated entry -> writeSummary entry
-         | HostEvent.SessionRemoved id -> writeRemove id
-         | HostEvent.Host host -> writeHost host
-         | HostEvent.Session snapshot -> writeSession snapshot
-         | HostEvent.Message message -> writeMessage message
-         | HostEvent.Task task -> writeTask task
-         | HostEvent.Delta(session, after, reasoning, text) -> writeDelta (session, after, reasoning, text)
-         | HostEvent.TurnFinished(session, input) -> writeTurnFinished (session, input)
-         | HostEvent.StartupNotice(instance, index, text) -> writeStartupNotice (instance, index, text)
-         | HostEvent.Stopping -> writeStopping ()
-         | HostEvent.ToolCatalogChanged -> writeToolCatalogChanged ()
-         | HostEvent.GroupUpdated snapshot -> writeGroupUpdated snapshot
-         | HostEvent.GroupDeleted group_id -> writeGroupDeleted group_id
-         | HostEvent.GroupMessage message -> writeGroupMessage message)
+        function
+        | HostEvent.SummaryUpdated entry -> writeSummary entry
+        | HostEvent.SessionRemoved id -> writeRemove id
+        | HostEvent.Host host -> writeHost host
+        | HostEvent.Session snapshot -> writeSession snapshot
+        | HostEvent.Message message -> writeMessage message
+        | HostEvent.Task task -> writeTask task
+        | HostEvent.Delta(session, after, reasoning, text) -> writeDelta (session, after, reasoning, text)
+        | HostEvent.TurnFinished(session, input) -> writeTurnFinished (session, input)
+        | HostEvent.StartupNotice(instance, index, text) -> writeStartupNotice (instance, index, text)
+        | HostEvent.Stopping -> writeStopping ()
+        | HostEvent.ToolCatalogChanged -> writeToolCatalogChanged ()
+        | HostEvent.GroupUpdated snapshot -> writeGroupUpdated snapshot
+        | HostEvent.GroupDeleted groupId -> writeGroupDeleted groupId
+        | HostEvent.GroupMessage message -> writeGroupMessage message)
 
 let reply: J.Codec<string * HostReply> =
-    let historyFields =
-        J.record (fun session items -> session, items)
-        |> J.req "session" identity fst
-        |> J.req "items" historyReply snd
+    let discriminate =
+        StrictJson.tryProperty "result" >> Option.bind (StrictJson.tryTextProperty "op")
 
-    let historyCase, writeHistory =
-        replyCase "session.history" historyFields HostReply.History
+    variants [ "result"; "op" ] discriminate (fun cases ->
+        let add name fields inject =
+            replyCase cases name (fun tag -> tag fields) inject
 
-    let settingsFields =
-        J.record (fun items -> items) |> J.req "items" settingsSnapshot id
+        let addItems name codec inject = add name (field "items" codec) inject
 
-    let settingsCase, writeSettings =
-        replyCase "settings" settingsFields HostReply.Settings
+        // The session.get result puts its discriminator before the payload.
+        let writeDetail =
+            replyCase
+                cases
+                "session.get"
+                (fun tag -> J.record id |> tag |> J.req "detail" sessionDetail id)
+                HostReply.SessionDetail
 
-    let availableModelsFields =
-        J.record (fun items -> items) |> J.req "items" availableModelsReply id
+        let writeHistory =
+            add "session.history" (pair (J.req "session" identity) (J.req "items" historyReply)) HostReply.History
 
-    let availableModelsCase, writeAvailableModels =
-        replyCase "settings.available_models" availableModelsFields HostReply.AvailableModels
+        let writeSettings = addItems "settings" settingsSnapshot HostReply.Settings
 
-    let acceptedFields inputCodec =
-        J.record (fun session input sequence -> (session, input, sequence))
-        |> J.req "session" identity (fun (session, _, _) -> session)
-        |> J.req "input" inputCodec (fun (_, input, _) -> input)
-        |> J.req "sequence" J.int64 (fun (_, _, sequence) -> sequence)
+        let writeAvailableModels =
+            addItems "settings.available_models" availableModelsReply HostReply.AvailableModels
 
-    let admission op kind =
-        replyCase
-            op
-            (acceptedFields (
-                if kind = AdmissionKind.Message then
-                    recordIdentity
-                else
-                    J.string
-            ))
-            (fun (session, input, sequence) -> HostReply.Accepted(kind, session, input, sequence))
+        let admission op kind inputCodec =
+            let fields =
+                triple (J.req "session" identity) (J.req "input" inputCodec) (J.req "sequence" J.int64)
 
-    let messageCase, writeMessage = admission "session.message" AdmissionKind.Message
-    let controlCase, writeControl = admission "session.control" AdmissionKind.Control
-    let answerCase, writeAnswer = admission "session.answer" AdmissionKind.Answer
-    let quittingFields = J.record ()
+            add op fields (fun (session, input, sequence) -> HostReply.Accepted(kind, session, input, sequence))
 
-    let quittingCase, writeQuitting =
-        replyCase "host.quit" quittingFields (fun () -> HostReply.Quitting)
+        let writeMessage = admission "session.message" AdmissionKind.Message recordIdentity
+        let writeControl = admission "session.control" AdmissionKind.Control J.string
+        let writeAnswer = admission "session.answer" AdmissionKind.Answer J.string
+        let writeQuitting = add "host.quit" (J.record ()) (fun () -> HostReply.Quitting)
 
-    let detailCase, writeDetail =
-        replyFields
-            "session.get"
-            (fun tag -> J.record id |> tag |> J.req "detail" sessionDetail id)
-            HostReply.SessionDetail
+        let writeSessions = addItems "session.list" sessionPage HostReply.Sessions
 
-    let sessionsFields = J.record (fun items -> items) |> J.req "items" sessionPage id
+        let writeCapabilities =
+            addItems "settings.capabilities" capabilityPage HostReply.Capabilities
 
-    let sessionsCase, writeSessions =
-        replyCase "session.list" sessionsFields HostReply.Sessions
+        let writeRenamed = add "session.rename" (field "session" identity) HostReply.Renamed
+        let writeProfile = addItems "profile" profileReply HostReply.Profile
 
-    let capabilitiesFields =
-        J.record (fun items -> items) |> J.req "items" capabilityPage id
+        let writeWorktree =
+            add "worktree" (field "worktree" worktreeReply) HostReply.Worktree
 
-    let capabilitiesCase, writeCapabilities =
-        replyCase "settings.capabilities" capabilitiesFields HostReply.Capabilities
+        let writeGroupPreset =
+            addItems "group.preset" groupPresetReply HostReply.GroupPreset
 
-    let renamedFields = J.record (fun session -> session) |> J.req "session" identity id
+        let writeGroup = addItems "group" groupReply HostReply.Group
 
-    let renamedCase, writeRenamed =
-        replyCase "session.rename" renamedFields HostReply.Renamed
+        let writeSubscribed =
+            add "session.subscribe" (J.record id |> J.opt "session_id" identity id) HostReply.Subscribed
 
-    let profileFields = J.record (fun items -> items) |> J.req "items" profileReply id
+        let writeBtw =
+            add "session.btw" (pair (J.req "session" identity) (J.req "answer" J.string)) HostReply.Btw
 
-    let profileCase, writeProfile = replyCase "profile" profileFields HostReply.Profile
+        let writeHostStatus =
+            add "host.status" (field "status" hostStatusSnapshot) HostReply.HostStatus
 
-    let worktreeFields =
-        J.record (fun worktree -> worktree) |> J.req "worktree" worktreeReply id
+        let writeDeleted =
+            add "session.delete" (pair (J.req "session_id" identity) (J.req "deleted_count" J.int)) HostReply.Deleted
 
-    let worktreeCase, writeWorktree =
-        replyCase "worktree" worktreeFields HostReply.Worktree
-
-    let groupPresetFields =
-        J.record (fun items -> items) |> J.req "items" groupPresetReply id
-
-    let groupPresetCase, writeGroupPreset =
-        replyCase "group.preset" groupPresetFields HostReply.GroupPreset
-
-    let groupFields = J.record (fun items -> items) |> J.req "items" groupReply id
-
-    let groupCase, writeGroup = replyCase "group" groupFields HostReply.Group
-
-    let subscribedFields =
-        J.record (fun session_id -> session_id) |> J.opt "session_id" identity id
-
-    let subscribedCase, writeSubscribed =
-        replyCase "session.subscribe" subscribedFields HostReply.Subscribed
-
-    let btwFields =
-        J.record (fun session answer -> (session, answer))
-        |> J.req "session" identity (fun (session, _) -> session)
-        |> J.req "answer" J.string (fun (_, answer) -> answer)
-
-    let btwCase, writeBtw = replyCase "session.btw" btwFields HostReply.Btw
-
-    let hostStatusFields =
-        J.record (fun status -> status) |> J.req "status" hostStatusSnapshot id
-
-    let hostStatusCase, writeHostStatus =
-        replyCase "host.status" hostStatusFields HostReply.HostStatus
-
-    let deletedFields =
-        J.record (fun session_id deleted_count -> (session_id, deleted_count))
-        |> J.req "session_id" identity (fun (session_id, _) -> session_id)
-        |> J.req "deleted_count" J.int (fun (_, deleted_count) -> deleted_count)
-
-    let deletedCase, writeDeleted =
-        replyCase "session.delete" deletedFields HostReply.Deleted
-
-    J.variants
-        [ "result"; "op" ]
-        (StrictJson.tryProperty "result" >> Option.bind (StrictJson.tryTextProperty "op"))
-        [
-            detailCase
-            historyCase
-            settingsCase
-            availableModelsCase
-            messageCase
-            controlCase
-            answerCase
-            quittingCase
-            sessionsCase
-            capabilitiesCase
-            renamedCase
-            profileCase
-            worktreeCase
-            groupPresetCase
-            groupCase
-            subscribedCase
-            btwCase
-            hostStatusCase
-            deletedCase
-        ]
-        (fun (id, payload) ->
+        fun (id, payload) ->
             match payload with
             | HostReply.History(session, items) -> writeHistory (id, (session, items))
             | HostReply.Settings items -> writeSettings (id, items)
@@ -482,57 +329,12 @@ let reply: J.Codec<string * HostReply> =
             | HostReply.Worktree worktree -> writeWorktree (id, worktree)
             | HostReply.GroupPreset items -> writeGroupPreset (id, items)
             | HostReply.Group items -> writeGroup (id, items)
-            | HostReply.Subscribed session_id -> writeSubscribed (id, session_id)
+            | HostReply.Subscribed sessionId -> writeSubscribed (id, sessionId)
             | HostReply.Btw(session, answer) -> writeBtw (id, (session, answer))
             | HostReply.HostStatus status -> writeHostStatus (id, status)
-            | HostReply.Deleted(session_id, deleted_count) -> writeDeleted (id, (session_id, deleted_count)))
-
-
-let private errorData =
-    J.record (fun code text -> code, text)
-    |> J.req "code" problemCode fst
-    |> J.req "text" J.string snd
-    |> J.objectCodec
+            | HostReply.Deleted(sessionId, deletedCount) -> writeDeleted (id, (sessionId, deletedCount)))
 
 let server =
-    let result, writeResult = J.variant "result" ServerFrame.Reply reply
-    let pushed, writePushed = J.variant "event" ServerFrame.Event event
-
-    let problem owner (code, text) =
-        ServerFrame.Problem
-            {
-                owner = owner
-                code = code
-                text = text
-            }
-
-    let rejected, writeRejected =
-        J.record (fun id error -> id, error)
-        |> envelope "reply"
-        |> J.req "id" identity fst
-        |> J.req "error" errorData snd
-        |> J.objectCodec
-        |> J.variant "error" (fun (id, error) -> problem (ProblemOwner.Request id) error)
-
-    let failure, writeFailure =
-        eventCase "host.error" errorData (problem ProblemOwner.Host)
-
-    let sessionFailure, writeSessionFailure =
-        let data =
-            J.record (fun session code text -> session, code, text)
-            |> J.req "session" identity (fun (session, _, _) -> session)
-            |> J.req "code" problemCode (fun (_, code, _) -> code)
-            |> J.req "text" J.string (fun (_, _, text) -> text)
-            |> J.objectCodec
-
-        eventCase "session.error" data (fun (session, code, text) ->
-            ServerFrame.Problem
-                {
-                    owner = ProblemOwner.Session session
-                    code = code
-                    text = text
-                })
-
     let discriminate e =
         match StrictJson.tryTextProperty "type" e with
         | Some "event" when StrictJson.tryTextProperty "event" e = Some "session.error" -> Some "session.error"
@@ -547,7 +349,39 @@ let server =
         | Some "event" -> Some "event"
         | _ -> None
 
-    J.variants [ "type" ] discriminate [ result; pushed; rejected; failure; sessionFailure ] (function
+    variants [ "type" ] discriminate (fun cases ->
+        let writeResult = register cases "result" ServerFrame.Reply reply
+        let writePushed = register cases "event" ServerFrame.Event event
+
+        let problem owner (code, text) =
+            ServerFrame.Problem
+                {
+                    owner = owner
+                    code = code
+                    text = text
+                }
+
+        let errorData =
+            pair (J.req "code" problemCode) (J.req "text" J.string) |> J.objectCodec
+
+        let writeRejected =
+            correlated "reply"
+            |> J.req "error" errorData snd
+            |> J.objectCodec
+            |> register cases "error" (fun (id, error) -> problem (ProblemOwner.Request id) error)
+
+        let writeFailure =
+            eventCase cases "host.error" errorData (problem ProblemOwner.Host)
+
+        let writeSessionFailure =
+            let data =
+                triple (J.req "session" identity) (J.req "code" problemCode) (J.req "text" J.string)
+                |> J.objectCodec
+
+            eventCase cases "session.error" data (fun (session, code, text) ->
+                problem (ProblemOwner.Session session) (code, text))
+
+        function
         | ServerFrame.Reply(id, payload) -> writeResult (id, payload)
         | ServerFrame.Event e -> writePushed e
         | ServerFrame.Problem p ->

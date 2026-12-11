@@ -117,6 +117,16 @@ let private targets =
             Action = fun () -> AvatarGlyphs.export repo
         }
         {
+            Name = "protocol-codecs"
+            Description = "Regenerate the client wire codecs and check their formatting"
+            Dependencies = [ "tools" ]
+            Action =
+                fun () ->
+                    let path = "src/Galatea.Protocol/Protocol/ProtocolCodecs.fs"
+                    File.WriteAllText(Path.Combine(repo, path), Galatea.Build.ProtocolCodecsGen.render ())
+                    dotnet [ "fantomas"; "check"; path ]
+        }
+        {
             Name = "sqlite-native"
             Description = "Build the host static SQLite library"
             Dependencies = []

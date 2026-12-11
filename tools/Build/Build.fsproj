@@ -26,6 +26,7 @@
     <Compile Include="Aot.fs" />
     <Compile Include="DocChecks.fs" />
     <Compile Include="TestSuites.fs" />
+    <Compile Include="ProtocolCodecsGen.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

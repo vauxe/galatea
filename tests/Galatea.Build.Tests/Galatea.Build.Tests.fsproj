@@ -7,6 +7,7 @@
     <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
     <Compile Include="AotTests.fs" />
     <Compile Include="AvatarGlyphsTests.fs" />
+    <Compile Include="ProtocolCodecsTests.fs" />
     <Compile Include="TestInfrastructureTests.fs" />
     <Compile Include="DocChecksTests.fs" />
     <Compile Include="LocalInstallTests.fs" />

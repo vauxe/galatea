@@ -47,6 +47,7 @@ let main argv =
                 [
                     AotTests.tests
                     AvatarGlyphsTests.tests
+                    ProtocolCodecsTests.tests
                     TestInfrastructureTests.tests
                     DocChecksTests.tests
                     LocalInstallTests.tests
