@@ -2,17 +2,17 @@
 
 This page records compatibility baselines, known limits, and verification boundaries. Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and the subsystem documents.
 
-The current [client protocol](client.md) (version 7) requires a matching client and host. SQLite uses the version 4 storage baseline.
+The current [client protocol](client.md) (version 8) requires a matching client and host. SQLite uses the version 5 storage baseline.
 
 ## Compatibility
 
-- `galatea.sqlite` uses SQLite `user_version` 4. Earlier (v1–v3) and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
+- `galatea.sqlite` uses SQLite `user_version` 5. Earlier (v1–v4) and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
 - Legacy inline provider configurations must be converted to named `providers` entries.
-- Legacy permission rules and hook matchers referencing the removed `edit` or `write` tools no longer match any built-in tool; update existing `config.json` entries to match `read`, `shell`, or MCP tools as appropriate.
+- Legacy permission settings using `mode: "auto"` or `mode: "ask"` must be updated to `mode: "default"` with `escalation: "auto"` or `"ask"`; legacy command-prefix `shell(...)` permission rules are no longer accepted (use `shell(offline)`, `shell(network)`, or `shell(unsandboxed)` in `ask`/`deny`, and `permissions.classifier_allow`/`classifier_block` for command guidance). Legacy permission rules and hook matchers referencing the removed `edit` or `write` tools no longer match built-in tools; update them to `apply_patch`, `read`, `shell`, or MCP tools as appropriate.
 
 ## Agent core
 
-- Sessions are never deleted automatically; remove a subtree explicitly with `galatea delete <session> [--force]` or `delete_session`.
+- Sessions are never deleted automatically; remove a subtree explicitly with `galatea delete <session> [--force]` or `session.delete`.
 - The background host inherits its launch environment (including provider credentials), and a Session waiting for user input keeps the host alive indefinitely.
 - Real-model compaction handoff quality and cost are not yet qualified.
 - Concurrent tool batches bound in-flight leaf admissions per turn. Across turns, the host queues admitted leaf tasks until an execution slot opens or the task is cancelled. The host has no separate backlog limit.
@@ -20,7 +20,7 @@ The current [client protocol](client.md) (version 7) requires a matching client 
 ## Tools and providers
 
 - Tool reload refreshes the mounted catalog and open root Sessions, while running subprocesses keep their launch environment.
-- The Linux offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution is verified on macOS 26.3 ARM64 (including read-only review worktrees and absent managed worktree roots).
+- The Linux offline seccomp filter covers x86-64 and arm64. Sandboxed shells use cross-platform Session-scoped cache environment redirection under `<sibling>-tmp/<session-id>/.galatea-cache` independently of Bubblewrap version, rather than CoW `--overlay-src`/`--tmp-overlay` mounts (which upstream introduced in Bubblewrap 0.11.0 and require unprivileged overlayfs). macOS Seatbelt profile generation for credential denylist masking, Session-scoped scratch, and `.git/config` unlink/write guards has unit coverage, while live macOS Seatbelt execution of the v8/v5 refactor awaits a macOS host run (historical macOS 26.3 ARM64 runs verified read-only review worktrees and absent managed worktree roots).
 - Background shell commands terminate when the host exits and recover as `Unknown` (their output files remain readable).
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - Wizard fixtures cover Step 3 sign-in with a copyable URL, an SSH tunnel command for remote sessions, and cancellation with `Esc` while the TUI stays active. They also exercise saved multi-account `auth_file` paths managed through `config.json` or **Providers** in `/config`. The separate `galatea auth login` flow prints its prompt to stderr.
@@ -56,30 +56,30 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 - Directory identity and no-follow backup traversal have Linux and case-insensitive macOS APFS regression coverage. Native verification on a case-sensitive macOS volume remains pending.
 - Linux offline commands run in a private network namespace and deny `AF_UNIX` `socket` calls via seccomp, so commands that need local pathname Unix sockets require online mode or macOS.
 - macOS Seatbelt permits the host loopback interface, which sandboxed commands share with loopback services.
-- On Linux, the shell sandbox overlays existing `.git/hooks` read-only while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).
+- On Linux and macOS, the shell sandbox protects existing `.git/hooks` and `.git/config` (and worktree `.git` pointer files, or `.git` itself when incomplete) read-only while other Git metadata inside a complete repository stays writable so normal `git status/diff/add/commit/stash` work offline. See the [deployment checklist](../SECURITY.md#deployment-checklist).
 - Unsandboxed `shell` commands require `setsid` process-group termination on Linux/WSL2 and use process-tree termination on macOS (verified on macOS ARM64); user `!` commands use `setsid` on Linux/WSL2 when available and process-tree fallback on macOS.
 
 ### Standalone executable
 
 The Linux x64 NativeAOT artifact runs without an installed .NET runtime. Its static SQLite 3.53.4 archive comes from the official amalgamation pinned by SHA-256 and SHA3-256. JIT builds retain the SQLite bundle and dynamic renderer. [Configuration and operation](configuration.md#standalone-executable) describes publishing and artifact inspection.
 
-The Linux artifact gate opens the frozen v4 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
+The Linux artifact gate opens the frozen v5 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
 
 Local Linux x64 / WSL2 measurements from one Release run:
 
 | measurement | result |
 |---|---|
-| Delivery directory | One executable, 57,720,176 bytes (55.046 MiB) |
+| Delivery directory | One executable, 57,654,896 bytes (54.984 MiB) |
 | ELF dependency list | `linux-vdso.so.1`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` |
 | Highest required GLIBC symbol | `GLIBC_2.35` |
-| `--help` | 19.07 ms wall time, 39,396 KiB peak RSS |
-| `status --json` | 22.36 ms wall time, 55,156 KiB peak RSS |
+| `--help` | 20.04 ms wall time, 42,304 KiB peak RSS |
+| `status --json` | 21.62 ms wall time, 58,416 KiB peak RSS |
 | Native compiler | Zero IL2xxx and IL3xxx warnings in application code and dependencies |
 | Software GPU | Two verified 960 × 640 RGB PNG readbacks, worker exit code 0 |
 
 Startup samples measure a fresh process, include process launch, and use the existing OS page cache. The status client contacted an already running host. The Linux artifact CI job saves its own measurements with the executable.
 
-Local macOS 26.3 ARM64 (Apple M1) NativeAOT builds link cleanly with zero IL2xxx/IL3xxx warnings, producing one 53,182,728-byte (50.719 MiB) Mach-O executable whose `otool -L` dependencies stay within `/usr/lib/` and `/System/Library/Frameworks/`. Isolated clean-environment runs verify warm `--help` (~20 ms, 38.0 MiB peak RSS), `status --json` (~20 ms, 46.8 MiB peak RSS), and frozen v1 store `list`, `backup`, and `restore`. Automated macOS PTY and self-spawned packaged avatar-worker smoke runs, Windows x64 (native avatar build and host support), Linux ARM64/musl, hardware GPU execution of the packaged executable, and live provider accounts remain unqualified.
+Historical macOS 26.3 ARM64 (Apple M1) NativeAOT builds (predating the v8/v5 refactor) linked cleanly with zero IL2xxx/IL3xxx warnings, producing one 53,182,728-byte (50.719 MiB) Mach-O executable whose `otool -L` dependencies stayed within `/usr/lib/` and `/System/Library/Frameworks/`, with isolated clean-environment runs verifying warm `--help` (~20 ms, 38.0 MiB peak RSS), `status --json` (~20 ms, 46.8 MiB peak RSS), and historical frozen v1 store `list`, `backup`, and `restore` (current builds load v5 and reject v1–v4). Current v8/v5 macOS NativeAOT builds, automated macOS PTY and self-spawned packaged avatar-worker smoke runs, Windows x64 (native avatar build and host support), Linux ARM64/musl, hardware GPU execution of the packaged executable, and live provider accounts remain unqualified.
 
 ## Verification
 
@@ -87,8 +87,8 @@ Local macOS 26.3 ARM64 (Apple M1) NativeAOT builds link cleanly with zero IL2xxx
 
 | area | current qualification |
 |---|---|
-| Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, `terminal-lifecycle`, and `full`) and on macOS 26.3 ARM64 (`doc-check`, `format-check`, `unit`, `terminal-device`, `terminal-lifecycle`, and `full`, including descriptor-relative file replacement, regular-file offset checks, and alternate-case path completion). Earlier full runs passed on Linux arm64 containers; descriptor-relative file replacement and regular-file offset checks await a Linux arm64 run. |
-| Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt (including read-only review worktrees and absent managed worktree roots) and macOS process-tree termination verified on macOS 26.3 ARM64. |
+| Managed suites | Verified on Linux/WSL2 (`doc-check`, `format-check`, `lint`, `unit`, `terminal-lifecycle`, `terminal-device`, and `full`). Historical macOS 26.3 ARM64 runs (predating the v8/v5 refactor) verified `doc-check`, `format-check`, `unit`, `terminal-device`, `terminal-lifecycle`, and `full` (including descriptor-relative file replacement, regular-file offset checks, and alternate-case path completion); re-verification on macOS awaits a macOS host run. Earlier full runs passed on Linux arm64 containers; descriptor-relative file replacement and regular-file offset checks await a Linux arm64 run. |
+| Shell execution | Bubblewrap mount, credential denylist masking, `.git/config` protection, Session-scoped private temporary directory + cache redirection, PID-namespace isolation, and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt profile rules have unit coverage on Linux, while live macOS Seatbelt execution of the current v8/v5 refactor awaits a macOS host run (historical macOS 26.3 ARM64 runs verified read-only review worktrees and process-tree termination). |
 | Native avatar and GPU | The embedded asset ABI has Vulkan `llvmpipe` coverage on Linux x64. Apple M1 Metal (`avatar-native`, `check-studio`, `check-lifetime`, `check-glyphs`, `check-renderer`, `check-stability`) is verified on macOS 26.3 ARM64. Earlier renderer revisions were verified on a discrete GPU under Linux/WSL2; non-Apple integrated GPUs remain unqualified. |
 | Providers | Local HTTP and SSE fixtures cover the official preset model baselines, provider streams and client-side and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |
 | Terminal UI | Automated virtual-terminal and Linux PTY journeys pass; real desktop terminal, IME, clipboard, and screen-reader checks remain open (see [real-terminal acceptance](testing.md#real-terminal-acceptance)). |

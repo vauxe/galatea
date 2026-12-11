@@ -12,7 +12,7 @@ Every core mechanism traces to one of four facts and prevents a concrete failure
 |---|---|
 | F1. The model is a stateless function with a finite context window, metered calls, and untrusted inputs. | The harness owns the conversation, bounds context, tracks spend, and gates effects. |
 | F2. Only the harness acts; many side effects are irreversible and partly unobservable. | Record intent before acting and the result afterward. Never replay an effect automatically. |
-| F3. The user holds authority and has limited attention. | Allow interruption at any time; reduce prompt fatigue with permission rules and `Auto` mode. |
+| F3. The user holds authority and has limited attention. | Allow interruption at any time; reduce prompt fatigue with permission rules and `Auto` escalation. |
 | F4. Processes crash, networks fail, and external state drifts independently. | Persist every turn and task. Recover interrupted effects as unknown; retry only unstarted requests. |
 
 Product features that build on these facts—the terminal client, avatar, shared hosts, MCP, Skills, and specific providers—stay outside the core and depend on it, never the reverse.
@@ -26,7 +26,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  Local: drafts, scroll, selection    | |  stream-json;      | |  restore,   |
 |  Avatar: 2D in-proc / 3D wgpu IPC    | |  list/status/del   | |  setup/auth |
 +------------------+-------------------+ +---------+----------+ +------+------+
-                   | host.sock (NDJSON, v7)        |                   |
+                   | host.sock (NDJSON, v8)        |                   |
                    +--------------+----------------+                   |
                                   v                                    |
 +===================================================================+  |
@@ -46,8 +46,9 @@ Product features that build on these facts—the terminal client, avatar, shared
 |                 | ModelAdapter  |               | ToolAdapter     |  |
 | +---------------v-------------+ | +-------------v---------------+ |  |
 | | Galatea.Runtime: Providers  | | | Galatea.Runtime: Tools/Hooks| |  |
-| |  anthropic / openai /       | | |  read, web_fetch, Skills    | |  |
-| |  openai-compat / chatgpt    | | |  shell (Sandbox), MCP       | |  |
+| |  anthropic / openai /       | | |  read, apply_patch,         | |  |
+| |  openai-compat / chatgpt    | | |  web_fetch, shell (Sandbox),| |  |
+| |                             | | |  Skills, MCP                | |  |
 | +---------------+-------------+ | +-------+-------------+-------+ |  |
 +=================|===============|=========|=============|=========+  |
                   | HTTPS / SSE   | WAL     | Subproc/FS  | HTTP/stdio | lock
@@ -61,11 +62,12 @@ Product features that build on these facts—the terminal client, avatar, shared
 | STORAGE  (Single Source of Truth, survives Host crash or exit)              |
 |  - <GALATEA_HOME>/: supervisor.lock, host.sock, config.json, keys/,         |
 |      profiles/, groups/, skills/, memory/, themes/                          |
-|  - agent/galatea.sqlite (WAL, split R/W conns, store.lock, schema v4):      |
+|  - agent/galatea.sqlite (WAL, split R/W conns, store.lock, schema v5):      |
 |      sessions, session_cleanup, messages, messages_fts, tasks, worktrees,   |
 |      groups, group_members, group_messages, group_wakes, group_positions    |
 |  - agent/sessions/<id>/: attachments, saved results, task output files      |
 |  - <sibling>-worktrees/<id>/: host-managed Git worktrees (outside data)     |
+|  - <sibling>-tmp/<session-id>/: Session private /tmp & caches (outside data)|
 +=============================================================================+
 ```
 
@@ -102,9 +104,9 @@ A **task** represents one finite tool invocation, recording its call, permission
 
 A **profile** is a reusable single-Session role template, and a **Group preset** saves a multi-member team template as JSON under `<GALATEA_HOME>/groups/`. Each Session owns its own frozen model binding, instructions, `Workspace` (`None`, `Dir` read-only or read-write, or host-managed `Worktree` owned read-write or borrowed read-only), tool set, and (for `Root` Sessions) single-level private children. Private hub-and-spoke coding delegation runs directly from any `Root` Session (including Group members) through child agents (`agent_spawn`, `agent_send`, and `agent_manage`), supporting fresh or forked context, heterogeneous model/profile bindings, and host-managed Git worktrees that stay `Active` while the child Session is open and transition to `Sealed` (or auto-reclaim to `Reclaimed` when completely clean with no open borrowers) upon close. A **Group** is a human-managed shared append-only timeline spanning one or more `Root` Sessions—either idle standalone root Sessions (including across separate repositories) or inline root agents created with the Group. Child Sessions can never join a Group, each `Root` Session belongs to at most one Group, and direct private human chat (including `/btw`) is refused while a Session belongs to a Group so users inspect and approve inside the member Session while posting through the Group.
 
-Group tables (`groups`, `group_members`, `group_messages`, `group_wakes`, `group_positions`) live alongside Session tables in the single SQLite store (`galatea.sqlite`, schema v4), and Group scheduling plus built-in Group tools (`group_post`, `group_read`) run directly inside `Galatea.Agent.Host`. Group wake turns attach atomically in SQLite as `Source.Peer(PeerOrigin.Group _)` (never entering the `Auto` classifier's trusted `Source.User` context), advancing `delivered_seq` only through delivered messages while preserving separate private destinations for background task and child completions.
+Group tables (`groups`, `group_members`, `group_messages`, `group_wakes`, `group_positions`) live alongside Session tables in the single SQLite store (`galatea.sqlite`, schema v5), and Group scheduling plus built-in Group tools (`group_post`, `group_read`) run directly inside `Galatea.Agent.Host`. Group wake turns attach atomically in SQLite as `Source.Peer(PeerOrigin.Group _)` (never entering the `Auto` classifier's trusted `Source.User` context), advancing `delivered_seq` only through delivered messages while preserving separate private destinations for background task and child completions.
 
-Message visibility is separate from wakes, with minimal default limits (no artificial member count or Group count caps; `maxTasks` queueing, `maxActiveWorktrees` default 16, `maxGroupAutoHops` default 24 consecutive automatic agent relays before pausing for human input or `Continue`, and wire pagination bound runtime resources). A post wakes each selected member independently, coalescing its pending wakes by delivered sequence. A Group may optionally designate one **Coordinator** (`is_coordinator` on `group_members`) as the user's default recipient for unmentioned posts. Without a Coordinator, unmentioned user posts default to `@all`; explicit `NoteOnly` records without waking, and `Continue` advances the next eligible speaker in any Group. Prose `@mentions` from agents never implicitly trigger wakes. Committed `group_post(wait = true)` calls yield terminally in the same transaction as tool settlement, and startup recovery settles interrupted attached wakes idempotently without replaying external side effects. See [Groups](docs/client.md#groups) for wire operations and isolation rules.
+Message visibility is separate from wakes, with minimal default limits (no artificial member count or Group count caps; `maxTasks` queueing, `worktrees.maxActive` default 16, `maxGroupAutoHops` default 24 consecutive automatic agent relays before pausing for human input or `Continue`, and wire pagination bound runtime resources). A post wakes each selected member independently, coalescing its pending wakes by delivered sequence. A Group may optionally designate one **Coordinator** (`is_coordinator` on `group_members`) as the user's default recipient for unmentioned posts. Without a Coordinator, unmentioned user posts default to `@all`; explicit `NoteOnly` records without waking, and `Continue` advances the next eligible speaker in any Group. Prose `@mentions` from agents never implicitly trigger wakes. Committed `group_post(wait = true)` calls yield terminally in the same transaction as tool settlement, and startup recovery settles interrupted attached wakes idempotently without replaying external side effects. See [Groups](docs/client.md#groups) for wire operations and isolation rules.
 
 ## Loop
 
@@ -145,13 +147,13 @@ Microcompaction pins its cutoff in memory to preserve the model request prefix a
 
 ## Permissions
 
-Tools declare their kind and target. A command target carries its execution scope through permission review. The built-in shell emits offline sandbox, network-enabled sandbox, or—for root Sessions when `permissions.allow_unsandboxed` is enabled—unsandboxed host command targets. Static deny rules apply in every mode. In `Plan`, edits and shell targets outside the offline sandbox are denied, writable child delegation is refused, and external tools always require one-time approval. `Bypass` allows every call that passes deny rules and the tool's own boundary. In `Auto`, `Ask`, and `Plan`, explicit ask and allow rules apply before the mode default.
+Tools declare a four-level `ToolEffect` (`ReadOnly`, `IsolatedWrite`, `ControlledNetwork`, `HostOrExternal`) and extract a `Target` (`Path`, `Url`, `Scope`, or `Nothing`). The built-in `shell` emits a `CommandScope` (`offline`, or—for root Sessions outside `Plan` with an ordinary writable directory—`network` or `unsandboxed` when `permissions.allow_unsandboxed` is enabled).
 
-`Auto` and `Ask` allow in-scope file operations (including authorized read/write extra directories) and offline sandboxed shell calls by default. Outside that scope, `Auto` runs the model classifier (optionally guided by `permissions.classifier_environment`, `classifier_allow`, and `classifier_block`) and falls back to the user on a block or failure, while `Ask` prompts the user directly. Project files can never grant authority.
+Authority separates **what scope is permitted** (`PermissionMode`: `Plan`, `Default`, or `Bypass`) from **how out-of-scope calls escalate** (`EscalationPolicy`: `Auto`, `Ask`, or `Deny`, plus turn-scoped `non_interactive` prompt suppression for headless print runs, which still allows `Auto` classifier approvals while denying final prompts and `ask_user`). Static `deny` rules apply in every mode, and read-only `extraDirs` remain enforced across modes. In `Default`, in-scope `ReadOnly` reads, in-scope `IsolatedWrite` edits, and offline sandboxed `shell` run automatically; out-of-scope calls follow rules and `EscalationPolicy` (`Auto` classifier with user fallback, direct `Ask`, or immediate `Deny`). Static rules cover Path, URL, MCP, and `shell` scope `ask`/`deny` rules with no Bash command-prefix parser; project files can never grant authority. See [Permissions](docs/agent.md#permissions) for the exact decision order.
 
-The App resolves named providers and snapshots the chosen main binding and permission mode when creating a Session. Existing Sessions keep their bindings until an explicit bind. SQLite stores optional Session instructions with these settings. The instruction prefix incorporates that text independently of the message path, so both compaction and recovery preserve it. Forks and children inherit their source settings.
+Runtime resolves named providers and snapshots the chosen main binding, `PermissionMode`, and `EscalationPolicy` when creating a Session. Existing Sessions keep their bindings until an explicit bind. SQLite stores optional Session instructions with these settings. The instruction prefix incorporates that text independently of the message path, so both compaction and recovery preserve it. Forks and children inherit their source settings with monotonic permission attenuation.
 
-The App owns the validated configuration snapshot. A settings write replaces one or more complete sections atomically using the file's content version. Later operations resolve the latest classifier, permission rules, shell environment settings, and hooks from that snapshot. The host mounts external services at startup and can reload the tool catalog while clients remain connected. It validates replacements before swapping them and releases retired connections after admitted work drains.
+Runtime owns the validated configuration snapshot. A settings write replaces one or more complete sections atomically using the file's content version. Later operations resolve the latest classifier, permission rules, shell environment settings, and hooks from that snapshot. The host mounts external services at startup and can reload the tool catalog while clients remain connected. It validates replacements before swapping them and releases retired connections after admitted work drains.
 
 ## Clients
 
@@ -171,19 +173,20 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 
 ## Responsibilities and dependencies
 
-The five production projects declare their compile-time dependencies in their project files.
+The six production projects declare their compile-time dependencies in their project files.
 
 | project under `src/` | direct project references | responsibility |
 |---|---|---|
-| `Galatea.Agent` | None | Session loop, permissions, recovery, store, backup, and core host |
-| `Galatea.Protocol` | None | Client wire types and codecs, shared I/O, paths, process helpers, and the bundled model catalog |
+| `Galatea.Core` | None | NativeAOT-compatible pure shared value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`, `ToolEffect`) with no explicit package or project dependencies |
+| `Galatea.Agent` | Core | Session loop, permissions, recovery, store, backup, and core host |
+| `Galatea.Protocol` | Core | Client wire types and codecs, shared I/O, paths, process helpers, and the bundled model catalog |
 | `Galatea.Client` | Protocol | Terminal input and rendering, TUI state and views, and managed Avatar rendering and worker control |
-| `Galatea.Runtime` | Agent, Protocol | Host configuration, settings, maintenance, image preparation, providers, tools, socket transport, and backend composition |
+| `Galatea.Runtime` | Agent, Protocol | Host configuration, settings, maintenance, image preparation, providers, tools, sandbox, socket transport, and backend composition |
 | `Galatea.App` | Agent, Protocol, Client, Runtime | CLI commands, host supervision, socket client connection, and published Avatar assets |
 
-All five production projects link `src/Shared/Sync.fs` for in-process `System.Threading.Lock` helpers. Agent and Protocol also link the shared filesystem, content-limit, and Group handle helpers, and Client and Runtime link `src/Shared/ImageInput.fs`. Runtime delegates MCP wire handling to `ModelContextProtocol.Core`. It owns mount configuration, resource bounds, and ChatGPT registration checks, including ID-token signature verification with .NET cryptography.
+`Galatea.Core` declares no explicit `PackageReference` or external runtime package dependencies and is referenced via `<ProjectReference>` so `Agent`, `Protocol`, `Runtime`, and `Client` share one authoritative CLR type identity without shadow DTOs. The five projects above `Galatea.Core` link `src/Shared/Sync.fs` for in-process `System.Threading.Lock` helpers. Agent and Protocol also link the shared filesystem, content-limit, and Group handle helpers, and Client and Runtime link `src/Shared/ImageInput.fs`. Runtime delegates MCP wire handling to `ModelContextProtocol.Core`. It owns mount configuration, resource bounds, and ChatGPT registration checks, including ID-token signature verification with .NET cryptography.
 
-`Galatea.Agent` has no dependency on `Galatea.Runtime`, `Galatea.Protocol`, or `Galatea.App`: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `Scheduling`, `Recovery.plan`), while `SessionCoordinator` owns live scheduling state, `Host` coordinates effects, and `Store` owns SQLite transactions. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
+`Galatea.Agent` depends only on `Galatea.Core` and has no dependency on `Galatea.Runtime`, `Galatea.Protocol`, or `Galatea.App`: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `Scheduling`, `Recovery.plan`), while `SessionCoordinator` owns live scheduling state, `Host` coordinates effects, and `Store` owns SQLite transactions. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol` (and `Core` transitively), `Terminal`, and `Avatar` without reaching `Galatea.Agent`, projecting tool entries generically from committed host summaries and diffs. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
 
 ### Startup path
 

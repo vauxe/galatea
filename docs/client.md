@@ -1,6 +1,6 @@
 # Client protocol
 
-Galatea uses protocol version 7 between the shared host and its clients. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 8 between the shared host and its clients, sharing pure domain wire value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`) from `Galatea.Core`. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 
@@ -11,15 +11,15 @@ Attached terminal and print clients exchange UTF-8 NDJSON over the user-private 
 The first nonblank line from a compatible host is a connection-level event.
 
 ```json
-{"v":7,"type":"event","event":"host.hello","data":{"instance":"example"}}
+{"v":8,"type":"event","event":"host.hello","data":{"instance":"example"}}
 ```
 
 Client requests carry an opaque ID, an operation and its arguments. A reply repeats that ID and carries exactly one of a typed result or an error. Events have their own discriminator and no request ID.
 
 ```json
-{"v":7,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
-{"v":7,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
-{"v":7,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
+{"v":8,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
+{"v":8,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
+{"v":8,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
 ```
 
 Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. Explicit retry sends the same request ID and payload. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
@@ -44,25 +44,25 @@ Each connection can follow one Session and one Group independently. Use `canonic
 
 ### Host status and deletion
 
-`host.status` returns host metrics and a bounded page of open Sessions and unfinished tasks. The first page reports Session directory usage when the bounded scan succeeds. Continuations omit that measurement. Pass optional `cursor` and `page_size` to continue across open Sessions or across a single Session's unfinished tasks while keeping every reply within the wire frame budget. Bound reads, edits, controls and deletion address Sessions by exact ID. Root creation and forks appear in listings and status after atomic commit and publication. `session.delete` accepts `session_id` and `force`. Deleting an active subtree requires force; once destructive cleanup begins, finalization runs under host lifetime so client disconnection cannot orphan reclaimed checkouts. The result includes its canonical ID and the number of deleted Sessions.
+`host.status` returns host metrics and a bounded page of open Sessions and unfinished tasks. The first page reports combined Session storage usage (regular files under `agent/sessions` and owned `<sibling>-tmp`, bounded by a shared 50 ms scan budget alongside the entry and depth caps) when the scan succeeds. Continuations omit that measurement. Pass optional `cursor` and `page_size` to continue across open Sessions or across a single Session's unfinished tasks while keeping every reply within the wire frame budget. Bound reads, edits, controls and deletion address Sessions by exact ID. Root creation and forks appear in listings and status after atomic commit and publication. `session.delete` accepts `session_id` and `force`. Deleting an active subtree requires force; once destructive cleanup begins, finalization runs under host lifetime so client disconnection cannot orphan reclaimed checkouts. The result includes its canonical ID and the number of deleted Sessions.
 
 ### Messages
 
-A message supplies text, an attachment list, a context-only flag, an optional turn-scoped `json_schema`, and a typed target. A new root uses a selector and creation settings (`workdir`, optional `worktree`, `extra_dirs`, `title`, `profile`, `instructions`, `raw_prompt`, `tools`, `permission_mode`, and `max_budget`). Subsequent submissions can use its canonical ID.
+A message supplies text, an attachment list, a context-only flag, an optional turn-scoped `non_interactive` flag (used by headless `-p` turns to suppress interactive prompts—still allowing `Auto` classifier approvals while omitting `ask_user` and denying final prompts without mutating the Session's persisted `escalation`), an optional turn-scoped `json_schema`, and a typed target. A new root uses a selector and creation settings (optional `workdir`—required for managed `worktree`—optional `worktree`, `extra_dirs`, `title`, `provider`, `model`, `reasoning_effort`, `profile`, `instructions`, `raw_prompt`, `tools`, `permission_mode`, `escalation`, and `max_budget`). Subsequent submissions can use its canonical ID.
 
 ```json
-{"v":7,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
+{"v":8,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
 ```
 
-An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Channel posts accept text only.
+An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Group posts accept text only.
 
-The host commits before sending an admission receipt. Reusing an ID with the same payload returns the original receipt. A different payload with that ID is refused. The persisted request digest has its own encoding so redelivery works across wire versions. For an existing Session, `require_idle` admits an isolated turn and permits atomic binding or budget overrides. Later ordinary inputs wait for that turn's matching `turn_finished` event.
+The host commits before sending an admission receipt. Reusing an ID with the same payload returns the original receipt. A different payload with that ID is refused. The persisted request digest has its own encoding so redelivery works across wire versions. For an existing Session, `require_idle` (and turn-scoped `non_interactive` or `json_schema` submissions) admits an isolated turn and permits atomic binding or budget overrides. Later ordinary inputs wait for that turn's matching `turn_finished` event.
 
 ### Controls
 
 The `kind` of a `session.control` request selects cancel, close, compact, rewind, fork, budget or bind. Receipt-scoped cancellation affects only the admitted turn. A rewind moves the active head before the named input. A fork copies the selected prefix and preserves source ownership of in-flight tasks. See [controls and deletion](agent.md#controls-and-deletion).
 
-A binding change carries its own object (`provider`, `model`, `reasoning_effort`, `workdir`, `extra_dirs`, `tools`, and `permission_mode`). Reasoning effort supports `{"action":"keep"}`, `{"action":"clear"}` and `{"action":"set","value":"high"}`. Omission preserves the inherited or current value. Inline agents and Group preset members use the same wire actions. Saved Group preset files retain their disk representation.
+A binding change carries its own object (`provider`, `model`, `reasoning_effort`, `workdir`, `extra_dirs`, `tools`, `permission_mode`, and `escalation`). Reasoning effort supports `{"action":"keep"}`, `{"action":"clear"}` and `{"action":"set","value":"high"}`. Omission preserves the inherited or current value. Inline agents and Group preset members use the same wire actions. Saved Group preset files retain their disk representation.
 
 ### Side questions
 
@@ -112,7 +112,7 @@ On reconnect, clients compare the detail head with retained history and page for
 
 ## Settings
 
-`settings` supports get, update, reload, capabilities and available models. A read returns the validated configuration (including `permissions.classifier_environment`/`classifier_allow`/`classifier_block` and HTTP MCP `headers`), its version, resolved model settings, provider readiness, tool restart state and notices. Credential information contains references and readiness facts. Updates use an expected version and typed section changes. The host serializes cooperating writers through `config.lock`, rechecks the expected version inside the lock, validates the candidate configuration and atomically replaces the file, returning error code `conflict` if the version changed. See [configuration](configuration.md#backend-configuration).
+`settings` supports get, update, reload, capabilities and available models. A read returns the validated configuration (including `permissions.mode`, `permissions.escalation`, `permissions.classifier_environment`/`classifier_allow`/`classifier_block`, and MCP `read_only` plus HTTP `headers`), its version, resolved model settings, provider readiness, tool restart state and notices. Credential information contains references and readiness facts. Updates use an expected version and typed section changes. The host serializes cooperating writers through `config.lock`, rechecks the expected version inside the lock, validates the candidate configuration and atomically replaces the file, returning error code `conflict` if the version changed. See [configuration](configuration.md#backend-configuration).
 
 ## Local access
 

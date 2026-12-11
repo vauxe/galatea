@@ -39,12 +39,15 @@ provider-scope.key           # private HMAC key for cross-process API-key replay
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
-agent/galatea.sqlite         # unified SQLite WAL v4 store (Sessions, messages, tasks, worktrees, Groups)
+agent/galatea.sqlite         # unified SQLite WAL v5 store (Sessions, messages, tasks, worktrees, Groups)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
 
-Host-managed Git worktrees live outside `GALATEA_HOME` in a sibling directory (`<parent>/<name>-worktrees/<id>`, for example `~/.galatea-worktrees/<id>`) so the OS sandbox masks `GALATEA_HOME` without hiding worktrees while keeping modified or unmerged worktrees intact across restarts. Closing a writer automatically reclaims a zero-change checkout (with no modified, untracked, or ignored files, no commits beyond `base_commit`, and no open borrowers) into `reclaimed` audit metadata, while preserving modified checkouts as `sealed` until pruned via `galatea worktrees prune`, reclaimed in `/hub`, or deleted with the owning Session.
+Host-managed Git worktrees and Session-scoped private temporary directories live outside `GALATEA_HOME` in sibling directories so the OS sandbox masks `GALATEA_HOME` without hiding worktrees or scratch storage:
+
+- `<parent>/<name>-worktrees/<id>` (for example `~/.galatea-worktrees/<id>`): managed Git worktrees. Closing a writer automatically reclaims a zero-change checkout (with no modified, untracked, or ignored files, no commits beyond `base_commit`, and no open borrowers) into `reclaimed` audit metadata, while preserving modified checkouts as `sealed` until pruned via `galatea worktrees prune`, reclaimed in `/hub`, or deleted with the owning Session.
+- `<parent>/<name>-tmp/<session-id>` (for example `~/.galatea-tmp/<session-id>`, or a hashed directory under system temp when `GALATEA_HOME` sits directly under `/`): owner-only `0700` Session private scratch and `.galatea-cache/` toolchain cache directory for writable sandboxes (the shared `<sibling>-tmp` root carries an owner-only `.galatea-session-temp` sentinel). Persists across writable sandboxed `shell` calls within the Session, clears `.galatea-cache/` when compaction appends a summary with no unfinished tasks on that Session, is removed on Session close/delete, and is swept for closed/orphan Sessions on host startup.
 
 The first launch creates an empty `config.json` and a fresh store without overwriting existing data. If a store already exists without `config.json`, startup fails instead of installing defaults. Backend settings live in `config.json` here; workspaces can supply limited model defaults via [project configuration](#project-configuration).
 
@@ -76,7 +79,8 @@ display_name: Code reviewer
 provider: personal
 model: example-model
 reasoning_effort: high
-permission_mode: ask
+permission_mode: plan
+escalation: ask
 tools: [read]
 raw_prompt: false
 ---
@@ -95,7 +99,7 @@ Group presets save reusable multi-agent teams as plain JSON under `<GALATEA_HOME
 
 Galatea exposes an optional `<GALATEA_HOME>/memory/<workspace>/MEMORY.md` path in the instruction prefix. The `<workspace>` directory name combines a slug of up to 32 ASCII characters (`A-Z`, `a-z`, `0-9`, `_`, `-`) with the first 12 lowercase hex digits of the canonical working directory's SHA-256 hash, so symlinked aliases share notes while distinct directories stay separate.
 
-Galatea loads up to 200 lines and 16 KiB of UTF-8 from a regular file (skipping symlinks and directories) and notes truncation. For owned managed Git worktrees, project memory shares the repository root's bucket so notes survive worktree application and reclamation; borrowed blind-review mounts remain isolated. Outside Plan and child Sessions, root Sessions with a writable workspace can also maintain this file via the bounded `memory` tool (subject to `Edit` permissions and Auto review, without invalidating the frozen instruction prefix), and TUI users can edit it directly with `/memory`. The `read` tool can inspect it under default permissions, while the shell sandbox masks the data directory.
+Galatea loads up to 200 lines and 16 KiB of UTF-8 from a regular file (skipping symlinks and directories) and notes truncation. For owned managed Git worktrees, project memory shares the repository root's bucket so notes survive worktree application and reclamation; borrowed blind-review mounts remain isolated. Outside Plan and child Sessions, root Sessions with a writable workspace can also maintain this file via the bounded `memory` tool (subject to `IsolatedWrite` permissions and escalation review, without invalidating the frozen instruction prefix), and TUI users can edit it directly with `/memory`. The `read` tool can inspect it under default permissions, while the shell sandbox masks the data directory.
 
 ## Commands
 
@@ -103,7 +107,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 | command | behavior |
 |---|---|
-| `galatea` | In an interactive terminal, opens the TUI on a new chat in the background host (starting it if needed). Opens the setup wizard once per unconfigured launch (press `Esc` to skip). Supports `-w`/`--worktree`, repeatable `--add-dir <dir>` / `--add-dir-ro <dir>` (up to 16), and `-n`/`--name <title>`. |
+| `galatea` | In an interactive terminal, opens the TUI on a new chat in the background host (starting it if needed). Opens the setup wizard once per unconfigured launch (press `Esc` to skip). Supports `-w`/`--worktree`, repeatable `--add-dir <dir>` / `--add-dir-ro <dir>` (up to 16), `-n`/`--name <title>`, `--permission-mode plan|default|bypass`, and `--escalation auto|ask|deny`. |
 | `galatea setup` | Opens the TUI like `galatea` (starting the background host if needed) with the four-step setup wizard open, even when a model is configured. Requires an interactive terminal. |
 | `galatea attach [session]` | Attaches the TUI to an existing Session (by selector from `galatea list`), starting the background host if needed. |
 | `galatea -p [prompt]` | Runs one turn on the shared host, starting it if needed. |
@@ -122,7 +126,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 | `galatea migrate <old-dir> <new-dir> [--dry-run]` | Updates Session workspace paths (including matching `extra_dirs`) and copies workspace `MEMORY.md` from `<old-dir>` (and its subdirectories) to `<new-dir>` while no host runs. |
 | `galatea auth <action> [auth-file]` | Manages a ChatGPT registration: `login`, `consent`, `status`, `models`, `logout`. |
 
-`galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). Both text and `--json` modes follow `host.status` continuation pages so large hosts stay within the 1 MiB socket line limit. `--json` emits one merged compact [status object](client.md#host-status-and-deletion) per refresh. The client count includes the status connection. The first page measures regular files under `agent/sessions`, skipping symlinks. When the scan exceeds 1,000,000 entries or reaches 64 levels, Session directory usage is unavailable.
+`galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). Both text and `--json` modes follow `host.status` continuation pages so large hosts stay within the 1 MiB socket line limit. `--json` emits one merged compact [status object](client.md#host-status-and-deletion) per refresh. The client count includes the status connection. The first page measures regular files under `agent/sessions` and the owned `<sibling>-tmp` root, skipping symlinks. When the scan exceeds 50 ms, 1,000,000 entries, or 64 levels, Session directory usage is unavailable.
 
 `galatea delete` commits removal of the Session subtree's database records together with directory cleanup intent, leaving workspace files and other Session trees untouched, and prints the count of deleted Sessions. Session directory removal runs after commit and retries on host restart or later deletions; see [Store](agent.md#store).
 
@@ -132,7 +136,7 @@ Interactive launches require a terminal on both stdin and stdout; use print mode
 
 By default, print mode creates a new root Session. Pass `--continue` (`-c`) to reuse the most recently active open standalone root in the canonical working directory. The host skips grouped roots and the command exits with code 2 if none matches. Use `--resume <selector>` (`-r`) to target a specific open Session. In print mode, explicitly naming a grouped Session returns a refusal directing input to the Group. The two flags are mutually exclusive. Interactive continuation resolves the target and attaches on the same connection.
 
-In print (`-p`) mode, `--workdir` selects an existing directory, `-w`/`--worktree` creates a managed Git worktree for a new root Session (mutually exclusive with `-c`/`-r`), `--add-dir <dir>` and `--add-dir-ro <dir>` attach up to 16 extra directories (replacing saved extra directories on `-c`/`-r` when specified), `-n`/`--name <title>` names a new Session or fork, `--fork` forks the `-c`/`-r` target before submitting (cleaning up the new fork if admission fails), `--max-budget` sets a positive token budget, `--provider`, `--model`, `--effort`, `--tools <comma-list>` (empty string disables all tools), `--permission-mode auto|ask|plan|bypass`, `--json-schema <json>` (up to 64 KiB JSON Schema object; validates final replies locally with up to one correction retry and exits `2` on mismatch), and—for new Sessions—`--profile <name>`, `--system-prompt <text>`, and `--append-system-prompt <text>` configure execution. Value options accept either `--opt value` or `--opt=value`. For resumed Sessions, print mode submits `require_idle: true` and any overrides atomically on the `message` request (`idle_overrides`) so a busy Session is refused without altering its settings or budget.
+In print (`-p`) mode, `--workdir` selects an existing directory, `-w`/`--worktree` creates a managed Git worktree for a new root Session (mutually exclusive with `-c`/`-r`), `--add-dir <dir>` and `--add-dir-ro <dir>` attach up to 16 extra directories (replacing saved extra directories on `-c`/`-r` when specified), `-n`/`--name <title>` names a new Session or fork, `--fork` forks the `-c`/`-r` target before submitting (cleaning up the new fork if admission fails), `--max-budget` sets a positive token budget, `--provider`, `--model`, `--effort`, `--tools <comma-list>` (empty string disables all tools; for example `--tools read,apply_patch` for shell-free edits), `--permission-mode plan|default|bypass`, `--escalation auto|ask|deny`, `--json-schema <json>` (up to 64 KiB JSON Schema object; validates final replies locally with up to one correction retry and exits `2` on mismatch), and—for new Sessions—`--profile <name>`, `--system-prompt <text>`, and `--append-system-prompt <text>` configure execution. Value options accept either `--opt value` or `--opt=value`. Every print submission sends `non_interactive: true`, suppressing interactive prompts for that turn (still allowing `Auto` classifier approvals while omitting `ask_user` and denying final prompts without suspending or mutating a resumed Session's persisted `escalation`; an explicit `--escalation` override on `-c`/`-r` updates the stored Session binding as usual). For resumed Sessions, print mode submits `require_idle: true` and any overrides atomically on the `message` request (`idle_overrides`) so a busy Session is refused without altering its settings or budget.
 
 | `--output-format` | stdout |
 |---|---|
@@ -247,10 +251,11 @@ The host publishes provider, model, classifier, permission, shell, and hook chan
 ```json
 {
   "permissions": {
-    "mode": "auto",
-    "allow": ["shell(git status)", "shell(dotnet build*)"],
-    "ask": ["shell(git push*)"],
-    "deny": ["read(~/.ssh/**)", "shell(curl *)"],
+    "mode": "default",
+    "escalation": "auto",
+    "allow": ["web_fetch(https://docs.example.com)", "mcp__docs__*"],
+    "ask": ["shell(network)", "apply_patch(//etc/**)"],
+    "deny": ["read(~/secrets/**)", "shell(unsandboxed)"],
     "classifier_environment": ["Internal package registry: packages.internal.example"],
     "classifier_allow": ["Allow read-only queries against staging metrics"],
     "classifier_block": ["Block any modification to production namespaces"]
@@ -258,11 +263,11 @@ The host publishes provider, model, classifier, permission, shell, and hook chan
 }
 ```
 
-`mode` accepts `auto` (the default), `ask`, `plan`, or `bypass`. Optional `classifier_environment`, `classifier_allow`, and `classifier_block` each accept up to 64 trimmed nonblank UTF-8 strings (at most 1,024 bytes each, no NUL) that steer `Auto` reviews live without restarting the host. New Sessions inherit the latest saved mode unless creation settings or the selected profile specify a mode. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode defaults.
+`mode` accepts `default` (the default), `plan`, or `bypass`. `escalation` accepts `auto` (the default), `ask`, or `deny`. Optional `classifier_environment`, `classifier_allow`, and `classifier_block` each accept up to 64 trimmed nonblank UTF-8 strings (at most 1,024 bytes each, no NUL) that steer `Auto` classifier reviews live without restarting the host. New Sessions inherit the latest saved `mode` and `escalation` unless creation settings or the selected profile override them. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode/escalation defaults.
 
-`permissions.allow_unsandboxed` accepts a JSON boolean and defaults to `true`. When `true`, the root `shell` schema outside Plan offers `unsandboxed: true` for host execution. Setting it to `false` removes `unsandboxed` from the root `shell` schema on settings update or `/reload` and refuses unsandboxed commands at admission and right before launch. The Allow rules form edits this setting. See [Shell](execution.md#shell) for execution behavior.
+`permissions.allow_unsandboxed` accepts a JSON boolean and defaults to `true`. When `true`, a root Session outside `Plan` with an ordinary writable directory (`Workspace.Dir(_, ReadWrite)`) offers `unsandboxed: true` in its `shell` schema for host execution. Setting it to `false` removes `unsandboxed` from that schema on settings update or `/reload` and refuses unsandboxed commands at admission and right before launch. Edit this toggle from the **Allow unsandboxed** row in `/config`. See [Shell](execution.md#shell) for execution behavior.
 
-Shell allow rules, including bare `shell` and `shell(*)`, apply only to sandboxed commands. Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` under `config.lock` (serializing cooperating Galatea writers and returning a version conflict if `config.json` changed before the locked check; independent external editors that do not take `config.lock` can still race between that check and rename) and applies them immediately without restarting the host.
+`shell` scope rules (`shell(offline)`, `shell(network)`, `shell(unsandboxed)`) are accepted only in `ask` and `deny`; `permissions.allow` rejects patterned `shell(...)` rules, and bare `shell` in `allow` matches only offline sandboxed commands. Choosing **Always allow** on a Path, URL, or MCP permission prompt atomically appends suggested rules to `permissions.allow` under `config.lock` (serializing cooperating Galatea writers and returning a version conflict if `config.json` changed before the locked check; independent external editors that do not take `config.lock` can still race between that check and rename) and applies them immediately without restarting the host. `shell` escalations always use one-time approval (`Permissions.suggest` proposes no persistent rule).
 
 ### Shell environment
 
@@ -278,12 +283,12 @@ At startup and on reload, Galatea scans `<GALATEA_HOME>/skills/` for directories
 {
   "mcp": [
     {"prefix":"repo","command":"/absolute/server","args":["--root","/absolute/workspace"],"env":["REPO_TOKEN"]},
-    {"prefix":"remote","url":"https://example.test/mcp","auth":{"env":"REMOTE_TOKEN"},"headers":[{"name":"X-Tenant","value":"acme"}]}
+    {"prefix":"docs","url":"https://docs.example.test/mcp","read_only":true,"auth":{"env":"DOCS_TOKEN"},"headers":[{"name":"X-Tenant","value":"acme"}]}
   ]
 }
 ```
 
-Each mount specifies either `command` (with optional `args` and `env`) or `url` (no user information, query, or fragment), plus a unique `prefix` of 1–32 ASCII letters, digits, or underscores. Up to 32 mounts activate, publishing tools as `mcp__<prefix>__<server_tool>`.
+Each mount specifies either `command` (with optional `args` and `env`) or `url` (no user information, query, or fragment), optional `required` and `read_only` booleans (both default `false`), plus a unique `prefix` of 1–32 ASCII letters, digits, or underscores. Up to 32 mounts activate, publishing tools as `mcp__<prefix>__<server_tool>`. Setting `read_only: true` marks the mount's tools as `ToolEffect.ReadOnly` based solely on user configuration (never inferred from MCP server metadata).
 
 - **Stdio mounts**: Use MCP revision `2025-11-25`. The optional `env` list follows the same variable-name rules as `shell.pass_env` and applies only to that mount; use `env` for any credentials the subprocess requires.
 - **HTTP mounts**: Negotiate Streamable HTTP with legacy SSE fallback and accept optional static bearer `auth` (`{"env": NAME}` or `{"file": "/absolute/path"}`, re-read per request, trimmed to 1–16,384 visible ASCII chars) plus up to 32 optional `headers` (`name` plus one of literal `value`, `env`, or owner-only `0600`/`0400` `file`; transport headers, `Content-*`/representation headers, and conflicting `Authorization` are refused).
@@ -349,9 +354,9 @@ Pass an absolute registration path to manage another account. Without a path, th
 
 ## Store and backup
 
-Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 4; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore omit Session directories queued for deletion and copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
+Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 5; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore omit Session directories queued for deletion and copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
 
-- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy `galatea.sqlite` (including committed WAL data) and copies all Session directories into an empty or absent destination. Workspace files, managed worktree checkouts, config, credentials, `provider-scope.key`, Skills, profiles, Group presets, `AGENTS.md`, and memory stay outside the backup.
+- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy `galatea.sqlite` (including committed WAL data) and copies all non-queued Session directories into an empty or absent destination. Workspace files, managed worktree checkouts, Session private temporary directories (`<sibling>-tmp`), config, credentials, `provider-scope.key`, Skills, profiles, Group presets, `AGENTS.md`, and memory stay outside the backup.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown` and seals any restored worktree whose recorded path lies outside the new host's managed worktree root so restored instances cannot write to another host's checkout. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.
 - **Migrate**: Stop all hosts and run `galatea migrate <old-dir> <new-dir>` (or pass `--dry-run` to preview without writing) after moving or renaming a project directory. Updates matching directory-backed Sessions in one SQLite transaction, copies workspace `MEMORY.md` files without overwriting existing destinations (preserving the originals), and prints a read-only reminder for any `config.json` permission rules referencing `<old-dir>`. Refuses when `<new-dir>` is not an existing directory, when matching Sessions have unfinished tasks or pending recovery, when non-reclaimed managed worktrees reference `<old-dir>` (apply or prune them first), or when target paths overlap a managed worktree checkout.
 
