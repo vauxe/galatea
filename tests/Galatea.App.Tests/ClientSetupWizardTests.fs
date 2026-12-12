@@ -8,6 +8,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.App.Common
 open Galatea.App.Common.ChatGptLocal
+open Galatea.App.Providers
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal

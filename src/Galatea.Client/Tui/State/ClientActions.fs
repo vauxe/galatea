@@ -620,8 +620,7 @@ module internal ClientActions =
 
         match projectMemoryWorkspace state with
         | Error reason -> validationFailed ClientOperation.ProjectMemory reason state
-        | Ok workspace ->
-            { state with pendingCopy = None }, [ ClientEffect.EditProjectMemory(state.active.target, workspace) ]
+        | Ok workspace -> state, [ ClientEffect.EditProjectMemory(state.active.target, workspace) ]
 
     let projectMemoryEditFinished target result (state: ClientSnapshot) =
         match result with

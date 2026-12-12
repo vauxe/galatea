@@ -134,6 +134,7 @@ module internal ClientRuntime =
                 { ClientState.create workdir selector with
                     setupLaunch = defaultArg setupLaunch SetupLaunch.Manual
                     externalEditorAvailable = runExternalEditor.IsSome || ClientExternalEditor.available ()
+                    defaultChatGptAuthPath = AgentDirectory.chatGptAuthPath dataDirectory.Value
                 }
 
             match loadInitialSession, initialSetup with
@@ -444,12 +445,14 @@ module internal ClientRuntime =
                     Task.Run(Func<Task>(fun () -> finish () :> Task)) |> trackBackground
 
         let suspendEditor edit finished =
-            this.Ui.Suspend(fun token ->
-                task {
-                    let! result = edit token
-                    return fun () -> post (finished result)
-                })
-            |> ignore
+            if
+                this.Ui.Suspend(fun token ->
+                    task {
+                        let! result = edit token
+                        return fun () -> post (finished result)
+                    })
+            then
+                post ClientEvent.ExternalEditorStarted
 
         let execute effect =
             match effect with
@@ -550,16 +553,22 @@ module internal ClientRuntime =
                 suspendEditor (editDraft (text, extension)) (fun result ->
                     ClientEvent.ExternalEditFinished(target, version, result))
             | ClientEffect.EditProjectMemory(target, workspace) ->
-                suspendEditor
-                    (fun token ->
-                        let memory =
-                            match workspace with
-                            | ProjectMemoryWorkspace.Draft path -> ProjectMemory.forWorkspace dataDirectory.Value path
-                            | ProjectMemoryWorkspace.Bound path ->
-                                ProjectMemory.forBoundWorkspace dataDirectory.Value path
+                let path, memoryFor =
+                    match workspace with
+                    | ProjectMemoryWorkspace.Draft path -> path, ProjectMemory.forWorkspace
+                    | ProjectMemoryWorkspace.Bound path -> path, ProjectMemory.forBoundWorkspace
 
-                        ClientExternalEditor.runProjectMemory runExternalEditor memory token)
-                    (fun result -> ClientEvent.ProjectMemoryEditFinished(target, result))
+                let finished result =
+                    ClientEvent.ProjectMemoryEditFinished(target, result)
+
+                if Directory.Exists path then
+                    suspendEditor
+                        (fun token ->
+                            let memory = memoryFor dataDirectory.Value path
+                            ClientExternalEditor.runProjectMemory runExternalEditor memory token)
+                        finished
+                else
+                    post (finished (Error "Choose an existing working directory first."))
             | ClientEffect.Reconnect -> transport.Reconnect()
             | ClientEffect.FocusNext -> this.Ui.FocusNext()
             | ClientEffect.NotifyAttention message ->

@@ -16,6 +16,7 @@ open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Media
+open Galatea.App.Providers
 open Galatea.Protocol
 open ModelContextProtocol
 open ModelContextProtocol.Client

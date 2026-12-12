@@ -13,6 +13,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.App
 open Galatea.App.Common
+open Galatea.App.Providers
 open Galatea.App.TerminalTestFixture
 open Galatea.Protocol
 open Galatea.Terminal

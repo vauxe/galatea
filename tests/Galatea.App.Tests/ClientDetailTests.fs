@@ -6,6 +6,7 @@ open System.IO
 open Expecto
 open Galatea.Protocol
 open Galatea.App.Common
+open Galatea.App.Providers
 open Galatea.Tui
 open Galatea.App.ClientTestFixture
 open System.Collections.Generic
@@ -961,7 +962,11 @@ let private existingTests =
                                 hookForm, SettingsDetail.Hook(group, None)
                             ] do
                             let fields target =
-                                ConfigForms.seedValues target (Some snapshot) SessionSetup.empty
+                                ConfigForms.seedValues
+                                    settings.defaultChatGptAuthPath
+                                    target
+                                    (Some snapshot)
+                                    SessionSetup.empty
 
                             Expect.equal
                                 (fields stale)

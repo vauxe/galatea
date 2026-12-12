@@ -23,8 +23,7 @@ module internal ConfigFormView =
                 value = DetailForms.read frame.panel field.id
                 placeholder =
                     match field.id with
-                    | ConfigFieldId.Provider ProviderField.AuthFile ->
-                        Galatea.App.Common.AgentDirectory.defaultChatGptAuthPath ()
+                    | ConfigFieldId.Provider ProviderField.AuthFile -> frame.state.defaultChatGptAuthPath
                     | _ -> ""
                 accept = accept
             }

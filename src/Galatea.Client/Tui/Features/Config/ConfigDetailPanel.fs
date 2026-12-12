@@ -168,7 +168,9 @@ module internal ConfigDetailPanel =
                         match settings with
                         | Some settings when ConfigForms.providerKind read = Galatea.App.Common.ProviderKind.ChatGpt ->
                             let label =
-                                match ConfigForms.savedChatGpt detail settings read with
+                                match
+                                    ConfigForms.savedChatGpt frame.state.defaultChatGptAuthPath detail settings read
+                                with
                                 | Some name when
                                     settings.provider_readiness.TryFind name |> Option.exists _.credential_present
                                     ->

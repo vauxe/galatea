@@ -915,12 +915,21 @@ module internal ClientNotifications =
                         versionChanged
                         || providerDefinition state.conversationDefaults name
                            <> providerDefinition (Some settings) name
-                        || ConfigForms.savedChatGpt detail settings (DetailForms.read panel) <> Some name
+                        || ConfigForms.savedChatGpt
+                            state.defaultChatGptAuthPath
+                            detail
+                            settings
+                            (DetailForms.read panel)
+                           <> Some name
 
                     let refreshForm panel =
                         if registrationChanged panel then
                             let fields =
-                                ConfigForms.seedValues detail (Some settings) next.conversations[pending.target].setup
+                                ConfigForms.seedValues
+                                    state.defaultChatGptAuthPath
+                                    detail
+                                    (Some settings)
+                                    next.conversations[pending.target].setup
 
                             { panel with
                                 state =

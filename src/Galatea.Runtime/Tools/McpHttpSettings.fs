@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Text
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
+open Galatea.App.Providers
 open Galatea.Protocol
 
 module internal McpHttpSettings =

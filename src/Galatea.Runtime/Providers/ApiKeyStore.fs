@@ -1,9 +1,10 @@
-namespace Galatea.App.Common
+namespace Galatea.App.Providers
 
 open System
 open System.IO
 open System.Text
-open ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 module ApiKeyStore =
     let private maxBytes = 16 * 1024

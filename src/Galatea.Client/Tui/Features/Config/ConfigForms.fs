@@ -356,7 +356,7 @@ module internal ConfigForms =
 
     let providerNameField = pf ProviderField.Name
 
-    let private providerValues name (kind: ProviderKind) keyEnv keyFile baseUrl authFile =
+    let private providerValues defaultChatGptAuthPath name (kind: ProviderKind) keyEnv keyFile baseUrl authFile =
         [
             providerNameField, name
             pf ProviderField.Kind, kind.key
@@ -365,28 +365,36 @@ module internal ConfigForms =
             pf ProviderField.BaseUrl, raw baseUrl
             pf ProviderField.AuthFile,
             (if kind = ProviderKind.ChatGpt then
-                 authFile |> Option.defaultWith AgentDirectory.defaultChatGptAuthPath
+                 defaultArg authFile defaultChatGptAuthPath
              else
                  raw authFile)
         ]
 
-    let savedChatGpt detail (settings: SettingsSnapshot) read =
+    let savedChatGpt defaultChatGptAuthPath detail (settings: SettingsSnapshot) read =
         match detail with
         | SettingsDetail.Provider(Some name) ->
             (providers settings.config).TryFind name
             |> Option.filter (fun dto ->
                 dto.kind = ProviderKind.ChatGpt
-                && providerValues name dto.kind dto.key_env dto.key_file dto.base_url dto.auth_file
+                && providerValues
+                    defaultChatGptAuthPath
+                    name
+                    dto.kind
+                    dto.key_env
+                    dto.key_file
+                    dto.base_url
+                    dto.auth_file
                    |> List.forall (fun (field, value) -> read field = value))
             |> Option.map (fun _ -> name)
         | _ -> None
 
-    let seedValues detail (settings: SettingsSnapshot option) (setup: SessionSetup) =
+    let seedValues defaultChatGptAuthPath detail (settings: SettingsSnapshot option) (setup: SessionSetup) =
         match detail, settings |> Option.map _.config with
         | SettingsDetail.Provider original, Some config ->
             let saved = original |> Option.bind (providers config).TryFind
 
             providerValues
+                defaultChatGptAuthPath
                 (raw original)
                 (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi)
                 (saved |> Option.bind _.key_env)
@@ -395,6 +403,7 @@ module internal ConfigForms =
                 (saved |> Option.bind _.auth_file)
         | SettingsDetail.AddProvider preset, Some config ->
             providerValues
+                defaultChatGptAuthPath
                 (ProviderPresets.unusedName preset.name (providers config))
                 preset.kind
                 preset.keyEnvironment

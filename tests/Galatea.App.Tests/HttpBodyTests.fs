@@ -9,7 +9,7 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
-open Galatea.App.Common
+open Galatea.App.Providers
 open Galatea.TestSupport
 
 [<NoEquality; NoComparison>]

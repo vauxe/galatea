@@ -20,7 +20,9 @@ module internal ConfigDetailActions =
 
             openPanel (PanelPage.SettingsDetail(ConfigDetailModel.Create(detail, version))) state
 
-        let fields = ConfigForms.seedValues detail settings (conversation state).setup
+        let fields =
+            ConfigForms.seedValues state.defaultChatGptAuthPath detail settings (conversation state).setup
+
         PanelRouter.update (DetailForms.seedValues fields) next
 
     let private openDetail detail (state: ClientSnapshot) =
@@ -173,7 +175,7 @@ module internal ConfigDetailActions =
         elif ConfigForms.providerKind read <> Galatea.App.Common.ProviderKind.ChatGpt then
             state, []
         else
-            match ConfigForms.savedChatGpt detail settings read with
+            match ConfigForms.savedChatGpt state.defaultChatGptAuthPath detail settings read with
             | Some name ->
                 querySettings
                     (Some scope)

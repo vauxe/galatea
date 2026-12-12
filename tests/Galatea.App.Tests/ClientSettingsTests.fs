@@ -65,6 +65,7 @@ let private chatGptProviderForm root =
 
     let client =
         { draft with
+            defaultChatGptAuthPath = AgentDirectory.chatGptAuthPath root
             conversationDefaults = Some original
             projectDefaults = Some(root, Ok original.project)
         }
@@ -1631,7 +1632,12 @@ let private unitTests =
 
             testCase "all provider presets open a direct form with an inline ChatGPT auth path"
             <| fun () ->
-                let config = configuration None |> filter "Providers"
+                let config =
+                    { configuration None with
+                        defaultChatGptAuthPath = "/data/chatgpt/default.json"
+                    }
+                    |> filter "Providers"
+
                 let providers, effects = activateRow "Providers" config
                 Expect.isEmpty effects "opening the collection is local"
 
@@ -1662,7 +1668,7 @@ let private unitTests =
 
                     if preset.kind = ProviderKind.ChatGpt then
                         let auth = ConfigFieldId.Provider ProviderField.AuthFile
-                        Expect.equal (read auth) (AgentDirectory.defaultChatGptAuthPath ()) "default auth path"
+                        Expect.equal (read auth) config.defaultChatGptAuthPath "default auth path"
 
                         let spec =
                             ConfigForms.fieldsFor None read (SettingsDetail.AddProvider preset)

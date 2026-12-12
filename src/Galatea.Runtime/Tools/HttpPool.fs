@@ -1,4 +1,4 @@
-namespace Galatea.App.Common
+namespace Galatea.App.Tools
 
 open System
 open System.Net

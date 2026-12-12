@@ -151,6 +151,7 @@ module internal ClientState =
             compactingSessions = Set.empty
             pendingCopy = None
             externalEditorAvailable = false
+            defaultChatGptAuthPath = ""
             availableModels = Map.empty
             conversationDefaults = None
             projectDefaults = None
@@ -1045,7 +1046,7 @@ module internal ClientState =
 
         workspace
         |> Result.bind (fun (directory, key) ->
-            if not (Directory.Exists directory) then
+            if String.IsNullOrWhiteSpace directory || not (Path.IsPathFullyQualified directory) then
                 Error "Choose an existing working directory first."
             elif not state.externalEditorAvailable then
                 Error "Set $VISUAL or $EDITOR to an available editor."

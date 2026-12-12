@@ -1,4 +1,4 @@
-namespace Galatea.App.Common
+namespace Galatea.App.Providers
 
 open System
 open System.IO
@@ -7,6 +7,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea
+open Galatea.App.Common
 
 // Reads byte-untrusted HTTP bodies under one hard byte budget. Exceeding the budget fails the operation; no caller
 // receives a truncated value that could be mistaken for a complete protocol message.

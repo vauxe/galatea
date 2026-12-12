@@ -3,6 +3,8 @@ module Galatea.App.ClientTransitionTests
 open Galatea.Core
 open System
 open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.App.TestPaths
 open Galatea.Protocol
@@ -13,6 +15,7 @@ open System.Collections.Generic
 open System.IO
 open Galatea.App
 open Galatea.App.Common
+open Galatea.TestSupport
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
@@ -1274,6 +1277,7 @@ let private existingTests =
                             }
 
                         let dir = WorkspaceSnapshot.Dir(checkout, WorkspaceAccess.ReadWrite)
+                        let missing = Path.Combine(directory, "missing")
 
                         let commonGitDirectory =
                             Directory.CreateDirectory(Path.Combine(directory, ".git")).FullName
@@ -1304,6 +1308,8 @@ let private existingTests =
                             [
                                 draft, ProjectMemoryWorkspace.Draft directory
                                 bound dir, ProjectMemoryWorkspace.Bound checkout
+                                bound (WorkspaceSnapshot.Dir(missing, WorkspaceAccess.ReadOnly)),
+                                ProjectMemoryWorkspace.Bound missing
                                 bound (activeWorktree WorkspaceAccess.ReadWrite),
                                 ProjectMemoryWorkspace.Bound directory
                                 bound (activeWorktree WorkspaceAccess.ReadOnly), ProjectMemoryWorkspace.Bound checkout
@@ -1311,7 +1317,7 @@ let private existingTests =
                             ] do
                             Expect.isNone
                                 (CommandRegistry.reason state action)
-                                "an existing root workspace enables memory"
+                                "a fully qualified root workspace enables memory"
 
                             let _, effects = act action state
 
@@ -1340,9 +1346,6 @@ let private existingTests =
                                 externalEditorAvailable = false
                             }
 
-                        let missing =
-                            WorkspaceSnapshot.Dir(Path.Combine(directory, "missing"), WorkspaceAccess.ReadOnly)
-
                         let worktreeDraft =
                             ClientConversations.change
                                 draft.selected
@@ -1363,7 +1366,7 @@ let private existingTests =
                                 group
                                 noEditor
                                 bound WorkspaceSnapshot.None
-                                bound missing
+                                bound (WorkspaceSnapshot.Dir("relative", WorkspaceAccess.ReadOnly))
                                 worktreeDraft
                             ] do
                             let reason = CommandRegistry.reason state action
@@ -3939,6 +3942,74 @@ let private existingTests =
                         "bound Session starts its own lookup"
 
                     Expect.isNone (ClientState.gitBranch current) "no branch is guessed from Session metadata"
+            ]
+        testList
+            "integration"
+            [
+                testCaseTask
+                    "project memory refuses a missing workspace without suspending the terminal or opening the editor"
+                <| fun () ->
+                    task {
+                        let missing = temporaryPath "memory-missing-"
+
+                        let bound =
+                            { session with
+                                workspace = WorkspaceSnapshot.Dir(missing, WorkspaceAccess.ReadOnly)
+                            }
+
+                        for workdir, startup in
+                            [
+                                missing, []
+                                Path.GetTempPath(), [ ServerFrame.Event(HostEvent.Session bound) ]
+                            ] do
+                            use peer = new ClientConnectionFixture()
+                            use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                            let device = TestTerminalDevice(100, 24)
+                            let terminal = TerminalTestFixture.TestPresentation(device)
+                            let mutable launched = false
+
+                            let edit _ _ =
+                                launched <- true
+                                Task.FromResult(Error "Unexpected editor launch.")
+
+                            let client =
+                                ClientRuntime.ClientRun(
+                                    device,
+                                    (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
+                                    None,
+                                    workdir,
+                                    "main",
+                                    peer.Connection,
+                                    lifetime.Token,
+                                    AvatarView.create,
+                                    runExternalEditor = edit,
+                                    frameCommitted = terminal.CommitFrame
+                                )
+
+                            let running = client.Run(terminal.Attach, startup)
+
+                            do!
+                                withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
+                                            terminal.Push "/memory\r"
+
+                                            do!
+                                                terminal.WaitFor(
+                                                    "Choose an existing working directory first.",
+                                                    lifetime.Token
+                                                )
+                                        })
+                                    (fun () ->
+                                        task {
+                                            lifetime.Cancel()
+                                            do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                        })
+
+                            Expect.isFalse launched "the editor never ran"
+                            Expect.equal device.Starts 1 "the terminal stayed in raw mode"
+                    }
             ]
     ]
 

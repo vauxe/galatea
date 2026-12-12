@@ -1506,6 +1506,7 @@ type ClientSnapshot =
         compactingSessions: Set<string>
         pendingCopy: PendingCopy option
         externalEditorAvailable: bool
+        defaultChatGptAuthPath: string
         availableModels: Map<string option, AvailableModelEntry>
         conversationDefaults: SettingsSnapshot option
         projectDefaults: (string * Result<ProjectSettings option, unit>) option
@@ -1734,6 +1735,7 @@ type ClientEvent =
     | PathPickerRead of id: string * Result<PathPickerReadResult, string>
     | FrameCopyRequested of text: string
     | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
+    | ExternalEditorStarted
     | ExternalEditFinished of ExternalEditTarget * baseVersion: int64 * Result<string, string>
     | ProjectMemoryEditFinished of target: string * Result<string, string>
     | ExtraDirectoryResolved of id: string * Result<ExtraDir, string>

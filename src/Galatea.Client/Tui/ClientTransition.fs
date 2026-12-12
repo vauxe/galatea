@@ -365,6 +365,7 @@ module ClientTransition =
             with
             | Some field -> finish (actOpenPanelExternalEditor field)
             | None -> finish actOpenExternalEditor
+        | ClientEvent.ExternalEditorStarted -> finishPure (fun current -> { current with pendingCopy = None })
         | ClientEvent.ExternalEditFinished(key, version, result) -> finish (externalEditFinished key version result)
         | ClientEvent.Act ClientAction.EditProjectMemory -> finish actEditProjectMemory
         | ClientEvent.ProjectMemoryEditFinished(target, result) -> finishPure (projectMemoryEditFinished target result)
