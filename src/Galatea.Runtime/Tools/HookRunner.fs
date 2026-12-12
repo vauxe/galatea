@@ -83,7 +83,7 @@ module internal HookRunner =
             for item in parts do
                 match item with
                 | Part.Text text -> part "text" [ "text", text ]
-                | Part.TodoList items -> part "text" [ "text", TodoItem.confirmation items ]
+                | Part.TodoList items -> part "text" [ "text", TodoList.confirmation items ]
                 | Part.Image(FileRef path, mediaType) -> part "image" [ "path", path; "media_type", mediaType ]
                 | Part.Saved(FileRef path, preview) -> part "saved" [ "path", path; "preview", preview ]
                 | Part.Diff _ -> ()
@@ -198,7 +198,7 @@ module internal HookRunner =
                     let exchange =
                         Task.WhenAll [| writing :> Task; output :> Task; launched.completion :> Task |]
 
-                    TaskSignal.observeFault exchange
+                    Galatea.Sync.observeFault exchange
 
                     do! exchange.WaitAsync deadline.Token
                     deadline.Token.ThrowIfCancellationRequested()

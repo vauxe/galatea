@@ -209,7 +209,7 @@ let private todoJourney =
                         [
                             {
                                 title = title
-                                status = Galatea.Protocol.TodoStatus.InProgress
+                                status = TodoStatus.InProgress
                             }
                         ]
 

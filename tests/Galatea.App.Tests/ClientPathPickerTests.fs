@@ -316,7 +316,7 @@ let private existingTests =
                         |> ClientConversations.change
                             "main"
                             (ConversationState.setup
-                                { DraftSetup.empty with
+                                { SessionSetup.empty with
                                     worktree = Some true
                                 })
 

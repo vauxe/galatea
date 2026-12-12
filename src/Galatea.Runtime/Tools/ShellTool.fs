@@ -366,7 +366,7 @@ module ShellTool =
 
                     let output = pump child.stdout capture.Add :> Task
 
-                    TaskSignal.observeFault output
+                    Galatea.Sync.observeFault output
 
                     use timeout = new CancellationTokenSource()
                     request.timeoutMs |> Option.iter timeout.CancelAfter

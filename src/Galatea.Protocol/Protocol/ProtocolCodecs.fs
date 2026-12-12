@@ -16,7 +16,7 @@ let handleName =
     J.string
     |> J.refineWith J.patternMismatch (fun value ->
         System.ArgumentNullException.ThrowIfNull(value, "input")
-        Galatea.GroupHandle.isValid value)
+        Galatea.Core.GroupHandle.isValid value)
 
 let nonnegative = J.int64Range 0L System.Int64.MaxValue
 
@@ -6591,13 +6591,13 @@ let questionSnapshot: J.Codec<QuestionSnapshot> =
 let todoStatus =
     TodoStatus.values |> List.map (fun value -> value, value.key) |> J.enumeration
 
-let todoItemSnapshot: J.Codec<TodoItemSnapshot> =
+let todoItem: J.Codec<TodoItem> =
     let name0 = JsonEncodedText.Encode "title"
     let name1 = JsonEncodedText.Encode "status"
     let fieldCodec0 = J.string
     let fieldCodec1 = todoStatus
 
-    let write (w: Utf8JsonWriter) (value: TodoItemSnapshot) =
+    let write (w: Utf8JsonWriter) (value: TodoItem) =
         w.WriteStartObject()
         J.writeName w "title" name0
         J.encode fieldCodec0 w value.title
@@ -6645,14 +6645,8 @@ let todoItemSnapshot: J.Codec<TodoItemSnapshot> =
 
     J.codec write read
 
-let snapshotWorktreeState =
-    [
-        SnapshotWorktreeState.Creating
-        SnapshotWorktreeState.Active
-        SnapshotWorktreeState.Sealed
-        SnapshotWorktreeState.ReclaimPending
-        SnapshotWorktreeState.Reclaimed
-    ]
+let worktreeState =
+    WorktreeState.values
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
@@ -6673,7 +6667,7 @@ let workspaceSnapshot: J.Codec<WorkspaceSnapshot> =
     let fieldCodec2 = J.string
     let fieldCodec3 = J.string
     let fieldCodec4 = J.string
-    let fieldCodec5 = snapshotWorktreeState
+    let fieldCodec5 = worktreeState
     let fieldCodec6 = J.string
 
     let write (w: Utf8JsonWriter) (value: WorkspaceSnapshot) =
@@ -6887,7 +6881,7 @@ let sessionDetail: J.Codec<SessionDetail> =
     let fieldCodec12 = sessionRunState
     let fieldCodec13 = J.bool
     let fieldCodec14 = questionSnapshot
-    let fieldCodec15 = (J.list todoItemSnapshot)
+    let fieldCodec15 = (J.list todoItem)
     let fieldCodec16 = bindingSnapshot
     let fieldCodec17 = J.int64
     let fieldCodec18 = J.int64
@@ -10703,7 +10697,7 @@ let worktreeSnapshot: J.Codec<WorktreeSnapshot> =
     let fieldCodec3 = J.string
     let fieldCodec4 = J.string
     let fieldCodec5 = J.string
-    let fieldCodec6 = snapshotWorktreeState
+    let fieldCodec6 = worktreeState
     let fieldCodec7 = worktreeStatus
     let fieldCodec8 = J.int
     let fieldCodec9 = J.int

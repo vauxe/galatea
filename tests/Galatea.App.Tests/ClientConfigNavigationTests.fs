@@ -104,7 +104,7 @@ let tests =
                                 "draft"
                                 (ConversationState.editDraft (fun draft ->
                                     { draft with
-                                        model = Some "gpt-6.2-astra"
+                                        setup.model = Some "gpt-6.2-astra"
                                     }))
 
                         Expect.equal
@@ -341,7 +341,7 @@ let tests =
                                 "the key also saves the global permission mode"
 
                             Expect.equal
-                                (ClientState.conversation next).setup.permissionMode
+                                (ClientState.conversation next).setup.permission_mode
                                 (Some expected)
                                 "session mode stepped"
 
@@ -354,7 +354,7 @@ let tests =
                                  |> ConversationState.setup (
                                      { view.setup with
                                          profile = Some "reviewer"
-                                         rawPrompt = None
+                                         raw_prompt = None
                                      }
                                  )))
 
@@ -369,7 +369,7 @@ let tests =
                             let changed = actions |> Seq.fold (fun state action -> apply action state) selected
 
                             Expect.equal
-                                (ClientState.conversation changed).setup.rawPrompt
+                                (ClientState.conversation changed).setup.raw_prompt
                                 expected
                                 (key + " follows the choice direction")
                     testCase "created profile, raw prompt and instructions remain read-only"
@@ -690,7 +690,7 @@ let tests =
                                         "draft"
                                         (ConversationState.editDraft (fun draft ->
                                             { draft with
-                                                model = Some "chat-override"
+                                                setup.model = Some "chat-override"
                                             }))
 
                             let picker = openPicker state
@@ -1168,10 +1168,13 @@ let tests =
                             initial ()
                             |> ClientConversations.change "draft" (fun view ->
                                 view
-                                |> ConversationState.editDraft (fun draft -> { draft with model = Some "private" })
                                 |> ConversationState.editDraft (fun draft ->
                                     { draft with
-                                        effort = Change.Set "bespoke"
+                                        setup.model = Some "private"
+                                    })
+                                |> ConversationState.editDraft (fun draft ->
+                                    { draft with
+                                        setup.reasoning_effort = Change.Set "bespoke"
                                     }))
                             |> openPicker
 
@@ -1520,7 +1523,7 @@ let tests =
                         defaultSave effects |> ignore
 
                         Expect.equal
-                            (ClientState.conversation draft).setup.permissionMode
+                            (ClientState.conversation draft).setup.permission_mode
                             (Some PermissionMode.Bypass)
                             "draft stores an explicit mode"
 
@@ -1539,7 +1542,7 @@ let tests =
 
                         let draft = initial () |> openConfig
                         let updated, effects = act (ClientAction.StepSetting(field, 1)) draft
-                        let applied = (ClientState.conversation updated).setup.permissionMode
+                        let applied = (ClientState.conversation updated).setup.permission_mode
                         Expect.isSome applied "the inline step updates the draft"
                         expectDefault applied.Value effects |> ignore
 
@@ -1627,7 +1630,7 @@ let tests =
 
                         let view = ClientState.conversation draft
                         Expect.equal view.setup.profile (Some "bypass-profile") "Session will inherit the profile"
-                        Expect.isNone view.setup.permissionMode "no explicit draft choice yet"
+                        Expect.isNone view.setup.permission_mode "no explicit draft choice yet"
 
                         let field = FormField.SettingsRow SettingsRowId.PermissionMode
 
@@ -1651,7 +1654,7 @@ let tests =
                         Expect.equal (ClientChrome.permissionLabel confirmed) "default · auto" "only mode is overridden"
 
                         Expect.equal
-                            (ClientState.conversation confirmed).setup.permissionMode
+                            (ClientState.conversation confirmed).setup.permission_mode
                             (Some PermissionMode.Default)
                             "explicit confirmation overrides inherited permission"
 
@@ -1714,9 +1717,13 @@ let tests =
                                         |> ClientConversations.change "draft" (fun view ->
                                             view
                                             |> ConversationState.editDraft (fun draft ->
-                                                { draft with model = Some "gpt-5.4" })
+                                                { draft with
+                                                    setup.model = Some "gpt-5.4"
+                                                })
                                             |> ConversationState.editDraft (fun draft ->
-                                                { draft with effort = Change.Set "low" }))
+                                                { draft with
+                                                    setup.reasoning_effort = Change.Set "low"
+                                                }))
 
                                 let state =
                                     if connected then
@@ -1759,11 +1766,14 @@ let tests =
 
                                 match value, binding with
                                 | SettingChoice.Permission mode, Conversation.Draft draft ->
-                                    Expect.equal draft.setup.permissionMode (Some mode) "mode is applied to the draft"
+                                    Expect.equal draft.setup.permission_mode (Some mode) "mode is applied to the draft"
                                 | SettingChoice.Escalation policy, Conversation.Draft draft ->
                                     Expect.equal draft.setup.escalation (Some policy) "policy is applied to the draft"
                                 | SettingChoice.Effort effort, Conversation.Draft draft ->
-                                    Expect.equal draft.effort (Change.Set effort) "effort is applied to the draft"
+                                    Expect.equal
+                                        draft.setup.reasoning_effort
+                                        (Change.Set effort)
+                                        "effort is applied to the draft"
                                 | _ -> failtest "Expected a chat default choice"
 
                                 Expect.isEmpty (requests effects) "no additional host request"

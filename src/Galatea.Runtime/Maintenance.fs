@@ -29,12 +29,19 @@ type internal MemoryMigrationEntry =
 
 type internal PermissionRuleReminder = { section: string; rule: string }
 
+type internal SessionMigrationEntry =
+    {
+        identity: string
+        workspace: (string * string) option
+        remappedExtraDirs: (string * string) list
+    }
+
 type internal WorkspaceMigrationReport =
     {
         oldDirectory: string
         newDirectory: string
         dryRun: bool
-        sessions: Galatea.Agent.MigratedSession list
+        sessions: SessionMigrationEntry list
         memory: MemoryMigrationEntry list
         permissionReminders: PermissionRuleReminder list
     }
@@ -506,6 +513,13 @@ module internal Maintenance =
                         else
                             None))
 
+    let private sessionEntry (session: Galatea.Agent.MigratedSession) : SessionMigrationEntry =
+        {
+            identity = Galatea.Agent.StoreMigration.formatSessionIdentity session.id session.selector
+            workspace = session.workspace
+            remappedExtraDirs = session.remappedExtraDirs
+        }
+
     /// Offline migration of Session workspace paths and workspace MEMORY.md files from `oldDirectory` to `newDirectory`.
     let migrateWithCwd directory cwd oldDirectory newDirectory dryRun =
         guardIO (fun () ->
@@ -571,7 +585,7 @@ module internal Maintenance =
                                 oldDirectory = plan.oldDirectory
                                 newDirectory = plan.newDirectory
                                 dryRun = dryRun
-                                sessions = plan.sessions
+                                sessions = List.map sessionEntry plan.sessions
                                 memory = memory
                                 permissionReminders =
                                     findPermissionReminders directory cwd oldDirectory plan.oldDirectory

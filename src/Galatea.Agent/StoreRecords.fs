@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 
 /// A task record. `output` names the file its output streams to, relative to the Session directory.

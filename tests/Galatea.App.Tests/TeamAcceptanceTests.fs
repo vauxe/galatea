@@ -1917,7 +1917,7 @@ let private unchangedChild =
                 | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed([ row ], None))) ->
                     Expect.equal
                         (row.state, row.status, row.owner_session)
-                        (SnapshotWorktreeState.Reclaimed, WorktreeStatus.Reclaimed, Some sid)
+                        (WorktreeState.Reclaimed, WorktreeStatus.Reclaimed, Some sid)
                         "historical metadata"
                 | other -> failtestf "unexpected listing %O" other
             })
@@ -2313,7 +2313,7 @@ let private controlledApply =
 
                 match applied with
                 | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Applied(row, dir, stat))) ->
-                    Expect.equal (dir, row.state) (repo, SnapshotWorktreeState.Sealed) "checkout retained"
+                    Expect.equal (dir, row.state) (repo, WorktreeState.Sealed) "checkout retained"
 
                     for name in [ "committed"; "baseline"; "binary" ] do
                         Expect.stringContains stat name "full stat"

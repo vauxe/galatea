@@ -16,7 +16,7 @@ open Galatea.Protocol
 open Expecto
 open ChatGptOAuth
 
-let private registration (expires: DateTimeOffset) : Registration =
+let private registration (expires: DateTimeOffset) : ChatGptRegistration =
     {
         clientId = "oaiapp_test"
         subject = "subject"

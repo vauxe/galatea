@@ -322,7 +322,7 @@ module internal GroupEditor =
                                                                  _,
                                                                  _,
                                                                  _,
-                                                                 SnapshotWorktreeState.Active,
+                                                                 WorktreeState.Active,
                                                                  _,
                                                                  WorkspaceAccess.ReadWrite) -> true
                                     | _ -> false)

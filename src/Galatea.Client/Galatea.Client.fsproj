@@ -199,6 +199,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../Galatea.Protocol/Galatea.Protocol.fsproj" />
+    <ProjectReference Include="../Galatea.Common/Galatea.Common.fsproj" />
   </ItemGroup>
 
   <ItemGroup>

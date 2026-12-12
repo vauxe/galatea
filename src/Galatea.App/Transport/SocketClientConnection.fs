@@ -58,7 +58,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 :> Task
 
              // The reader can disconnect before the owner calls Close.
-             Galatea.Agent.TaskSignal.observeFault pending
+             Galatea.Sync.observeFault pending
 
              pending)
 

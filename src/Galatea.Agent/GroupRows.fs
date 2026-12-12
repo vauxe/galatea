@@ -62,7 +62,7 @@ module internal GroupRows =
     let get tx id = getWithMembers members tx id
 
     let add tx id sid (handle: string) coordinator now =
-        if not (Galatea.GroupHandle.isValid handle) then
+        if not (Galatea.Core.GroupHandle.isValid handle) then
             Error "A Group handle must be a 1–64 character ASCII identifier and cannot be all."
         else
             // Retain the high-water mark even when the last member leaves.

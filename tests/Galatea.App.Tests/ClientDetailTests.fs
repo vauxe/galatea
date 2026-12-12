@@ -961,7 +961,7 @@ let private existingTests =
                                 hookForm, SettingsDetail.Hook(group, None)
                             ] do
                             let fields target =
-                                ConfigForms.seedValues target (Some snapshot) DraftSetup.empty
+                                ConfigForms.seedValues target (Some snapshot) SessionSetup.empty
 
                             Expect.equal
                                 (fields stale)
@@ -1044,7 +1044,7 @@ let private existingTests =
                             (fun view ->
                                 ConversationState.setup
                                     { view.setup with
-                                        permissionMode = Some PermissionMode.Plan
+                                        permission_mode = Some PermissionMode.Plan
                                         escalation = Some EscalationPolicy.Ask
                                     }
                                     view)
@@ -1523,7 +1523,7 @@ let private existingTests =
                                 Expect.isEmpty effects "a draft choice is local"
 
                                 Expect.equal
-                                    (ClientState.conversation next).setup.rawPrompt
+                                    (ClientState.conversation next).setup.raw_prompt
                                     raw
                                     "raw prompt cycles through the applicable choices"
 
@@ -1565,7 +1565,10 @@ let private existingTests =
                         PermissionMode.Bypass
                         "reflects the known profile mode"
 
-                    Expect.isNone draft.setup.permissionMode "displaying the inherited mode leaves the draft inheriting"
+                    Expect.isNone
+                        draft.setup.permission_mode
+                        "displaying the inherited mode leaves the draft inheriting"
+
                     Expect.isNone draft.session "no Session exists until message admission"
                     Expect.isNone created.panel "returns to the conversation"
 

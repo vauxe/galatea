@@ -683,7 +683,7 @@ module BottomChrome =
             ]
 
     let private todoStrip (palette: TerminalPalette) columns rows session items dispatch =
-        let glyph, counts, title = TodoItemSnapshot.summary items
+        let glyph, counts, title = TodoPresentation.summary items
 
         let label prefix title =
             match title with

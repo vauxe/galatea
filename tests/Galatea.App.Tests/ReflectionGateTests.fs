@@ -215,7 +215,7 @@ let tests =
                 Expect.contains native "System.Native" "forbidden ModuleRef"
                 Expect.contains native "test_private_import" "forbidden ImplMap"
 
-            for project in [ "Agent"; "Protocol"; "Client"; "Runtime"; "App" ] do
+            for project in [ "Core"; "Agent"; "Protocol"; "Common"; "Client"; "Runtime"; "App" ] do
                 testCase project
                 <| fun () ->
                     let path = Path.Combine(AppContext.BaseDirectory, $"Galatea.{project}.dll")
@@ -231,7 +231,7 @@ let tests =
                             for h in metadata.AssemblyReferences do
                                 let name = metadata.GetString(metadata.GetAssemblyReference(h).Name)
 
-                                if name = "FSharp.SystemTextJson" then
+                                if name = "FSharp.SystemTextJson" || (project = "App" && name = "Galatea.Agent") then
                                     yield name
                             for h in metadata.TypeReferences do
                                 let t = metadata.GetTypeReference h

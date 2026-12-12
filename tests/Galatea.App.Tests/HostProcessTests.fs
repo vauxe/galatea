@@ -4230,7 +4230,7 @@ let tests =
                                                 scopes = [ ChatGptOAuth.permission ]
                                             }
 
-                                        let registration: ChatGptOAuth.Registration =
+                                        let registration: ChatGptOAuth.ChatGptRegistration =
                                             {
                                                 clientId = "oaiapp_fixture"
                                                 subject = "fixture-subject"
@@ -4317,7 +4317,7 @@ let tests =
                                         scopes = [ ChatGptOAuth.permission ]
                                     }
 
-                                let registration: ChatGptOAuth.Registration =
+                                let registration: ChatGptOAuth.ChatGptRegistration =
                                     {
                                         clientId = "oaiapp_fixture"
                                         subject = "fixture-subject"

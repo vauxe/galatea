@@ -11,10 +11,8 @@ module internal ClientConversations =
                 Conversation.Draft
                     {
                         workdir = workdir
-                        setup = DraftSetup.empty
-                        provider = None
-                        model = None
-                        effort = Change.Keep
+                        setup = SessionSetup.empty
+                        profileDefaults = DraftProfileDefaults.empty
                     }
             gitBranchCache = None
             gitBranchRequest = None

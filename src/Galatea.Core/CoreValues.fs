@@ -82,3 +82,63 @@ type ToolEffect =
     | IsolatedWrite
     | ControlledNetwork
     | HostOrExternal
+
+[<RequireQualifiedAccess>]
+type TodoStatus =
+    | Pending
+    | InProgress
+    | Done
+    | Skipped
+    | Failed
+
+    member this.key =
+        match this with
+        | TodoStatus.Pending -> "pending"
+        | TodoStatus.InProgress -> "in_progress"
+        | TodoStatus.Done -> "done"
+        | TodoStatus.Skipped -> "skipped"
+        | TodoStatus.Failed -> "failed"
+
+module TodoStatus =
+    let values =
+        [
+            TodoStatus.Pending
+            TodoStatus.InProgress
+            TodoStatus.Done
+            TodoStatus.Skipped
+            TodoStatus.Failed
+        ]
+
+    let tryOfKey (value: string) : TodoStatus option =
+        values |> List.tryFind (fun status -> status.key = value)
+
+type TodoItem = { title: string; status: TodoStatus }
+
+[<RequireQualifiedAccess>]
+type WorktreeState =
+    | Creating
+    | Active
+    | Sealed
+    | ReclaimPending
+    | Reclaimed
+
+    member this.key =
+        match this with
+        | WorktreeState.Creating -> "creating"
+        | WorktreeState.Active -> "active"
+        | WorktreeState.Sealed -> "sealed"
+        | WorktreeState.ReclaimPending -> "reclaim_pending"
+        | WorktreeState.Reclaimed -> "reclaimed"
+
+module WorktreeState =
+    let values =
+        [
+            WorktreeState.Creating
+            WorktreeState.Active
+            WorktreeState.Sealed
+            WorktreeState.ReclaimPending
+            WorktreeState.Reclaimed
+        ]
+
+    let tryOfKey (value: string) : WorktreeState option =
+        values |> List.tryFind (fun state -> state.key = value)

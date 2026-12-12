@@ -1467,11 +1467,11 @@ let private runKeyboardWorkflow remoteClipboard () =
                 [
                     {
                         title = "Check terminal"
-                        status = Galatea.Protocol.TodoStatus.InProgress
+                        status = TodoStatus.InProgress
                     }
                     {
                         title = "Verify 中文 truncation"
-                        status = Galatea.Protocol.TodoStatus.Pending
+                        status = TodoStatus.Pending
                     }
                 ]
 

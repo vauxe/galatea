@@ -173,20 +173,25 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 
 ## Responsibilities and dependencies
 
-The six production projects declare their compile-time dependencies in their project files.
+The seven production projects declare these direct dependencies in their project files.
 
 | project under `src/` | direct project references | responsibility |
 |---|---|---|
-| `Galatea.Core` | None | NativeAOT-compatible pure shared value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`, `ToolEffect`) with no explicit package or project dependencies |
+| `Galatea.Core` | None | Pure shared values, content limits, Group handle validation, text boundaries, and JSON Schema validation |
 | `Galatea.Agent` | Core | Session loop, permissions, recovery, store, backup, and core host |
-| `Galatea.Protocol` | Core | Client wire types and codecs, shared I/O, paths, process helpers, and the bundled model catalog |
-| `Galatea.Client` | Protocol | Terminal input and rendering, TUI state and views, and managed Avatar rendering and worker control |
-| `Galatea.Runtime` | Agent, Protocol | Host configuration, settings, maintenance, image preparation, providers, tools, sandbox, socket transport, and backend composition |
-| `Galatea.App` | Agent, Protocol, Client, Runtime | CLI commands, host supervision, socket client connection, and published Avatar assets |
+| `Galatea.Protocol` | Core | Pure client wire contracts, JSON codecs, text and boundary validation |
+| `Galatea.Common` | Core, Protocol | Shared paths, filesystem and process I/O, Session continuation checks, media and the model catalog |
+| `Galatea.Client` | Protocol, Common | Terminal input and rendering, TUI state and views, and managed Avatar rendering and worker control |
+| `Galatea.Runtime` | Agent, Protocol, Common | Host configuration, settings, maintenance, image preparation, providers, tools, sandbox, socket transport, and backend composition |
+| `Galatea.App` | Protocol, Common, Client, Runtime | CLI commands, host supervision, socket client connection, and published Avatar assets |
 
-`Galatea.Core` declares no explicit `PackageReference` or external runtime package dependencies and is referenced via `<ProjectReference>` so `Agent`, `Protocol`, `Runtime`, and `Client` share one authoritative CLR type identity without shadow DTOs. The five projects above `Galatea.Core` link `src/Shared/Sync.fs` for in-process `System.Threading.Lock` helpers. Agent and Protocol also link the shared filesystem, content-limit, and Group handle helpers, and Client and Runtime link `src/Shared/ImageInput.fs`. Runtime delegates MCP wire handling to `ModelContextProtocol.Core`. It owns mount configuration, resource bounds, and ChatGPT registration checks, including ID-token signature verification with .NET cryptography.
+`Galatea.Core` is NativeAOT-compatible and has no explicit package references. Project references preserve one CLR identity for shared values such as `TodoItem`, `TodoStatus`, and `WorktreeState`. Agent owns their storage codecs. Protocol owns their wire codecs and performs no filesystem I/O or native calls. Common keeps OS operations and catalog lookups behind a separate assembly boundary. The `Galatea.App.Common` namespace spans Protocol and Common.
 
-`Galatea.Agent` depends only on `Galatea.Core` and has no dependency on `Galatea.Runtime`, `Galatea.Protocol`, or `Galatea.App`: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `Scheduling`, `Recovery.plan`), while `SessionCoordinator` owns live scheduling state, `Host` coordinates effects, and `Store` owns SQLite transactions. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol` (and `Core` transitively), `Terminal`, and `Avatar` without reaching `Galatea.Agent`, projecting tool entries generically from committed host summaries and diffs. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
+Agent, Common, Client, Runtime, and App link `src/Shared/Sync.fs` for locks and task fault observation. Agent and Common also link `UnixFileStatus.fs` and `HostPaths.fs`. Client and Runtime link `ImageInput.fs`. These helpers are internal to each assembly.
+
+Agent keeps decisions in pure modules (`Context`, `Permissions`, `Loop`, `Scheduling`, `Recovery.plan`). `SessionCoordinator` owns live scheduling state, `Host` coordinates effects, and `Store` owns SQLite transactions. Session lineage distinguishes root selectors from child workspace authority. Runtime integrates the host and delegates MCP wire handling to `ModelContextProtocol.Core`. It owns mount configuration, resource bounds, and ChatGPT registration checks, including ID-token signature verification with .NET cryptography.
+
+App reaches Agent through Runtime. Runtime prepares migration reports and maps provider failures to command errors before returning them to App. The terminal layer is independent of the protocol and conversation policy. The TUI renders committed host summaries and diffs using shared wire values. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
 
 ### Startup path
 

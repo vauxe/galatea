@@ -19,7 +19,7 @@ module internal ChatGptAuth =
             authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError>>
         }
 
-    let private refresh (registration: Registration) (current: Tokens) cancellation =
+    let private refresh (registration: ChatGptRegistration) (current: Tokens) cancellation =
         task {
             let! response =
                 grant
@@ -58,7 +58,7 @@ module internal ChatGptAuth =
                             | Error reason -> Error(GrantFailure.Uncertain(ProviderErrors.localError reason))
         }
 
-    let private currentRegistration path marker (pinned: Registration) =
+    let private currentRegistration path marker (pinned: ChatGptRegistration) =
         result {
             let! registration =
                 ChatGptCredentials.tryRead path

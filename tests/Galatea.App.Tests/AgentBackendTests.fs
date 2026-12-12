@@ -2145,27 +2145,27 @@ let private todoJourney =
             task {
                 let model = FakeModel()
 
-                let a: TodoItemSnapshot list =
+                let a: TodoItem list =
                     [
                         {
                             title = "Store state"
-                            status = Galatea.Protocol.TodoStatus.Done
+                            status = TodoStatus.Done
                         }
                         {
                             title = "Show progress"
-                            status = Galatea.Protocol.TodoStatus.InProgress
+                            status = TodoStatus.InProgress
                         }
                     ]
 
-                let b: TodoItemSnapshot list =
+                let b: TodoItem list =
                     [
                         {
                             title = "Verify restart"
-                            status = Galatea.Protocol.TodoStatus.Pending
+                            status = TodoStatus.Pending
                         }
                     ]
 
-                let update id (items: TodoItemSnapshot list) =
+                let update id (items: TodoItem list) =
                     model.Reply(
                         "",
                         [
@@ -5470,7 +5470,7 @@ let private summaryTests =
                                     tree.id,
                                     tree.repoRoot,
                                     tree.baseCommit,
-                                    SnapshotWorktreeState.Active,
+                                    WorktreeState.Active,
                                     None,
                                     WorkspaceAccess.ReadWrite
                                 ))

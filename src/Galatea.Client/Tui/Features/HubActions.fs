@@ -18,8 +18,7 @@ module internal HubActions =
         session id state
         |> Option.bind (fun s ->
             match s.workspace, s.parent with
-            | WorkspaceSnapshot.Worktree(_, wt, _, _, SnapshotWorktreeState.Sealed, _, WorkspaceAccess.ReadWrite),
-              Some parent ->
+            | WorkspaceSnapshot.Worktree(_, wt, _, _, WorktreeState.Sealed, _, WorkspaceAccess.ReadWrite), Some parent ->
                 session parent state
                 |> Option.bind (fun p ->
                     match p.workspace with
@@ -35,7 +34,7 @@ module internal HubActions =
                                          wt,
                                          _,
                                          _,
-                                         (SnapshotWorktreeState.Sealed | SnapshotWorktreeState.ReclaimPending),
+                                         (WorktreeState.Sealed | WorktreeState.ReclaimPending),
                                          _,
                                          WorkspaceAccess.ReadWrite) -> Some wt
             | _ -> None)

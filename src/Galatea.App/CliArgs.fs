@@ -466,7 +466,7 @@ module internal CliArgs =
             do!
                 parsed.jsonSchema
                 |> traverseOption (
-                    Galatea.Agent.JsonSchema.validateSchema
+                    JsonSchema.validateSchema
                     >> Result.mapError (fun reason -> "--json-schema: " + reason)
                 )
                 |> Result.map ignore
@@ -561,14 +561,13 @@ module internal CliArgs =
                          || parsed.binding <> BindingRequest.empty)
                         "Specify --print, --continue, --resume, --worktree, --name, or an extra directory."
 
-                let setup =
-                    { creation with
-                        permission_mode = parsed.binding.permission_mode
-                        escalation = parsed.binding.escalation
+                let binding =
+                    { parsed.binding with
                         workdir = if worktree then Some workdir else None
+                        extra_dirs = creation.extra_dirs
                     }
 
-                return CliInvocation.Open setup
+                return CliInvocation.Open(SessionSetup.withBinding binding creation)
             else
                 return CliInvocation.Attach(selection, parsed.binding)
         }

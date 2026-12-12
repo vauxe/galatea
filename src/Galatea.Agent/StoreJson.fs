@@ -100,7 +100,7 @@ module internal StoreJson =
                 (fun value ->
                     if
                         value.ValueKind <> JsonValueKind.Array
-                        || value.GetArrayLength() > Galatea.ContentLimits.maxExtraDirs
+                        || value.GetArrayLength() > Galatea.Core.ContentLimits.maxExtraDirs
                     then
                         invalid "extra directories"
 

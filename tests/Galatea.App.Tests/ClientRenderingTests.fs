@@ -1471,8 +1471,14 @@ let tests =
                                 "draft"
                                 (fun _ ->
                                     ClientConversations.fresh "/project"
-                                    |> ConversationState.editDraft (fun draft -> { draft with model = Some "gpt-4o" })
-                                    |> ConversationState.editDraft (fun draft -> { draft with effort = Change.Clear }))
+                                    |> ConversationState.editDraft (fun draft ->
+                                        { draft with
+                                            setup.model = Some "gpt-4o"
+                                        })
+                                    |> ConversationState.editDraft (fun draft ->
+                                        { draft with
+                                            setup.reasoning_effort = Change.Clear
+                                        }))
                                 state
 
                         let palette = TerminalTheme.createForBackground None
@@ -1502,10 +1508,11 @@ let tests =
                                     ClientState.create "/project" "draft"
                                     |> ClientConversations.change "draft" (fun view ->
                                         view
-                                        |> ConversationState.editDraft (fun draft -> { draft with model = Some model })
+                                        |> ConversationState.editDraft (fun draft ->
+                                            { draft with setup.model = Some model })
                                         |> ConversationState.editDraft (fun draft ->
                                             { draft with
-                                                effort = Change.Set effort
+                                                setup.reasoning_effort = Change.Set effort
                                             }))
 
                                 let buffer, _ = Galatea.App.ClientTestFixture.drawFrame palette 100 36 ignore state

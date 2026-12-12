@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System
 open System.Security.Cryptography
 open System.Text
@@ -23,12 +24,12 @@ module internal GroupTimeline =
             text.Substring(0, TextBoundary.utf8PrefixLength (int64 maxBytes) text)
 
     let finalText (SessionId sid) (MessageId mid) text =
-        if bytes text <= Galatea.ContentLimits.maximumGroupContentBytes then
+        if bytes text <= Galatea.Core.ContentLimits.maximumGroupContentBytes then
             text
         else
             let suffix = $"\n[Full reply in Session %s{sid}, message %s{mid}.]"
 
-            bounded (Galatea.ContentLimits.maximumGroupContentBytes - bytes suffix) text
+            bounded (Galatea.Core.ContentLimits.maximumGroupContentBytes - bytes suffix) text
             + suffix
 
     [<NoEquality; NoComparison>]
@@ -482,7 +483,7 @@ module internal GroupStore =
                 | Some _ -> Error "The post ID was already used for another request."
                 | None when
                     String.IsNullOrWhiteSpace content
-                    || GroupTimeline.bytes content > Galatea.ContentLimits.maximumGroupContentBytes
+                    || GroupTimeline.bytes content > Galatea.Core.ContentLimits.maximumGroupContentBytes
                     ->
                     Error "Group messages require 1 to 16384 bytes of text."
                 | None ->

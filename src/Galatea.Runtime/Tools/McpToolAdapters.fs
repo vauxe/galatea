@@ -323,7 +323,7 @@ module McpToolAdapters =
                             let! _ = exited.WaitAsync ResourceCleanup.timeout
                             do! stderr.WaitAsync ResourceCleanup.timeout
                         finally
-                            TaskSignal.observeFault stderr
+                            Galatea.Sync.observeFault stderr
                     }
                     :> Task
 

@@ -1,8 +1,8 @@
 # Agent core
 
-`src/Galatea.Agent` runs Sessions: it stores conversations, builds model requests, evaluates permissions, schedules tasks, and recovers interrupted work. It depends only on `Galatea.Core` (with no dependency on `Galatea.Protocol`, `Galatea.Runtime`, or `Galatea.App`); Runtime supplies model and tool adapters through `HostConfig`.
+`src/Galatea.Agent` stores conversations, builds model requests, evaluates permissions, schedules tasks, and recovers interrupted work. Its only project dependency is `Galatea.Core`. Runtime supplies model and tool adapters through `HostConfig` and exposes maintenance operations to App. See the [project graph](../ARCHITECTURE.md#responsibilities-and-dependencies).
 
-See [Architecture](../ARCHITECTURE.md) for the design rationale behind these contracts.
+Agent and Protocol share `TodoItem`, `TodoStatus`, `WorktreeState`, and pure validators through Core. Agent owns the SQLite representation, including the case-sensitive todo tags in stored JSON. Protocol owns the client representation. Common handles shared OS and catalog operations outside Agent.
 
 ## Core types
 

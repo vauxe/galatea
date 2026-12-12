@@ -8,7 +8,7 @@
     <Compile Include="../../src/Galatea.Client/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
     <Compile Include="../../src/Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../../src/Shared/HostPaths.fs" Link="HostPaths.fs" />
-    <Compile Include="../../src/Galatea.Protocol/Common/HostFilePath.fs" Link="HostFilePath.fs" />
+    <Compile Include="../../src/Galatea.Common/HostFilePath.fs" Link="HostFilePath.fs" />
     <Compile Include="../../src/Galatea.Client/Terminal/TextWidth.fs" Link="TextWidth.fs" />
     <Compile Include="TestProcess.fs" />
     <Compile Include="LocalInstall.fs" />

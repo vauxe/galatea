@@ -127,7 +127,7 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
                  )
 
              // Publication only signals disconnect. The connection owner also joins its result.
-             Galatea.Agent.TaskSignal.observeFault stopped
+             Galatea.Sync.observeFault stopped
 
              stopped)
 
@@ -185,12 +185,12 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
                         do! pending.WaitAsync(timeout, stop.Token)
                         Galatea.Sync.withLock gate (fun () -> queued <- queued - bytes)
             with
-            | :? OperationCanceledException -> Galatea.Agent.TaskSignal.observeFault pending
+            | :? OperationCanceledException -> Galatea.Sync.observeFault pending
             | :? IOException
             | :? System.Net.Sockets.SocketException
             | :? ObjectDisposedException
             | :? TimeoutException ->
-                Galatea.Agent.TaskSignal.observeFault pending
+                Galatea.Sync.observeFault pending
                 disconnect.Value |> ignore
         }
 

@@ -181,7 +181,7 @@ type Host
                 :> Task
 
              // A synchronous disposer can reach its deadline before shutdown reports a fault.
-             TaskSignal.observeFault completed
+             Galatea.Sync.observeFault completed
 
              completed)
 

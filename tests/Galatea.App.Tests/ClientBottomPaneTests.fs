@@ -330,7 +330,7 @@ let private existingTests =
 
 
 let private todoTests =
-    let item title status : TodoItemSnapshot = { title = title; status = status }
+    let item title status : TodoItem = { title = title; status = status }
     let doneItem = item "Finished" TodoStatus.Done
 
     let stateWith items =

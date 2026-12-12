@@ -48,36 +48,8 @@ module internal QuestionSnapshot =
 
     let isApproval (question: QuestionSnapshot) = question.kind = QuestionKind.Approval
 
-[<RequireQualifiedAccess>]
-type TodoStatus =
-    | Pending
-    | InProgress
-    | Done
-    | Skipped
-    | Failed
-
-    member this.key =
-        match this with
-        | TodoStatus.Pending -> "pending"
-        | TodoStatus.InProgress -> "in_progress"
-        | TodoStatus.Done -> "done"
-        | TodoStatus.Skipped -> "skipped"
-        | TodoStatus.Failed -> "failed"
-
-module TodoStatus =
-    let internal values =
-        [
-            TodoStatus.Pending
-            TodoStatus.InProgress
-            TodoStatus.Done
-            TodoStatus.Skipped
-            TodoStatus.Failed
-        ]
-
-type TodoItemSnapshot = { title: string; status: TodoStatus }
-
-module internal TodoItemSnapshot =
-    let summary (items: TodoItemSnapshot list) =
+module internal TodoPresentation =
+    let summary (items: TodoItem list) =
         let withStatus status =
             items |> List.filter (fun item -> item.status = status)
 
@@ -112,23 +84,6 @@ module internal TodoItemSnapshot =
 
             (if failed > 0 then "✗" else "–"), counts, None
 
-[<RequireQualifiedAccess>]
-type SnapshotWorktreeState =
-    | Creating
-    | Active
-    | Sealed
-    | ReclaimPending
-    | Reclaimed
-
-    member this.key =
-        match this with
-        | SnapshotWorktreeState.Creating -> "creating"
-        | SnapshotWorktreeState.Active -> "active"
-        | SnapshotWorktreeState.Sealed -> "sealed"
-        | SnapshotWorktreeState.ReclaimPending -> "reclaim_pending"
-        | SnapshotWorktreeState.Reclaimed -> "reclaimed"
-
-
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.
 [<RequireQualifiedAccess>]
@@ -140,7 +95,7 @@ type WorkspaceSnapshot =
         worktree_id: string *
         repo_root: string *
         base_commit: string *
-        state: SnapshotWorktreeState *
+        state: WorktreeState *
         diff_summary: string option *
         access: WorkspaceAccess
 
@@ -170,7 +125,7 @@ type SessionDetail =
         state: SessionRunState
         stepping: bool
         question: QuestionSnapshot option
-        todos: TodoItemSnapshot list option
+        todos: TodoItem list option
         binding: BindingSnapshot
         budget_limit: int64 option
         tokens_charged: int64
@@ -179,20 +134,6 @@ type SessionDetail =
 
 module SessionDetail =
     let maxTitleBytes = 4096L
-
-    let internal matchesContinuationDirectory workdir path =
-        HostFilePath.resolveRealPath path = Ok workdir
-
-    let internal verifyContinuation workdir candidate =
-        candidate
-        |> Option.filter (fun (detail: SessionDetail) ->
-            detail.parent.IsNone
-            && detail.root = detail.session
-            && detail.group_id.IsNone
-            && detail.state <> SessionRunState.Closed
-            && (WorkspaceSnapshot.directory detail.workspace
-                |> Option.exists (matchesContinuationDirectory workdir)))
-        |> ResultWorkflow.ofOption ("The selected Session is no longer open and eligible in " + workdir + ".")
 
 type SessionSummary =
     {

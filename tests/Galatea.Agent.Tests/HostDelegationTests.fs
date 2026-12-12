@@ -164,7 +164,7 @@ let todoTests =
             [
                 "items",
                 items
-                |> JsonOutput.items (fun item -> JsonOutput.todoItem item.title (TodoStatus.key item.status))
+                |> JsonOutput.items (fun item -> JsonOutput.todoItem item.title item.status.key)
             ]
 
     let active (f: Fixture) session =

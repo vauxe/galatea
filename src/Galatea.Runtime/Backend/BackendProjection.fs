@@ -158,7 +158,7 @@ module internal BackendProjection =
 
     let private historyPart (fileLength: FileRef -> int64 option) (part: Part) =
         match part with
-        | Part.TodoList items -> HistoryPart.Text(TodoItem.confirmation items), false
+        | Part.TodoList items -> HistoryPart.Text(TodoList.confirmation items), false
         | Part.Diff(text, None)
         | Part.Text text ->
             let text, cut = capped partTextBytes text
@@ -196,23 +196,11 @@ module internal BackendProjection =
         | Outcome.Cancelled -> "Cancelled before it started."
         | Outcome.Unknown text -> "Result unknown: " + text
 
-    let private todoSnapshot (item: TodoItem) : TodoItemSnapshot =
-        {
-            title = item.title
-            status =
-                match item.status with
-                | Galatea.Agent.TodoStatus.Pending -> Galatea.Protocol.TodoStatus.Pending
-                | Galatea.Agent.TodoStatus.InProgress -> Galatea.Protocol.TodoStatus.InProgress
-                | Galatea.Agent.TodoStatus.Done -> Galatea.Protocol.TodoStatus.Done
-                | Galatea.Agent.TodoStatus.Skipped -> Galatea.Protocol.TodoStatus.Skipped
-                | Galatea.Agent.TodoStatus.Failed -> Galatea.Protocol.TodoStatus.Failed
-        }
-
     let private todoSummary =
         function
         | Outcome.Returned [ Part.TodoList [] ] -> Some "Cleared"
         | Outcome.Returned [ Part.TodoList items ] ->
-            let _, counts, title = List.map todoSnapshot items |> TodoItemSnapshot.summary
+            let _, counts, title = TodoPresentation.summary items
 
             Some(
                 counts
@@ -562,14 +550,6 @@ module internal BackendProjection =
             escalation = settings.escalation
         }
 
-    let worktreeState =
-        function
-        | WorktreeState.Creating -> SnapshotWorktreeState.Creating
-        | WorktreeState.Active -> SnapshotWorktreeState.Active
-        | WorktreeState.Sealed -> SnapshotWorktreeState.Sealed
-        | WorktreeState.ReclaimPending -> SnapshotWorktreeState.ReclaimPending
-        | WorktreeState.Reclaimed -> SnapshotWorktreeState.Reclaimed
-
     let snapshotSummary
         instance
         group
@@ -609,7 +589,7 @@ module internal BackendProjection =
                             wt.id,
                             wt.repoRoot,
                             wt.baseCommit,
-                            worktreeState record.state,
+                            record.state,
                             record.diffSummary,
                             access
                         )
@@ -618,10 +598,7 @@ module internal BackendProjection =
             state = runState state
             stepping = stepping
             question = question
-            todos =
-                summary.todos
-                |> Option.filter (List.isEmpty >> not)
-                |> Option.map (List.map todoSnapshot)
+            todos = summary.todos |> Option.filter (List.isEmpty >> not)
             binding = binding provider session.settings
             budget_limit = session.budget
             tokens_charged = Usage.spent session.spent
@@ -948,7 +925,7 @@ module internal BackendProjection =
                             parts
                             |> List.choose (function
                                 | Part.Text text -> Some(FieldText.Inline text)
-                                | Part.TodoList items -> Some(FieldText.Inline(TodoItem.confirmation items))
+                                | Part.TodoList items -> Some(FieldText.Inline(TodoList.confirmation items))
                                 | Part.Saved(reference, _) -> Some(FieldText.Stored reference)
                                 | Part.Image _
                                 | Part.Diff _ -> None)
@@ -970,7 +947,7 @@ module internal BackendProjection =
             | RecordField.Part index, None, _ ->
                 match messageParts stored.message |> List.tryItem index.value with
                 | Some(Part.Text text) -> return FieldText.Inline text
-                | Some(Part.TodoList items) -> return FieldText.Inline(TodoItem.confirmation items)
+                | Some(Part.TodoList items) -> return FieldText.Inline(TodoList.confirmation items)
                 | Some(Part.Saved(reference, _)) -> return FieldText.Stored reference
                 | Some(Part.Diff(text, None)) -> return FieldText.Inline text
                 | Some(Part.Diff(_, Some reference)) -> return FieldText.Stored reference

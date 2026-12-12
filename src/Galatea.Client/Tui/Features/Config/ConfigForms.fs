@@ -381,7 +381,7 @@ module internal ConfigForms =
             |> Option.map (fun _ -> name)
         | _ -> None
 
-    let seedValues detail (settings: SettingsSnapshot option) (setup: DraftSetup) =
+    let seedValues detail (settings: SettingsSnapshot option) (setup: SessionSetup) =
         match detail, settings |> Option.map _.config with
         | SettingsDetail.Provider original, Some config ->
             let saved = original |> Option.bind (providers config).TryFind

@@ -39,7 +39,7 @@ module internal HostBuiltIns =
                 None
             else
                 match
-                    ToolArguments.text item "title", ToolArguments.text item "status" |> Option.bind TodoStatus.parse
+                    ToolArguments.text item "title", ToolArguments.text item "status" |> Option.bind TodoStatus.tryOfKey
                 with
                 | Some title, Some status when
                     not (String.IsNullOrWhiteSpace title)
@@ -523,7 +523,7 @@ module internal HostBuiltIns =
                                                             "stat", J.text stat
                                                             "target_dir", J.text dir
                                                             "worktree_id", J.text wt.id
-                                                            "worktree_state", J.text (StoreWorktrees.key row.state)
+                                                            "worktree_state", J.text row.state.key
                                                         ])
                                         }
                                     | _, None -> Task.FromResult(Error "The child must own a managed worktree.")
@@ -546,8 +546,7 @@ module internal HostBuiltIns =
                                             "diff_summary", J.optional J.text (wt |> Option.bind _.diffSummary)
                                             "session_id", J.text sid
                                             "worktree_id", J.optional J.text (wt |> Option.map _.id)
-                                            "worktree_state",
-                                            J.optional J.text (wt |> Option.map (_.state >> StoreWorktrees.key))
+                                            "worktree_state", J.optional J.text (wt |> Option.map _.state.key)
                                         ])
                         }
 

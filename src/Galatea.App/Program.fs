@@ -1,5 +1,6 @@
 module Galatea.App.Program
 
+open Galatea.Core
 open System
 open System.IO
 open System.Threading
@@ -385,7 +386,7 @@ let private listWorktrees send cursor json =
                         row.path
                     )
 
-                    sealedRows <- sealedRows || row.state = SnapshotWorktreeState.Sealed
+                    sealedRows <- sealedRows || row.state = WorktreeState.Sealed
 
                 if next.IsNone && sealedRows then
                     Console.WriteLine("Use galatea worktrees prune to reclaim eligible sealed checkouts.")
@@ -412,7 +413,7 @@ let private worktrees request json =
                     Console.WriteLine($"Applied worktree {wt.id} to {target}.")
                     Console.WriteLine(stat)
 
-                    if wt.state = SnapshotWorktreeState.Reclaimed then
+                    if wt.state = WorktreeState.Reclaimed then
                         Console.WriteLine("(worktree reclaimed; Session history kept)")
                     else
                         Console.WriteLine(
@@ -596,8 +597,7 @@ let private usage (output: TextWriter) =
 let private printMigration directory (report: WorkspaceMigrationReport) =
     let printSessionMoves () =
         for session in report.sessions do
-            let identity =
-                Galatea.Agent.StoreMigration.formatSessionIdentity session.id session.selector
+            let identity = session.identity
 
             for oldPath, newPath in Option.toList session.workspace do
                 Console.WriteLine($"    {identity}: {oldPath} -> {newPath}")

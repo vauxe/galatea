@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open Galatea.Core
 open System
 open System.Collections.Concurrent
 open System.ComponentModel
@@ -135,7 +136,7 @@ module internal WorktreeHost =
                             .WaitAsync(ResourceCleanup.timeout)
                             .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
 
-                    TaskSignal.observeFault finished
+                    Galatea.Sync.observeFault finished
 
                     ct.ThrowIfCancellationRequested()
 

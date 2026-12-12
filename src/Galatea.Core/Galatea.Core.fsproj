@@ -4,5 +4,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="CoreValues.fs" />
+    <Compile Include="ContentLimits.fs" />
+    <Compile Include="GroupHandle.fs" />
+    <Compile Include="TextBoundary.fs" />
+    <Compile Include="JsonSchema.fs" />
   </ItemGroup>
 </Project>

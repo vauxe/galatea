@@ -1131,7 +1131,7 @@ let private unitTests =
             let directory = "/galatea"
             let path = AgentDirectory.chatGptAuthPath directory
 
-            let account: Providers.ChatGptOAuth.Registration =
+            let account: Providers.ChatGptOAuth.ChatGptRegistration =
                 {
                     clientId = "client"
                     subject = "subject"
@@ -6658,9 +6658,7 @@ let private terminalTests =
             let signIn _ _ _ _ =
                 attempts <- attempts + 1
 
-                Task.FromCanceled<Result<Providers.ChatGptOAuth.Registration, Galatea.Agent.ProviderError>>(
-                    CancellationToken(true)
-                )
+                Task.FromCanceled<Result<Providers.ChatGptOAuth.ChatGptRegistration, string>>(CancellationToken(true))
 
             let services =
                 { fixtureServices initial with

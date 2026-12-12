@@ -211,7 +211,9 @@ module internal ClientState =
         | Conversation.Draft draft ->
             let provider, model, effort = draftDefaults state draft.workdir
 
-            Option.orElse provider draft.provider, Option.orElse model draft.model, Change.apply effort draft.effort
+            Option.orElse provider draft.setup.provider,
+            Option.orElse model draft.setup.model,
+            Change.apply effort draft.setup.reasoning_effort
         | Conversation.Bound session ->
             match state.sessions.detail session with
             | Some snapshot -> snapshot.binding.provider, Some snapshot.binding.model, snapshot.binding.reasoning_effort
@@ -319,8 +321,8 @@ module internal ClientState =
             view.session
             |> Option.bind state.sessions.detail
             |> Option.map _.binding.permission_mode
-            |> Option.orElse view.setup.permissionMode
-            |> Option.orElse view.setup.profilePermissionMode
+            |> Option.orElse view.setup.permission_mode
+            |> Option.orElse view.profileDefaults.permissionMode
 
         current
         |> Option.orElseWith (fun () -> defaults |> Option.bind _.config.permissions |> Option.bind _.mode)
@@ -334,7 +336,7 @@ module internal ClientState =
         |> Option.bind state.sessions.detail
         |> Option.map _.binding.escalation
         |> Option.orElse view.setup.escalation
-        |> Option.orElse view.setup.profileEscalation
+        |> Option.orElse view.profileDefaults.escalation
         |> Option.orElseWith (fun () -> defaults |> Option.bind _.config.permissions |> Option.bind _.escalation)
         |> Option.defaultValue EscalationPolicy.Auto
 
@@ -560,7 +562,7 @@ module internal ClientState =
         match provider, model with
         | Some name, Some slug ->
             match providerDefinition settings name with
-            | Some dto -> AvailableModel.reasoning (availableModel name dto slug state) dto.kind dto.base_url slug
+            | Some dto -> ModelReasoning.forModel (availableModel name dto slug state) dto.kind dto.base_url slug
             | None -> ReasoningSupport.Unknown
         | _ -> ReasoningSupport.Unknown
 
@@ -1433,7 +1435,7 @@ module internal ClientState =
                             for slug in Option.toList activeModel do
                                 if
                                     provider = activeProvider
-                                    && AvailableModel.matches query slug slug
+                                    && ModelRegistry.matches query slug slug
                                     && not (listed |> List.exists (fun item -> item.slug = slug))
                                 then
                                     slug, (slug, Some "bound, outside account list")
@@ -1789,7 +1791,9 @@ module internal ClientState =
 
     let startProfileDraft profile mode policy workdir (state: ClientSnapshot) =
         let id, next = requestId state
-        let setup = DraftSetup.withProfile (Some profile) mode policy DraftSetup.empty
+
+        let draft =
+            fresh workdir |> ConversationState.withProfile (Some profile) mode policy
 
         { next with
             feedback =
@@ -1797,7 +1801,7 @@ module internal ClientState =
                     progress = None
                     actionOwner = None
                 }
-            conversations = next.conversations.Add(id, fresh workdir |> ConversationState.setup setup)
+            conversations = next.conversations.Add(id, draft)
             presentationUpdates = Set.add id next.presentationUpdates
         }
         |> switchSurface (ActiveSurface.Session id) None FocusIntent.Composer
@@ -2001,16 +2005,17 @@ module internal ClientState =
             loaded, effects @ read
         | _ -> next, effects
 
-    let submitSetup (update: DraftSetup -> DraftSetup) (state: ClientSnapshot) =
+    let submitSetup (update: ConversationState -> ConversationState) (state: ClientSnapshot) =
         let view = conversation state
 
-        match view.session with
-        | Some _ -> state, []
-        | None ->
-            let value = update view.setup
+        match view.binding with
+        | Conversation.Bound _ -> state, []
+        | Conversation.Draft _ ->
+            let updated = update view
+            let setup = updated.setup
 
-            match SessionSetup.validateDetails value.instructions value.profile value.tools with
-            | Ok() -> change state.selected (ConversationState.setup value) state |> closePanel
+            match SessionSetup.validateDetails setup.instructions setup.profile setup.tools with
+            | Ok() -> change state.selected (fun _ -> updated) state |> closePanel
             | Error reason -> PanelRouter.attention reason state
 
     let applyPickerSetting unavailable apply rejected (state: ClientSnapshot) =

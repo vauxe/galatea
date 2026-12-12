@@ -69,9 +69,9 @@ module internal SetupCommand =
     let private registrationPath directory custom =
         defaultArg custom (AgentDirectory.chatGptAuthPath directory)
 
-    let accountChanged directory path configuredPaths previous (registration: ChatGptOAuth.Registration) =
+    let accountChanged directory path configuredPaths previous (registration: ChatGptOAuth.ChatGptRegistration) =
         match previous with
-        | Some(old: ChatGptOAuth.Registration) ->
+        | Some(old: ChatGptOAuth.ChatGptRegistration) ->
             (old.clientId, old.subject) <> (registration.clientId, registration.subject)
         | None ->
             configuredPaths
@@ -88,10 +88,10 @@ module internal SetupCommand =
         =
         task {
             try
-                let previous = ChatGptCredentials.tryRead path |> Result.toOption |> Option.flatten
+                let previous = ChatGptCredentials.previousRegistration path
 
                 match! signIn onPrompt path consent cancellation with
-                | Error(error: Galatea.Agent.ProviderError) -> return LoginOutcome.Failed error.message
+                | Error reason -> return LoginOutcome.Failed reason
                 | Ok registration ->
                     let changed = accountChanged directory path configuredPaths previous registration
 
@@ -141,9 +141,7 @@ module internal SetupCommand =
                                                 Ok available.models
                                             | _ -> Error "Expected a model list.")
                                 })
-                | LocalRegistration custom ->
-                    let! models = ChatGptLogin.models (path custom) deadline.Token
-                    return models |> Result.mapError _.message
+                | LocalRegistration custom -> return! ChatGptLogin.models (path custom) deadline.Token
                 | LocalApiKey(dialect, endpoint, credential) ->
                     let key =
                         match credential with

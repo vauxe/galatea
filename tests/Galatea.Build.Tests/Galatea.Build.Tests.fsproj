@@ -20,6 +20,7 @@
     <PackageReference Include="Expecto" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/Galatea.Protocol/Galatea.Protocol.fsproj" />
     <ProjectReference Include="../../tools/Build/Build.fsproj" />
   </ItemGroup>
 </Project>

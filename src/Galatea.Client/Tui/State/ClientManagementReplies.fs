@@ -132,7 +132,7 @@ module internal ClientManagementReplies =
                     startProfileDraft profile.name profile.permission_mode profile.escalation workdir next
                 | RequestContext.SelectProfile when active ->
                     submitSetup
-                        (DraftSetup.withProfile (Some profile.name) profile.permission_mode profile.escalation)
+                        (ConversationState.withProfile (Some profile.name) profile.permission_mode profile.escalation)
                         next
                 | RequestContext.StartProfile _
                 | RequestContext.SelectProfile -> next, []

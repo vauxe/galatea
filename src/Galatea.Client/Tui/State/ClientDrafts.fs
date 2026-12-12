@@ -244,8 +244,8 @@ module internal ClientDrafts =
 
         let workdir =
             match view with
-            | Some view when view.session.IsNone && (view.Workdir(state.sessions)) <> "" ->
-                AbsolutePath.tryCreate (view.Workdir(state.sessions)) |> Result.map Some
+            | Some { binding = Conversation.Draft draft } when draft.workdir <> "" ->
+                AbsolutePath.tryCreate draft.workdir |> Result.map Some
             | _ -> Ok None
 
         match view, messageReason target state, workdir with
@@ -295,25 +295,7 @@ module internal ClientDrafts =
                         match view.binding with
                         | Conversation.Bound session -> MessageTarget.Session session
                         | Conversation.Draft draft ->
-                            MessageTarget.Selector(
-                                target,
-                                {
-                                    workdir = workdir
-                                    worktree = draft.setup.worktree
-                                    provider = draft.provider
-                                    model = draft.model
-                                    reasoning_effort = draft.effort
-                                    profile = draft.setup.profile
-                                    raw_prompt = draft.setup.rawPrompt
-                                    tools = draft.setup.tools
-                                    instructions = draft.setup.instructions
-                                    permission_mode = draft.setup.permissionMode
-                                    escalation = draft.setup.escalation
-                                    max_budget = None
-                                    extra_dirs = draft.setup.extraDirs
-                                    title = draft.setup.title
-                                }
-                            )
+                            MessageTarget.Selector(target, { draft.setup with workdir = workdir })
                     text = text
                     attachments =
                         if contextOnly then

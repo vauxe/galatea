@@ -209,14 +209,14 @@ module internal ClientExtraDirs =
                         else
                             Some draft.workdir
 
-                    match append primary (defaultArg draft.setup.extraDirs []) directory with
+                    match append primary (defaultArg draft.setup.extra_dirs []) directory with
                     | Error text -> fail read.target text next
                     | Ok dirs ->
                         change
                             read.target
                             (ConversationState.setup
                                 { draft.setup with
-                                    extraDirs = Some dirs
+                                    extra_dirs = Some dirs
                                 })
                             next
                         |> confirmed read.target directory,

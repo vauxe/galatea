@@ -167,7 +167,7 @@ module internal WebFetchTool =
                 // A synchronous selector holds its slot until it returns, even if its caller cancels.
                 let pending = Task.Run(lookup)
 
-                TaskSignal.observeFault pending
+                Galatea.Sync.observeFault pending
 
                 let! endpoint = pending.WaitAsync cancellation
                 cancellation.ThrowIfCancellationRequested()

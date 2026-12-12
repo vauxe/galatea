@@ -37,29 +37,18 @@ module internal SettingsActions =
         | None -> sendControlRequest scope control state
 
     let applyModel bind provider model effort (state: ClientSnapshot) =
-        let effort = Change.replace effort
+        let select (setup: SessionSetup) =
+            { setup with
+                provider = Option.orElse setup.provider provider
+                model = Some model
+                reasoning_effort = Change.replace effort
+            }
 
-        match (conversation state).session with
-        | Some session ->
-            bind
-                session
-                { BindingRequest.empty with
-                    provider = provider
-                    model = Some model
-                    reasoning_effort = effort
-                }
-                state
-        | None ->
-            change
-                state.selected
-                (ConversationState.editDraft (fun draft ->
-                    { draft with
-                        provider = Option.orElse draft.provider provider
-                        model = Some model
-                        effort = effort
-                    }))
-                state,
-            []
+        let view = conversation state
+
+        match view.binding with
+        | Conversation.Bound session -> bind session (SessionSetup.toBinding (select SessionSetup.empty)) state
+        | Conversation.Draft draft -> change state.selected (ConversationState.setup (select draft.setup)) state, []
 
     let bindSetupModel provider model effort state =
         let bind session binding (state: ClientSnapshot) =
@@ -99,8 +88,11 @@ module internal SettingsActions =
                     (ConversationState.editDraft (fun draft ->
                         { draft with
                             workdir = defaultArg workdir draft.workdir
-                            model = Option.orElse draft.model model
-                            effort = effort |> Option.map Change.replace |> Option.defaultValue draft.effort
+                            setup.model = Option.orElse draft.setup.model model
+                            setup.reasoning_effort =
+                                effort
+                                |> Option.map Change.replace
+                                |> Option.defaultValue draft.setup.reasoning_effort
                         }))
                     state
 
@@ -435,7 +427,7 @@ module internal SettingsActions =
                 let update (view: ConversationState) =
                     ConversationState.setup
                         { view.setup with
-                            permissionMode = binding.permission_mode |> Option.orElse view.setup.permissionMode
+                            permission_mode = binding.permission_mode |> Option.orElse view.setup.permission_mode
                             escalation = binding.escalation |> Option.orElse view.setup.escalation
                         }
                         view
@@ -493,9 +485,9 @@ module internal SettingsActions =
             | _ -> None
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt when (conversation state).session.IsNone ->
             if setup.profile.IsSome then
-                options setup.rawPrompt SettingChoice.RawPrompt [ None; Some true; Some false ]
+                options setup.raw_prompt SettingChoice.RawPrompt [ None; Some true; Some false ]
             else
-                options (Some(defaultArg setup.rawPrompt false)) SettingChoice.RawPrompt [ Some false; Some true ]
+                options (Some(defaultArg setup.raw_prompt false)) SettingChoice.RawPrompt [ Some false; Some true ]
         | FormField.SettingsRow SettingsRowId.PermissionMode ->
             options (permissionMode settings state) SettingChoice.Permission DetailForms.modes
         | FormField.SettingsRow SettingsRowId.Escalation ->
@@ -567,7 +559,10 @@ module internal SettingsActions =
         | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value ->
             setEffort scope (Option.filter ModelReasoning.isEffort (Some value)) state
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt, SettingChoice.RawPrompt value ->
-            change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
+            change
+                state.selected
+                (fun view -> ConversationState.setup { view.setup with raw_prompt = value } view)
+                state,
             []
         | FormField.SettingsRow SettingsRowId.PermissionMode, SettingChoice.Permission mode ->
             sessionPermission scope mode state.conversationDefaults state
@@ -863,7 +858,7 @@ module internal SettingsActions =
                     let pinPermission =
                         view.session.IsNone
                         && ((field = FormField.SettingsRow SettingsRowId.PermissionMode
-                             && view.setup.permissionMode.IsNone)
+                             && view.setup.permission_mode.IsNone)
                             || (field = FormField.SettingsRow SettingsRowId.Escalation
                                 && view.setup.escalation.IsNone))
 

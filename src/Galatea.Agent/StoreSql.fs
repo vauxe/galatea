@@ -89,22 +89,10 @@ module internal StoreSql =
 module internal StoreWorktrees =
     open StoreSql
 
-    let key =
-        function
-        | WorktreeState.Creating -> "creating"
-        | WorktreeState.Active -> "active"
-        | WorktreeState.Sealed -> "sealed"
-        | WorktreeState.Reclaimed -> "reclaimed"
-        | WorktreeState.ReclaimPending -> "reclaim_pending"
-
-    let private state =
-        function
-        | "creating" -> WorktreeState.Creating
-        | "active" -> WorktreeState.Active
-        | "sealed" -> WorktreeState.Sealed
-        | "reclaimed" -> WorktreeState.Reclaimed
-        | "reclaim_pending" -> WorktreeState.ReclaimPending
-        | value -> raise (InvalidDataException $"Invalid worktree state '%s{value}'.")
+    let private state value =
+        match WorktreeState.tryOfKey value with
+        | Some state -> state
+        | None -> raise (InvalidDataException $"Invalid worktree state '%s{value}'.")
 
     let read (r: SqliteDataReader) =
         {
@@ -259,15 +247,15 @@ module internal StoreWorktrees =
             else
                 Error "The worktree is already registered.")
 
-    let change tx id expected next summary now =
+    let change tx id (expected: WorktreeState) (next: WorktreeState) summary now =
         let changed =
             execute
                 tx
                 "UPDATE worktrees SET state=@next,diff_summary=CASE WHEN @next='sealed' THEN @summary ELSE diff_summary END,updated_at=@now WHERE id=@id AND state=@expected"
                 [
                     "@id", box id
-                    "@expected", box (key expected)
-                    "@next", box (key next)
+                    "@expected", box expected.key
+                    "@next", box next.key
                     "@summary", optional (summary: string option)
                     "@now", box (toUnix now)
                 ]

@@ -213,7 +213,7 @@ module Context =
     let private partChars =
         function
         | Part.Text text -> int64 text.Length
-        | Part.TodoList items -> int64 (TodoItem.confirmation items).Length
+        | Part.TodoList items -> int64 (TodoList.confirmation items).Length
         | Part.Diff _ -> 0L
         | Part.Saved(_, preview) -> int64 preview.Length
         // Providers bill images by dimensions; a fixed allowance keeps the estimate conservative.

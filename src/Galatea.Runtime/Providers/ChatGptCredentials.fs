@@ -147,6 +147,9 @@ module internal ChatGptCredentials =
         | :? NotSupportedException
         | :? UnauthorizedAccessException -> Error(ProviderErrors.localError "ChatGPT credentials could not be read.")
 
+    let previousRegistration path : ChatGptRegistration option =
+        tryRead path |> Result.toOption |> Option.flatten
+
     let localStatus now path =
         match tryRead path with
         | Error _ ->
@@ -199,7 +202,7 @@ module internal ChatGptCredentials =
             SafeFs.writePrivate path (Utf8.encode value)
         }
 
-    let write path (registration: Registration) =
+    let write path (registration: ChatGptRegistration) =
         let tokens = registration.tokens
 
         JsonCodec.writeString JsonCodec.compact (fun w ->

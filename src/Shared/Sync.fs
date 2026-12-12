@@ -1,6 +1,7 @@
 namespace Galatea
 
 open System.Threading
+open System.Threading.Tasks
 
 module internal Sync =
     let inline withLock (gate: Lock) ([<InlineIfLambda>] action: unit -> 'T) =
@@ -10,3 +11,13 @@ module internal Sync =
             action ()
         finally
             gate.Exit()
+
+    let observeFault (work: Task) =
+        work.ContinueWith(
+            (fun (failed: Task) -> failed.Exception |> ignore),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted
+            ||| TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> ignore

@@ -44,6 +44,30 @@ module SessionSetup =
             title = None
         }
 
+    let withBinding (binding: BindingRequest) (setup: SessionSetup) : SessionSetup =
+        { setup with
+            provider = binding.provider
+            model = binding.model
+            reasoning_effort = binding.reasoning_effort
+            workdir = binding.workdir
+            tools = binding.tools
+            permission_mode = binding.permission_mode
+            escalation = binding.escalation
+            extra_dirs = binding.extra_dirs
+        }
+
+    let toBinding (setup: SessionSetup) : BindingRequest =
+        {
+            provider = setup.provider
+            model = setup.model
+            reasoning_effort = setup.reasoning_effort
+            workdir = setup.workdir
+            tools = setup.tools
+            permission_mode = setup.permission_mode
+            escalation = setup.escalation
+            extra_dirs = setup.extra_dirs
+        }
+
     let internal validateDetails instructions profile tools =
         result {
             let! _ = RequestChecks.instructions instructions

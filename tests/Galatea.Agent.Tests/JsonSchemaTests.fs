@@ -1,5 +1,6 @@
 module Galatea.Agent.JsonSchemaTests
 
+open Galatea.Core
 open System
 open System.Text.Json
 open Expecto

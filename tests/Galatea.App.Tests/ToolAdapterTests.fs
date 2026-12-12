@@ -2140,7 +2140,7 @@ let private patchFileTests =
                 let delete () =
                     invoke h.context """{"path":"f","action":"delete"}"""
 
-                let body = String('x', Galatea.ContentLimits.inlineChars) + "尾"
+                let body = String('x', Galatea.Core.ContentLimits.inlineChars) + "尾"
                 File.WriteAllText(path, body)
                 let! result = delete ()
                 let preview, saved = diff result
@@ -2154,7 +2154,7 @@ let private patchFileTests =
                      + "\n\\ No newline at end of file\n")
                     "full diff"
 
-                Expect.equal preview (full.Substring(0, Galatea.ContentLimits.inlineChars)) "bounded preview"
+                Expect.equal preview (full.Substring(0, Galatea.Core.ContentLimits.inlineChars)) "bounded preview"
 
                 for bytes in
                     [
@@ -2186,7 +2186,7 @@ let private patchFileTests =
                                 h.context.save name bytes
                     }
 
-                let patch = "@@\n-old\n+" + String('x', Galatea.ContentLimits.inlineChars)
+                let patch = "@@\n-old\n+" + String('x', Galatea.Core.ContentLimits.inlineChars)
 
                 let! result =
                     invoke context (args (TestJson.objectValue [ "path", box "file"; "patch", box patch ]))

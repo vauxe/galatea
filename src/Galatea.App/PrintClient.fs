@@ -1,5 +1,6 @@
 namespace Galatea.App
 
+open Galatea.Core
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -147,7 +148,9 @@ module internal PrintClient =
             | SessionSelection.ContinueWorkdir workdir ->
                 match! send (Request.ContinueSession(CliRequest.id (), workdir)) with
                 | Ok(ServerFrame.Reply(_, HostReply.SessionDetail(detail))) ->
-                    return SessionDetail.verifyContinuation workdir.value (Some detail) |> Result.map Some
+                    return
+                        SessionContinuation.verifyContinuation workdir.value (Some detail)
+                        |> Result.map Some
                 | Ok _ -> return Error "The host did not return the selected Session."
                 | Error reason -> return Error reason
             | SessionSelection.Resume selector ->
@@ -543,7 +546,7 @@ module internal PrintClient =
                 | None, Some schema, Some text ->
                     result {
                         let! value =
-                            Galatea.Agent.JsonSchema.validateOutput schema text
+                            JsonSchema.validateOutput schema text
                             |> Result.mapError (fun reason ->
                                 "The final assistant reply failed JSON schema validation: " + reason)
 
@@ -656,16 +659,17 @@ module internal PrintClient =
 
                 MessageTarget.Session detail.session, overrides
             | None ->
+                let binding =
+                    { options.binding with
+                        workdir = Some options.workdir
+                        extra_dirs = options.creation.extra_dirs
+                    }
+
+                let setup = SessionSetup.withBinding binding options.creation
+
                 MessageTarget.Selector(
                     selector,
-                    { options.creation with
-                        workdir = Some options.workdir
-                        provider = options.binding.provider
-                        model = options.binding.model
-                        reasoning_effort = options.binding.reasoning_effort
-                        permission_mode = options.binding.permission_mode
-                        escalation = options.binding.escalation
-                        tools = options.binding.tools
+                    { setup with
                         max_budget = options.budget
                     }
                 ),

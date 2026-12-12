@@ -122,7 +122,7 @@ let private existingTests =
                                     "wt-a",
                                     "/repo",
                                     "commit",
-                                    SnapshotWorktreeState.Sealed,
+                                    WorktreeState.Sealed,
                                     Some "A candidate.fs",
                                     WorkspaceAccess.ReadWrite
                                 )
@@ -914,7 +914,7 @@ let private existingTests =
                         project
                         |> ConversationState.editDraft (fun draft ->
                             { draft with
-                                model = Some "deepseek-reasoner"
+                                setup.model = Some "deepseek-reasoner"
                             })
 
                     Expect.stringContains
@@ -924,7 +924,10 @@ let private existingTests =
 
                     let saved =
                         changed
-                        |> ConversationState.editDraft (fun draft -> { draft with provider = Some "openai" })
+                        |> ConversationState.editDraft (fun draft ->
+                            { draft with
+                                setup.provider = Some "openai"
+                            })
 
                     Expect.stringContains
                         (render saved)

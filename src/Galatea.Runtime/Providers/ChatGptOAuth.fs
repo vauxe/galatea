@@ -83,7 +83,7 @@ module internal ChatGptOAuth =
             scopes: string list
         }
 
-    type Registration =
+    type ChatGptRegistration =
         {
             clientId: string
             subject: string
@@ -97,7 +97,7 @@ module internal ChatGptOAuth =
             nonce: string
             verifier: string
             redirectUri: string
-            existing: Registration option
+            existing: ChatGptRegistration option
         }
 
     let attempt redirectUri existing =

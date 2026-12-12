@@ -86,7 +86,7 @@ type GroupHandle =
     member this.value = let (GroupHandle value) = this in value
 
     static member tryCreate value =
-        if Galatea.GroupHandle.isValid value then
+        if Galatea.Core.GroupHandle.isValid value then
             Ok(GroupHandle value)
         else
             Error "must be a 1–64 character ASCII identifier and cannot be all."

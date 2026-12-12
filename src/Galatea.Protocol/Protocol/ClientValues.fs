@@ -6,7 +6,7 @@ module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
     let maxMessageUtf8Bytes = 65_536L
 
-    let internal inlineChars = Galatea.ContentLimits.inlineChars
+    let internal inlineChars = Galatea.Core.ContentLimits.inlineChars
 
     let maxFocusUtf8Bytes = 4_096
 
@@ -22,7 +22,7 @@ module ClientLimits =
 
     let internal maxToolNames = 4096
 
-    let maxExtraDirs = Galatea.ContentLimits.maxExtraDirs
+    let maxExtraDirs = Galatea.Core.ContentLimits.maxExtraDirs
 
     /// Maximum UTF-8 bytes in one approval or user question prompt.
     let maxQuestionUtf8Bytes = 32_768

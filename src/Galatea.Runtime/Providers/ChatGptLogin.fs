@@ -268,6 +268,12 @@ module internal ChatGptLogin =
                             }
         }
 
+    let private commandResult (work: Task<Result<'T, ProviderError>>) : Task<Result<'T, string>> =
+        task {
+            let! outcome = work
+            return outcome |> Result.mapError _.message
+        }
+
     let loginWith services path consent (cancellation: CancellationToken) =
         task {
             match! services.hostId cancellation with
@@ -279,6 +285,7 @@ module internal ChatGptLogin =
                     use _held = held
                     return! signIn services host path consent cancellation
         }
+        |> commandResult
 
     let private resolveOpener () =
         if OperatingSystem.IsLinux() then
@@ -374,7 +381,12 @@ module internal ChatGptLogin =
                     }
         }
 
-    let loginInteractive (onPrompt: LoginPrompt -> unit) path consent cancellation =
+    let loginInteractive
+        (onPrompt: LoginPrompt -> unit)
+        path
+        consent
+        cancellation
+        : Task<Result<ChatGptRegistration, string>> =
         let hasEnv name =
             not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable name))
 
@@ -445,7 +457,13 @@ module internal ChatGptLogin =
             | _ -> return! Error "Invalid ChatGPT revocation endpoint."
         }
 
-    let internal revokeWith getDiscovery send (registration: Registration) refresh (cancellation: CancellationToken) =
+    let internal revokeWith
+        getDiscovery
+        send
+        (registration: ChatGptRegistration)
+        refresh
+        (cancellation: CancellationToken)
+        =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter(TimeSpan.FromSeconds 20.0)
@@ -530,7 +548,7 @@ module internal ChatGptLogin =
         let send request ct =
             ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
 
-        logoutWith (revokeWith getJson send) path cancellation
+        logoutWith (revokeWith getJson send) path cancellation |> commandResult
 
     let visibleModels root =
         result {
@@ -589,3 +607,4 @@ module internal ChatGptLogin =
                 let! discovered = queryModels source cancellation
                 return discovered |> Result.map (List.map _.available)
         }
+        |> commandResult

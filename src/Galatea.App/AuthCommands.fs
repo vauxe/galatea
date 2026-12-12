@@ -104,7 +104,7 @@ module internal AuthCommands =
             task {
                 match action with
                 | AuthAction.Login requestConsent ->
-                    let before = ChatGptCredentials.tryRead path |> Result.toOption |> Option.flatten
+                    let before = ChatGptCredentials.previousRegistration path
 
                     match! ChatGptLogin.login path requestConsent cancellation.Token with
                     | Error error -> return Error error
@@ -163,7 +163,7 @@ module internal AuthCommands =
             }
 
         try
-            work.GetAwaiter().GetResult() |> Result.mapError _.message
+            work.GetAwaiter().GetResult()
         with :? OperationCanceledException ->
             if userCancellation.IsCancellationRequested then
                 Error "Authentication command cancelled."

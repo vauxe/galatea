@@ -825,8 +825,8 @@ let tests =
                             |> ClientConversations.change
                                 "main"
                                 (ConversationState.setup
-                                    { DraftSetup.empty with
-                                        permissionMode = Some PermissionMode.Plan
+                                    { SessionSetup.empty with
+                                        permission_mode = Some PermissionMode.Plan
                                     })
 
                         Expect.equal

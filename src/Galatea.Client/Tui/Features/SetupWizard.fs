@@ -677,7 +677,7 @@ module SetupWizard =
         let live =
             form.models |> Option.bind (List.tryFind (fun model -> model.slug = slug))
 
-        AvailableModel.reasoning live kind endpoint slug
+        ModelReasoning.forModel live kind endpoint slug
 
     let reasoning data state form =
         modelReasoning form (resolvedModel data state form)
@@ -724,7 +724,7 @@ module SetupWizard =
             with
             | Some(slug, name) ->
                 let query =
-                    if AvailableModel.matches filter slug name then
+                    if ModelRegistry.matches filter slug name then
                         form.query
                     else
                         editor ""

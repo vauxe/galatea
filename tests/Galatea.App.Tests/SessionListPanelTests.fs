@@ -549,7 +549,7 @@ let private existingTests =
                                             "checkout",
                                             directory,
                                             "main",
-                                            SnapshotWorktreeState.Active,
+                                            WorktreeState.Active,
                                             Some preview,
                                             WorkspaceAccess.ReadWrite
                                         )
@@ -730,7 +730,7 @@ let private existingTests =
                             12
                             {
                                 title = String('<', 200)
-                                status = Galatea.Protocol.TodoStatus.Pending
+                                status = TodoStatus.Pending
                             }
 
                     let title = Some(String('<', 1_048_576))
@@ -1559,7 +1559,7 @@ let private panelInteractionTests =
                         state
                     |> fst
 
-                let state = update initial SnapshotWorktreeState.Sealed
+                let state = update initial WorktreeState.Sealed
                 let before, _ = frame 110 40 ignore state
                 Expect.stringContains before "Reclaim worktree…" "row action"
                 let confirming, effects = invoke "r" (main PanelKind.Hub) state
@@ -1595,7 +1595,7 @@ let private panelInteractionTests =
                         repo_root = "/repo"
                         path = "/tree"
                         base_commit = "base"
-                        state = SnapshotWorktreeState.Reclaimed
+                        state = WorktreeState.Reclaimed
                         status = WorktreeStatus.Reclaimed
                         ahead_commits = None
                         borrowers = 0
@@ -1631,7 +1631,7 @@ let private panelInteractionTests =
                     (panelKey HubModel.listKey focusedRefusal)
                     "refusal restores list focus"
 
-                let retryable = update refused SnapshotWorktreeState.ReclaimPending
+                let retryable = update refused WorktreeState.ReclaimPending
                 let retryScreen, _ = frame 110 40 ignore retryable
                 Expect.stringContains retryScreen "Reclaim worktree…" "pending reclaim offers retry"
                 let retry, _ = invoke "r" (main PanelKind.Hub) retryable
@@ -1661,7 +1661,7 @@ let private panelInteractionTests =
                     (panelKey HubModel.listKey focused)
                     "Hub list focus"
 
-                let refreshed = update completed SnapshotWorktreeState.Reclaimed
+                let refreshed = update completed WorktreeState.Reclaimed
                 let screen, _ = frame 110 40 ignore refreshed
                 Expect.stringContains screen "reclaimed" "updated row"
 
@@ -1679,7 +1679,7 @@ let private panelInteractionTests =
                         "wt",
                         dir,
                         "base",
-                        SnapshotWorktreeState.Sealed,
+                        WorktreeState.Sealed,
                         Some "edit",
                         WorkspaceAccess.ReadWrite
                     )
@@ -1725,7 +1725,7 @@ let private panelInteractionTests =
                         repo_root = dir
                         path = "/checkout"
                         base_commit = "base"
-                        state = SnapshotWorktreeState.Sealed
+                        state = WorktreeState.Sealed
                         status = WorktreeStatus.Dirty
                         ahead_commits = None
                         borrowers = 0

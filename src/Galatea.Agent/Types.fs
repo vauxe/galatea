@@ -26,35 +26,7 @@ type Source =
     | Task of TaskId
     | System of string
 
-[<RequireQualifiedAccess>]
-type TodoStatus =
-    | Pending
-    | InProgress
-    | Done
-    | Skipped
-    | Failed
-
-module TodoStatus =
-    let key =
-        function
-        | TodoStatus.Pending -> "pending"
-        | TodoStatus.InProgress -> "in_progress"
-        | TodoStatus.Done -> "done"
-        | TodoStatus.Skipped -> "skipped"
-        | TodoStatus.Failed -> "failed"
-
-    let internal parse =
-        function
-        | "pending" -> Some TodoStatus.Pending
-        | "in_progress" -> Some TodoStatus.InProgress
-        | "done" -> Some TodoStatus.Done
-        | "skipped" -> Some TodoStatus.Skipped
-        | "failed" -> Some TodoStatus.Failed
-        | _ -> None
-
-type TodoItem = { title: string; status: TodoStatus }
-
-module TodoItem =
+module internal TodoList =
     let confirmation (items: TodoItem list) =
         if items.IsEmpty then
             "Todo list cleared."
@@ -82,7 +54,7 @@ module internal Part =
         parts
         |> List.choose (function
             | Part.Text text -> Some text
-            | Part.TodoList items -> Some(TodoItem.confirmation items)
+            | Part.TodoList items -> Some(TodoList.confirmation items)
             | Part.Saved(_, preview) -> Some preview
             | Part.Image _
             | Part.Diff _ -> None)
@@ -294,14 +266,6 @@ type WorktreeRef =
         baseCommit: string
     }
 
-[<RequireQualifiedAccess>]
-type WorktreeState =
-    | Creating
-    | Active
-    | Sealed
-    | ReclaimPending
-    | Reclaimed
-
 type WorktreeSeal =
     {
         diffSummary: string option
@@ -434,8 +398,8 @@ module ExtraDir =
                 else
                     check (directory.path :: seen) remaining
 
-        if List.length extras > Galatea.ContentLimits.maxExtraDirs then
-            Error $"A Session can mount at most {Galatea.ContentLimits.maxExtraDirs} extra directories."
+        if List.length extras > Galatea.Core.ContentLimits.maxExtraDirs then
+            Error $"A Session can mount at most {Galatea.Core.ContentLimits.maxExtraDirs} extra directories."
         else
             check primary extras
 
@@ -707,27 +671,3 @@ module internal BuiltInTool =
     let automatic = set [ GroupPost; GroupRead; ToolSearch ]
 
     let rootOnly = Set.union delegation automatic |> Set.add Memory
-
-module internal TextBoundary =
-    /// A UTF-16 prefix never ends with an unmatched high surrogate, including at end of input.
-    let prefix limit (text: string) =
-        let mutable length = min limit text.Length
-
-        while length > 0 && Char.IsHighSurrogate text[length - 1] do
-            length <- length - 1
-
-        text.Substring(0, length)
-
-    let utf8PrefixLength limit (text: string) =
-        let mutable used = 0L
-        let mutable length = 0
-        let mutable runes = text.EnumerateRunes()
-
-        while used < limit && runes.MoveNext() do
-            let rune = runes.Current
-            used <- used + int64 rune.Utf8SequenceLength
-
-            if used <= limit then
-                length <- length + rune.Utf16SequenceLength
-
-        length

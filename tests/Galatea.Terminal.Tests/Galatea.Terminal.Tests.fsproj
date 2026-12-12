@@ -33,6 +33,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Galatea.Client/Galatea.Client.fsproj" />
     <ProjectReference Include="../../src/Galatea.Protocol/Galatea.Protocol.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Common/Galatea.Common.fsproj" />
   </ItemGroup>
 
 </Project>

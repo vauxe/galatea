@@ -100,8 +100,57 @@ let tests =
                     "permission modes are typed at the configuration boundary"
 
                 Expect.isError
-                    (JsonCodec.decodeText ProtocolCodecs.todoItemSnapshot """{"title":"Task","status":"unknown"}""")
+                    (JsonCodec.decodeText ProtocolCodecs.todoItem """{"title":"Task","status":"unknown"}""")
                     "todo state is typed at the reply boundary"
+
+            testCase "shared todo and worktree states retain their exact v8 JSON"
+            <| fun () ->
+                let todos = [ "pending"; "in_progress"; "done"; "skipped"; "failed" ]
+                let states = [ "creating"; "active"; "sealed"; "reclaim_pending"; "reclaimed" ]
+
+                for status, key in List.zip TodoStatus.values todos do
+                    let item = { title = "Task"; status = status }
+                    let wire = $$"""{"title":"Task","status":"{{key}}"}"""
+                    Expect.equal (TodoStatus.tryOfKey key) (Some status) key
+                    Expect.equal (JsonCodec.encodeToString ProtocolCodecs.todoItem item) wire key
+                    Expect.equal (JsonCodec.decodeText ProtocolCodecs.todoItem wire) (Ok item) key
+
+                for state, key in List.zip WorktreeState.values states do
+                    let wire = "\"" + key + "\""
+                    Expect.equal (WorktreeState.tryOfKey key) (Some state) key
+                    Expect.equal (JsonCodec.encodeToString ProtocolCodecs.worktreeState state) wire key
+                    Expect.equal (JsonCodec.decodeText ProtocolCodecs.worktreeState wire) (Ok state) key
+
+                Expect.isNone (WorktreeState.tryOfKey "unknown") "invalid stored state"
+                Expect.isNone (TodoStatus.tryOfKey "InProgress") "the store's JSON tag is not a wire key"
+
+            testCase "replacing a binding preserves every creation-only field"
+            <| fun () ->
+                let creation =
+                    { SessionSetup.empty with
+                        title = Some "Review"
+                        instructions = Some "Check changes"
+                        profile = Some "reviewer"
+                        raw_prompt = Some false
+                        max_budget = Some 100L
+                        worktree = Some true
+                    }
+
+                let binding =
+                    {
+                        provider = Some "mock"
+                        model = Some "chosen"
+                        reasoning_effort = Change.Clear
+                        workdir = Some(AbsolutePath.create (Path.GetTempPath()))
+                        tools = Some []
+                        permission_mode = Some PermissionMode.Plan
+                        escalation = Some EscalationPolicy.Deny
+                        extra_dirs = Some extraDirectories
+                    }
+
+                let setup = SessionSetup.withBinding binding creation
+                Expect.equal (SessionSetup.toBinding setup) binding "all eight binding fields"
+                Expect.equal (SessionSetup.withBinding BindingRequest.empty setup) creation "clearing a binding"
 
             testCase "HTTP MCP settings round-trip all header sources"
             <| fun () ->

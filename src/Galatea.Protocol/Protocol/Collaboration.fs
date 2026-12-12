@@ -307,7 +307,7 @@ type GroupReply =
     | Subscribed of snapshot: GroupSnapshot option
 
 module internal GroupLimits =
-    let maximumContentBytes = int64 Galatea.ContentLimits.maximumGroupContentBytes
+    let maximumContentBytes = int64 Galatea.Core.ContentLimits.maximumGroupContentBytes
     let historyPageSize = 8
 
 module GroupRequest =
@@ -436,7 +436,7 @@ type WorktreeSnapshot =
         repo_root: string
         path: string
         base_commit: string
-        state: SnapshotWorktreeState
+        state: WorktreeState
         status: WorktreeStatus
         ahead_commits: int option
         borrowers: int

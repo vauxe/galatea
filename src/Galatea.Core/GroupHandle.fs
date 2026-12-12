@@ -1,9 +1,9 @@
-namespace Galatea
+namespace Galatea.Core
 
 open System
 open System.Buffers
 
-module internal GroupHandle =
+module GroupHandle =
     let private characters =
         SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".AsSpan())
 

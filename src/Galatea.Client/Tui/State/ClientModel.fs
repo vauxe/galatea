@@ -633,51 +633,24 @@ type CapabilityView =
         notice: string option
     }
 
-type DraftSetup =
+type DraftProfileDefaults =
     {
-        title: string option
-        worktree: bool option
-        extraDirs: ExtraDir list option
-        profile: string option
-        profilePermissionMode: PermissionMode option
-        profileEscalation: EscalationPolicy option
-        rawPrompt: bool option
-        instructions: string option
-        tools: string list option
         permissionMode: PermissionMode option
         escalation: EscalationPolicy option
     }
 
-module DraftSetup =
+module DraftProfileDefaults =
     let empty =
         {
-            title = None
-            worktree = None
-            extraDirs = None
-            profile = None
-            profilePermissionMode = None
-            profileEscalation = None
-            rawPrompt = None
-            instructions = None
-            tools = None
             permissionMode = None
             escalation = None
-        }
-
-    let withProfile name mode policy (setup: DraftSetup) =
-        { setup with
-            profile = name
-            profilePermissionMode = mode
-            profileEscalation = policy
         }
 
 type DraftConversation =
     {
         workdir: string
-        setup: DraftSetup
-        provider: string option
-        model: string option
-        effort: Change<string>
+        setup: SessionSetup
+        profileDefaults: DraftProfileDefaults
     }
 
 [<RequireQualifiedAccess>]
@@ -880,7 +853,12 @@ type ConversationState =
     member this.setup =
         match this.binding with
         | Conversation.Draft draft -> draft.setup
-        | Conversation.Bound _ -> DraftSetup.empty
+        | Conversation.Bound _ -> SessionSetup.empty
+
+    member this.profileDefaults =
+        match this.binding with
+        | Conversation.Draft draft -> draft.profileDefaults
+        | Conversation.Bound _ -> DraftProfileDefaults.empty
 
     member this.Workdir(sessions: SessionIndex) =
         match this.binding with
@@ -899,23 +877,50 @@ module ConversationState =
     let editDraft change (view: ConversationState) =
         match view.binding with
         | Conversation.Draft draft ->
-            { view with
-                binding = Conversation.Draft(change draft)
-            }
-        | Conversation.Bound _ -> view
+            let updated = change draft
 
-    let setup value (view: ConversationState) =
-        match view.binding with
-        | Conversation.Draft draft ->
             { view with
                 capabilities =
-                    if draft.setup.profile = value.profile then
+                    if draft.setup.profile = updated.setup.profile then
                         view.capabilities
                     else
                         None
-                binding = Conversation.Draft { draft with setup = value }
+                binding = Conversation.Draft updated
             }
         | Conversation.Bound _ -> view
+
+    let setup (value: SessionSetup) (view: ConversationState) : ConversationState =
+        let normalized = { value with workdir = None }
+
+        editDraft
+            (fun draft ->
+                { draft with
+                    setup = normalized
+                    profileDefaults =
+                        if draft.setup.profile = normalized.profile then
+                            draft.profileDefaults
+                        else
+                            DraftProfileDefaults.empty
+                })
+            view
+
+    let withProfile
+        (name: string option)
+        (mode: PermissionMode option)
+        (policy: EscalationPolicy option)
+        (view: ConversationState)
+        : ConversationState =
+        editDraft
+            (fun draft ->
+                { draft with
+                    setup.profile = name
+                    profileDefaults =
+                        {
+                            permissionMode = mode
+                            escalation = policy
+                        }
+                })
+            view
 
     let bind session (view: ConversationState) =
         if view.session = Some session then

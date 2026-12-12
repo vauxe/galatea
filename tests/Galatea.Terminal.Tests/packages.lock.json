@@ -20,11 +20,20 @@
       "galatea.client": {
         "type": "Project",
         "dependencies": {
+          "Galatea.Common": "[1.0.0, )",
           "Galatea.Protocol": "[1.0.0, )",
           "Markdig": "[1.5.0, )",
           "RecursiveAI.OneImage": "[1.11.3, )",
           "StbImageSharp": "[2.30.16, )",
           "Wcwidth": "[4.0.1, )"
+        }
+      },
+      "galatea.common": {
+        "type": "Project",
+        "dependencies": {
+          "FSharp.Core": "[11.0.101, )",
+          "Galatea.Core": "[1.0.0, )",
+          "Galatea.Protocol": "[1.0.0, )"
         }
       },
       "galatea.core": {

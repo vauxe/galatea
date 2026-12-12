@@ -1,4 +1,4 @@
-namespace Galatea.Agent
+namespace Galatea.Core
 
 open System
 open System.Collections.Generic
@@ -384,10 +384,10 @@ module JsonSchema =
     let private withSchema text apply =
         withJson "Schema" 65_536 4_096 text apply
 
-    let validateSchema text =
+    let validateSchema (text: string) : Result<unit, string> =
         withSchema text compile |> Result.map ignore
 
-    let validateOutput schema text =
+    let validateOutput (schema: string) (text: string) : Result<JsonElement, string> =
         withSchema schema (fun root ->
             compile root
             |> Result.bind (fun run ->

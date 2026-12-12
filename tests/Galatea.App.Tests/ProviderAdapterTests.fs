@@ -2897,7 +2897,7 @@ let private httpTests =
                         let path = Path.Combine(directory, "account.json")
                         let marker = path + ".refreshing"
 
-                        let registration: ChatGptOAuth.Registration =
+                        let registration: ChatGptOAuth.ChatGptRegistration =
                             {
                                 clientId = "oaiapp_fixture"
                                 subject = "fixture-user"
@@ -2957,7 +2957,7 @@ let private httpTests =
 
                         Expect.isNone
                             ((ChatGptCredentials.tryRead path |> Result.defaultWith (_.message >> failtest))
-                             |> Option.bind (fun (saved: ChatGptOAuth.Registration) -> saved.tokens))
+                             |> Option.bind (fun (saved: ChatGptOAuth.ChatGptRegistration) -> saved.tokens))
                             "revoked tokens are cleared"
 
                         ChatGptCredentials.write path registration
@@ -3074,7 +3074,7 @@ let private credentialRegressionTests =
 
                                 let deadline = if cancel then token else CancellationToken(true)
 
-                                Task.FromCanceled<Result<ChatGptOAuth.Registration, ProviderError>>(deadline)
+                                Task.FromCanceled<Result<ChatGptOAuth.ChatGptRegistration, string>>(deadline)
 
                             let! result =
                                 SetupCommand.loginWith
@@ -6578,7 +6578,7 @@ let private modelReasoningTests =
 
                     let resolve kind i =
                         let m = models[i]
-                        AvailableModel.reasoning (Some m) kind (Some "https://gateway.test/api/v1") m.slug
+                        ModelReasoning.forModel (Some m) kind (Some "https://gateway.test/api/v1") m.slug
 
                     Expect.equal
                         (resolve ProviderKind.OpenAi 4)

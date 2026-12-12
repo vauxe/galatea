@@ -107,10 +107,10 @@ module internal ConfigDetailActions =
                 closeAfter next effects
         | SettingsDetail.Instructions, _ ->
             submitSetup
-                (fun setup ->
-                    { setup with
-                        instructions = read ConfigFieldId.Instructions |> DetailForms.optional
-                    })
+                (ConversationState.editDraft (fun draft ->
+                    { draft with
+                        setup.instructions = read ConfigFieldId.Instructions |> DetailForms.optional
+                    }))
                 state
         | _, Some settings ->
             match ConfigForms.sections detail settings.config read with
@@ -224,7 +224,7 @@ module internal ConfigDetailActions =
             && (conversation state).session.IsNone
             ->
             match name with
-            | None -> submitSetup (DraftSetup.withProfile None None None) state
+            | None -> submitSetup (ConversationState.withProfile None None None) state
             | Some name when List.contains name names -> requestProfile RequestContext.SelectProfile name state
             | Some _ -> state, []
         | _, _, _ when (PanelRouter.activeRequest state panel).IsSome -> state, []

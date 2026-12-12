@@ -551,7 +551,7 @@ let private unitTests =
                                 "closed",
                                 "/repo",
                                 "base",
-                                SnapshotWorktreeState.Active,
+                                WorktreeState.Active,
                                 None,
                                 WorkspaceAccess.ReadWrite
                             )

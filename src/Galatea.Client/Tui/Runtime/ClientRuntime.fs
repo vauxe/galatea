@@ -138,17 +138,7 @@ module internal ClientRuntime =
 
             match loadInitialSession, initialSetup with
             | true, _ -> ClientConversations.change selector (ConversationState.bind selector) initial
-            | false, Some setup ->
-                let draft =
-                    { DraftSetup.empty with
-                        title = setup.title
-                        worktree = setup.worktree
-                        extraDirs = setup.extra_dirs
-                        permissionMode = setup.permission_mode
-                        escalation = setup.escalation
-                    }
-
-                ClientConversations.change selector (ConversationState.setup draft) initial
+            | false, Some setup -> ClientConversations.change selector (ConversationState.setup setup) initial
             | false, None -> initial
 
         let mutable directorInput =

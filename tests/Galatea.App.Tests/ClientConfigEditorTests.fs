@@ -50,10 +50,10 @@ let private sessionAndDraft model effort =
         config ()
         |> ClientConversations.change "draft" (fun view ->
             view
-            |> ConversationState.editDraft (fun draft -> { draft with model = Some model })
+            |> ConversationState.editDraft (fun draft -> { draft with setup.model = Some model })
             |> ConversationState.editDraft (fun draft ->
                 { draft with
-                    effort = Change.Set effort
+                    setup.reasoning_effort = Change.Set effort
                 }))
 
     [ session; draft ]
@@ -81,7 +81,8 @@ let private expectEffortSave model expected initial updated effects =
             let view = ClientState.conversation updated
 
             match view.binding with
-            | Conversation.Draft draft -> Expect.equal draft.effort (Change.replace expected) "draft effort patch"
+            | Conversation.Draft draft ->
+                Expect.equal draft.setup.reasoning_effort (Change.replace expected) "draft effort patch"
             | Conversation.Bound _ -> failtest "Expected a draft"
 
             let _, _, effort = ClientState.conversationBinding updated view
@@ -167,7 +168,7 @@ let private formTests =
                     |> QueryResponseFixtures.configured { settings with saved = saved }
                     |> ClientConversations.change
                         "draft"
-                        (ConversationState.editDraft (fun draft -> { draft with model = Some model }))
+                        (ConversationState.editDraft (fun draft -> { draft with setup.model = Some model }))
 
                 let choices = SettingsActions.settingChoices field
 
@@ -279,7 +280,7 @@ let private formTests =
                         "draft"
                         (ConversationState.editDraft (fun draft ->
                             { draft with
-                                effort = Change.Set "ultra"
+                                setup.reasoning_effort = Change.Set "ultra"
                             }))
 
                 let picker, _ = SettingsActions.openSettingChoice field configured
@@ -320,7 +321,10 @@ let private formTests =
                     let defaultEffort =
                         ClientConversations.change
                             "draft"
-                            (ConversationState.editDraft (fun draft -> { draft with effort = Change.Keep }))
+                            (ConversationState.editDraft (fun draft ->
+                                { draft with
+                                    setup.reasoning_effort = Change.Keep
+                                }))
                             status
 
                     expectRow defaultEffort "Reasoning effort" "low"

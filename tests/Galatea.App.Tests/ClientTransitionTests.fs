@@ -258,7 +258,7 @@ let private existingTests =
                             "the footer reports the path and access"
 
                         Expect.equal
-                            (ClientState.conversation updated).setup.extraDirs
+                            (ClientState.conversation updated).setup.extra_dirs
                             (Some [ expected ])
                             "setup keeps the directory"
 
@@ -278,7 +278,7 @@ let private existingTests =
                             )
 
                         Expect.equal
-                            (ClientState.conversation deduped).setup.extraDirs
+                            (ClientState.conversation deduped).setup.extra_dirs
                             (Some [ expected ])
                             "adding the same path preserves the first access"
 
@@ -372,7 +372,7 @@ let private existingTests =
                         (ActiveSurface.Session "elsewhere")
                         "directory resolution leaves the new draft selected"
 
-                    Expect.isNone (ClientState.conversation next).setup.extraDirs "the selected draft stays unchanged"
+                    Expect.isNone (ClientState.conversation next).setup.extra_dirs "the selected draft stays unchanged"
 
                 testCase "add-dir releases resolution when bound details are missing"
                 <| fun () ->
@@ -610,7 +610,7 @@ let private existingTests =
                     Expect.isEmpty effects "a draft update needs no host request"
 
                     Expect.equal
-                        (ClientState.conversation updated).setup.extraDirs
+                        (ClientState.conversation updated).setup.extra_dirs
                         (Some [ directory ])
                         "the draft retains its directory for the first message"
 
@@ -629,7 +629,7 @@ let private existingTests =
                                     "reviewed-tree",
                                     absolutePath "/repo",
                                     "base",
-                                    SnapshotWorktreeState.Sealed,
+                                    WorktreeState.Sealed,
                                     None,
                                     WorkspaceAccess.ReadOnly
                                 )
@@ -693,8 +693,8 @@ let private existingTests =
                         ClientConversations.change
                             "main"
                             (ConversationState.setup
-                                { DraftSetup.empty with
-                                    extraDirs = Some existing
+                                { SessionSetup.empty with
+                                    extra_dirs = Some existing
                                 })
                             initial
 
@@ -713,7 +713,7 @@ let private existingTests =
                         Expect.stringContains refused.notice.Value error "the invalid directory is reported"
 
                         Expect.equal
-                            (ClientState.conversation refused).setup.extraDirs
+                            (ClientState.conversation refused).setup.extra_dirs
                             (Some existing)
                             "refusal preserves the draft list"
 
@@ -1289,12 +1289,12 @@ let private existingTests =
                                 access
                             )
 
-                        let activeWorktree = worktree checkout SnapshotWorktreeState.Active
+                        let activeWorktree = worktree checkout WorktreeState.Active
 
                         let reclaimedWorktree =
                             worktree
                                 (Path.Combine(directory, "reclaimed"))
-                                SnapshotWorktreeState.Reclaimed
+                                WorktreeState.Reclaimed
                                 WorkspaceAccess.ReadWrite
 
                         let bound workspace =
@@ -1347,7 +1347,7 @@ let private existingTests =
                             ClientConversations.change
                                 draft.selected
                                 (ConversationState.setup
-                                    { DraftSetup.empty with
+                                    { SessionSetup.empty with
                                         worktree = Some true
                                     })
                                 draft
@@ -1531,6 +1531,62 @@ let private existingTests =
                         (Some "Reloaded MCP servers and Skills.")
                         "reload confirms success"
 
+                testCase "a draft sends its setup with the current directory and keeps profile defaults local"
+                <| fun () ->
+                    let editor = TextEditor("check the setup")
+                    let directory = absolutePath "/project"
+
+                    let setup =
+                        { SessionSetup.empty with
+                            workdir = Some(AbsolutePath.create (absolutePath "/original"))
+                            provider = Some "mock"
+                            model = Some "custom"
+                            reasoning_effort = Change.Clear
+                            max_budget = Some 900L
+                            title = Some "Draft"
+                            tools = Some []
+                        }
+
+                    let initial =
+                        mainState ()
+                        |> withEditor (EditorKey.Message "main") editor
+                        |> ClientConversations.change "main" (ConversationState.setup setup)
+                        |> ClientConversations.change
+                            "main"
+                            (ConversationState.withProfile
+                                (Some "review")
+                                (Some PermissionMode.Plan)
+                                (Some EscalationPolicy.Deny))
+
+                    Expect.equal (ClientState.permissionMode None initial) PermissionMode.Plan "inherited mode"
+                    Expect.equal (ClientState.escalation None initial) EscalationPolicy.Deny "inherited escalation"
+
+                    let _, effects = submitMain "send" editor initial
+
+                    let expected =
+                        { setup with
+                            workdir = Some(AbsolutePath.create directory)
+                            profile = Some "review"
+                        }
+
+                    Expect.equal
+                        (message effects).target
+                        (MessageTarget.Selector("main", expected))
+                        "only explicit settings are sent"
+
+                    let cleared =
+                        ClientConversations.change "main" (ConversationState.withProfile None None None) initial
+
+                    Expect.equal
+                        (ClientState.conversation cleared).profileDefaults
+                        DraftProfileDefaults.empty
+                        "profile cleared"
+
+                    Expect.equal
+                        (ClientState.conversation cleared).setup
+                        { setup with workdir = None }
+                        "other selections survive and draft setup keeps workdir normalized"
+
                 testCase "draft Plan survives message acceptance until the Session binding arrives"
                 <| fun () ->
                     let editor = TextEditor("draft kept while changing mode")
@@ -1586,7 +1642,7 @@ let private existingTests =
                         "the actual binding takes over"
 
                     Expect.isNone
-                        (ClientState.conversation observed).setup.permissionMode
+                        (ClientState.conversation observed).setup.permission_mode
                         "the draft binding is retired"
 
                 testCase "rewind preparation restores complete input only after acceptance and keeps newer drafts"
@@ -3531,7 +3587,7 @@ let private existingTests =
                                 "tree",
                                 "/repo",
                                 "base",
-                                SnapshotWorktreeState.Sealed,
+                                WorktreeState.Sealed,
                                 None,
                                 WorkspaceAccess.ReadWrite
                             )

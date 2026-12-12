@@ -16,7 +16,7 @@ let handleName =
     J.string
     |> J.refineWith J.patternMismatch (fun value ->
         System.ArgumentNullException.ThrowIfNull(value, "input")
-        Galatea.GroupHandle.isValid value)
+        Galatea.Core.GroupHandle.isValid value)
 
 let nonnegative = J.int64Range 0L System.Int64.MaxValue
 
@@ -316,10 +316,10 @@ permission_mode permissionMode; escalation escalationPolicy
 #record questionSnapshot : QuestionSnapshot
 id J.string; kind questionKind; text J.string; options (J.list J.string)
 #enum todoStatus : TodoStatus values
-#record todoItemSnapshot : TodoItemSnapshot
+#record todoItem : TodoItem
 title J.string; status todoStatus
 
-#enum snapshotWorktreeState : SnapshotWorktreeState Creating Active Sealed ReclaimPending Reclaimed
+#enum worktreeState : WorktreeState values
 #union workspaceSnapshot : WorkspaceSnapshot kind
 None none
 Dir dir | path J.string; access workspaceAccess
@@ -328,14 +328,14 @@ Worktree worktree
     worktree_id J.string
     repo_root J.string
     base_commit J.string
-    state snapshotWorktreeState
+    state worktreeState
     ?diff_summary J.string
     access workspaceAccess
 
 #record sessionDetail : SessionDetail
 instance J.string; revision nonnegative; session J.string; ?group_id J.string; selector J.string; ?title J.string
 preview J.string; ?parent J.string; root J.string; ?profile J.string; workspace workspaceSnapshot; ?head J.string
-state sessionRunState; stepping J.bool; ?question questionSnapshot; ?todos (J.list todoItemSnapshot)
+state sessionRunState; stepping J.bool; ?question questionSnapshot; ?todos (J.list todoItem)
 binding bindingSnapshot; ?budget_limit J.int64; tokens_charged J.int64; context contextSnapshot; ?extra_dirs![] extraDirs
 #record sessionSummary : SessionSummary
 session J.string; ?group_id J.string; selector J.string; ?title displayText; preview displayText
@@ -551,7 +551,7 @@ Subscribed subscribed | ?snapshot groupSnapshot
 #enum worktreeStatus : WorktreeStatus Creating Active Clean Merged Dirty Unmerged Missing Reclaimed Foreign
 #record worktreeSnapshot : WorktreeSnapshot
 id J.string; ?owner_session J.string; ?owner_title J.string; repo_root J.string; path J.string
-base_commit J.string; state snapshotWorktreeState; status worktreeStatus; ?ahead_commits J.int; borrowers J.int
+base_commit J.string; state worktreeState; status worktreeStatus; ?ahead_commits J.int; borrowers J.int
 ?diff_summary J.string; created_at J.int64; updated_at J.int64
 #union worktreeRequest : WorktreeRequest kind
 List list | ?cursor identity

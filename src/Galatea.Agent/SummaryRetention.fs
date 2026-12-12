@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open Galatea.Core
 open System.Collections.Generic
 open System.Threading
 
@@ -8,7 +9,7 @@ module internal SummaryRetention =
         parts
         |> List.choose (function
             | Part.Text text -> Some text
-            | Part.TodoList items -> Some(TodoItem.confirmation items)
+            | Part.TodoList items -> Some(TodoList.confirmation items)
             | Part.Image(FileRef path, media) -> Some $"[Image %s{media}: %s{path}]"
             | Part.Saved(FileRef path, preview) -> Some $"[Saved text: %s{path}] %s{preview}"
             | Part.Diff _ -> None)
@@ -75,9 +76,7 @@ module internal SummaryRetention =
             | None -> ""
             | Some items ->
                 let json =
-                    JsonOutput.items
-                        (fun (item: TodoItem) -> JsonOutput.todoItem item.title (TodoStatus.key item.status))
-                        items
+                    JsonOutput.items (fun (item: TodoItem) -> JsonOutput.todoItem item.title item.status.key) items
                     |> JsonOutput.render
 
                 "\n\nCurrent todo list:\n" + json

@@ -1,5 +1,6 @@
 namespace Galatea.App.Providers
 
+open Galatea.Core
 open System
 open System.Net.Http
 open System.Text.Json

@@ -762,7 +762,7 @@ type internal AgentService
                         repo_root = wt.repoRoot
                         path = wt.path
                         base_commit = wt.baseCommit
-                        state = BackendProjection.worktreeState wt.state
+                        state = wt.state
                         status = status
                         ahead_commits = ahead
                         borrowers = store.OpenWorktreeBorrowerCount wt.id
@@ -1234,12 +1234,12 @@ type internal AgentService
     member this.ContinueDetail(workdir, cancellation) =
         result {
             let! id =
-                store.LatestStandaloneRoot(SessionDetail.matchesContinuationDirectory workdir, cancellation)
+                store.LatestStandaloneRoot(SessionContinuation.matchesContinuationDirectory workdir, cancellation)
                 |> ofOption ("No open Session in " + workdir + " to continue.")
 
             return!
                 this.ReadDetail(id, liveInstructions = false)
-                |> SessionDetail.verifyContinuation workdir
+                |> SessionContinuation.verifyContinuation workdir
         }
 
     /// Page size is a host-side bound. Tests lower it to exercise continuation.

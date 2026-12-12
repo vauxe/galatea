@@ -587,7 +587,7 @@ module internal HostTools =
 
                                             track judged
 
-                                            TaskSignal.observeFault judged
+                                            Galatea.Sync.observeFault judged
 
                                             return! judged.WaitAsync token
                                     with :? OperationCanceledException when token.IsCancellationRequested ->

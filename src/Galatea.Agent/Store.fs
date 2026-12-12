@@ -1053,7 +1053,7 @@ type Store
                 let taskOutcome =
                     match outcome with
                     | Outcome.Returned [ Part.TodoList items ] ->
-                        Outcome.Returned [ Part.Text(TodoItem.confirmation items) ]
+                        Outcome.Returned [ Part.Text(TodoList.confirmation items) ]
                     | _ -> outcome
 
                 setTaskState transaction id (TaskState.Done taskOutcome) now

@@ -21,6 +21,10 @@ type internal ImageInput =
     | TextOnly
 
 module internal ModelRegistry =
+    let matches (query: string) (slug: string) (name: string) =
+        slug.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || name.Contains(query, StringComparison.OrdinalIgnoreCase)
+
     type private Family =
         | OpenAi
         | Claude

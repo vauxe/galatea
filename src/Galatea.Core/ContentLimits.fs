@@ -1,6 +1,6 @@
-namespace Galatea
+namespace Galatea.Core
 
-module internal ContentLimits =
+module ContentLimits =
     let maximumGroupContentBytes = 16_384
     let inlineChars = 30_000
     let maxExtraDirs = 16

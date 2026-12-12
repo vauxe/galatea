@@ -166,7 +166,7 @@ module internal AvailableModels =
         ]
 
     let matching query =
-        List.filter (fun (slug, name) -> AvailableModel.matches query slug name)
+        List.filter (fun (slug, name) -> ModelRegistry.matches query slug name)
 
     let finish previous =
         function
