@@ -259,17 +259,16 @@ let tests =
                                 running = 1)
                             "the background task owns the execution slot"
 
-                    let calls = [ for i in 0..7 -> call (string i) read.spec.name (string i) ]
+                    let calls = [ for i in 0..30 -> call (string i) read.spec.name (string i) ]
                     f.model.Reply(fun _ -> turn "" calls)
                     f.model.Reply(fun _ -> turn "queued" [])
                     let start = Stopwatch.GetTimestamp()
                     send f reader.id "read"
                     let! idle = whenStepsIdle f.host f.store within
-                    let elapsed = Stopwatch.GetElapsedTime start
                     Expect.isTrue idle "the batch returned while the holder kept its slot"
 
                     let times = admissions.ToArray()
-                    Expect.hasLength times calls.Length "every leaf was admitted"
+                    Expect.hasLength times calls.Length "every proposal was considered"
                     let tolerance = TimeSpan.FromMilliseconds 10.
 
                     Expect.isGreaterThanOrEqual
@@ -292,22 +291,119 @@ let tests =
 
                     let expected =
                         calls
-                        |> List.map (fun c ->
+                        |> List.mapi (fun i c ->
                             let record = queued[c.id]
 
-                            Expect.equal
-                                record.state
-                                (TaskState.Active ActiveTaskState.Pending)
-                                "the slot is still occupied"
+                            match record.state with
+                            | TaskState.Active ActiveTaskState.Pending when i < 3 ->
+                                c.id, TaskReply.Started(record.id, record.output)
+                            | TaskState.Done(Outcome.Denied reason as refusal) when i >= 3 ->
+                                Expect.stringContains reason "capacity" "overload refusal"
+                                c.id, TaskReply.Finished refusal
+                            | state -> failtestf "unexpected admission for call %d: %O" i state)
 
-                            c.id, TaskReply.Started(record.id, record.output))
+                    Expect.equal results expected "handles and refusals follow submission order"
 
-                    Expect.equal results expected "each call returns its own handle in submission order"
-
+                    // The fourth admission follows the last inline wait. Exclude persistence of 28 refusals.
                     Expect.isLessThan
-                        elapsed
+                        (Stopwatch.GetElapsedTime(times[0], times[3]))
                         (longWait + TimeSpan.FromMilliseconds 400.)
-                        "the batch returns within one long inline wait plus scheduling tolerance"
+                        "all three inline waits share one deadline window"
+                }
+
+            testCaseTask "a queued edit cannot start after stop or revocation"
+            <| fun () ->
+                task {
+                    for revoke in [ false; true ] do
+                        let mutable called = false
+
+                        let patch =
+                            tool "apply_patch" ToolEffect.IsolatedWrite TimeSpan.Zero (fun _ _ ->
+                                called <- true
+                                returned "unexpected")
+
+                        let mutable revoked = false
+                        let deny = Rule.parse patch.spec.name |> Result.defaultWith failtest
+
+                        use f =
+                            fixture (fun c ->
+                                { c with
+                                    maxTasks = 1
+                                    editRevision = fun _ -> Ok EditRevision.Missing
+                                    rules =
+                                        fun () ->
+                                            let rules = c.rules ()
+                                            if revoked then { rules with deny = [ deny ] } else rules
+                                    toolSnapshot =
+                                        fun () ->
+                                            let snapshot = c.toolSnapshot ()
+
+                                            { snapshot with
+                                                adapters = patch :: snapshot.adapters
+                                            }
+                                })
+
+                        let holder = createdIn f askSettings
+
+                        let editor =
+                            createdIn
+                                f
+                                { askSettings with
+                                    tools = Set.ofList [ patch.spec.name; "probe" ]
+                                }
+
+                        f.model.Reply(fun _ -> turn "" [ call "hold" "slow" "{}" ])
+                        f.model.Reply(fun _ -> turn "holding" [])
+                        send f holder.id "hold"
+                        let! idle = whenStepsIdle f.host f.store within
+                        Expect.isTrue idle "the holder detached"
+
+                        f.model.Reply(fun _ -> turn "" [ call "edit" patch.spec.name "{}"; call "test" "probe" "{}" ])
+                        f.model.Reply(fun _ -> turn "done" [])
+                        f.model.Reply(fun _ -> turn "done" [])
+                        send f editor.id "change"
+
+                        do!
+                            eventually
+                                (fun () ->
+                                    let _, running, queued, _ = f.host.RuntimeMetrics()
+                                    running = 1 && queued = 1)
+                                "patch awaits a grant"
+
+                        let row = f.store.Tasks editor.id |> List.exactlyOne
+
+                        if revoke then
+                            revoked <- true
+                        else
+                            f.host.Interrupt editor.id
+
+                            do!
+                                eventually
+                                    (fun () -> (f.store.Task row.id).Value.state = TaskState.Done Outcome.Cancelled)
+                                    "stop settles before capacity returns"
+
+                        f.release.SetResult()
+                        do! settle f
+                        let record = f.store.Tasks editor.id |> List.exactlyOne
+
+                        match revoke, record.state with
+                        | true, TaskState.Done(Outcome.Denied reason) ->
+                            Expect.stringContains reason "authority" "rules rechecked"
+                        | false, TaskState.Done Outcome.Cancelled -> ()
+                        | _, state -> failtestf "unexpected edit state %O" state
+
+                        Expect.isNone record.startedAt "no grant"
+                        Expect.isFalse called "adapter never entered"
+                        Expect.isEmpty (f.store.PendingEdits()) "no outstanding edit"
+
+                        Expect.isTrue
+                            (hasResult
+                                "test"
+                                (function
+                                | TaskReply.Finished _ -> true
+                                | _ -> false)
+                                (f.Bodies editor.id))
+                            "later call paired without running"
                 }
 
             testCaseTask "interrupt skips later batches and pairs every call"

@@ -23,6 +23,7 @@
     <Compile Include="StoreSchema.fs" />
     <Compile Include="HistoryQuery.fs" />
     <Compile Include="StoreSql.fs" />
+    <Compile Include="StoreRuns.fs" />
     <Compile Include="StoreSessions.fs" />
     <Compile Include="StoreMessages.fs" />
     <Compile Include="StoreTasks.fs" />

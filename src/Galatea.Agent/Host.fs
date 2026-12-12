@@ -51,7 +51,6 @@ type Host
                 closeChild = this.CloseChild
                 applyWorktree = this.ApplyWorktree
                 prepareStopTask = fun task -> this.PrepareStopTask task true
-                announcePost = this.AnnouncePost
             }
 
     let now () = config.clock ()
@@ -120,6 +119,11 @@ type Host
         | None -> Error "The Session does not exist."
         | Some current when current.closed -> Error "The Session is closed."
         | Some current -> Ok current
+
+    let requireRunnable id =
+        match store.ExecutionBlocker id with
+        | Some reason -> Error reason
+        | None -> requireOpen id
 
     let privateSession id =
         if (store.GroupOf id).IsSome then
@@ -230,36 +234,55 @@ type Host
             publish (Event.GroupMessage message)
             publish (Event.GroupMessage notice)
             publish (Event.GroupUpdated(message.groupId, []))
-        | GroupPostChange.Posted ->
+        | GroupPostChange.Posted targets ->
             try
                 publish (Event.GroupMessage message)
                 publish (Event.GroupUpdated(message.groupId, []))
             finally
-                runtime.Run this.WakeReady
+                runtime.Run(fun () ->
+                    for id in targets do
+                        if not (runtime.HasSuspendedTurn id) then
+                            this.Wake id)
 
         message
 
-    /// Queues input and wakes the Session. Input waits for a boundary, so call pairing stays intact.
-    member private this.Deliver id body =
+    // Timer, stop and worker completion all pass through the same gate. Publish only after commit.
+    member private this.SettleWorker (record: TaskRecord) outcome facts notify =
         runtime.Run(fun () ->
-            if store.IsOpen id then
-                store.Queue(id, body, now ()) |> Result.defaultWith invalidOp |> ignore
-                this.Wake id)
+            let waiting = runtime.WaitingInline record.id
 
-    member private this.ReportTask (task: TaskRecord) outcome =
-        runtime.Run(fun () ->
-            if store.IsOpenOnBranch(task.session, task.turn) then
-                this.Deliver task.session (MessageBody.Input(Source.Task task.id, Loop.describeOutcome task outcome)))
+            let report =
+                if notify && not waiting then
+                    Some(Loop.describeOutcome record outcome)
+                else
+                    None
+
+            let prior, queued = store.SettleWorker(record, outcome, facts, report, now ())
+
+            if waiting then
+                runtime.FinishTask(record.id, defaultArg prior outcome) |> ignore
+
+            if queued then
+                this.Wake record.session
+
+            prior)
 
     member private this.PrepareStop (task: TaskRecord) notify =
         let noChange () = Task.CompletedTask
 
         match task.state, taskRunner.IsActive task.id with
         | TaskState.Done _, _ -> noChange
+        | TaskState.Active(ActiveTaskState.Pending | ActiveTaskState.Approved), true ->
+            // Serialize prevention with the durable grant, before signalling the worker.
+            this.SettleWorker task Outcome.Cancelled None notify |> ignore
+
+            fun () ->
+                publishTask task.id
+                taskRunner.Cancel task.id
         | _, true -> fun () -> taskRunner.Cancel task.id
         | ((TaskState.Active ActiveTaskState.Pending) | (TaskState.Active ActiveTaskState.Approved) | (TaskState.Active(ActiveTaskState.WaitingForPermission _)) | (TaskState.Active ActiveTaskState.WaitingForAnswer)),
           _ ->
-            store.SetTaskState(task.id, TaskState.Done Outcome.Cancelled, now ()) |> ignore
+            this.SettleWorker task Outcome.Cancelled None notify |> ignore
 
             fun () ->
                 publishTask task.id
@@ -270,8 +293,7 @@ type Host
                         || task.state = (TaskState.Active ActiveTaskState.Approved))
                 then
                     this.Wake task.session
-                elif notify && task.name <> BuiltInTool.Todo then
-                    this.ReportTask task Outcome.Cancelled
+
 
                 Task.CompletedTask
         | (TaskState.Active ActiveTaskState.Running), _ -> noChange
@@ -361,75 +383,94 @@ type Host
                         | _ -> ()
 
                     runtime.AbandonInlineWait record.id
-
-                    None
                 | Some outcome ->
                     if canRun () then
                         runtime.RecordToolOutcome(current.id, outcome)
 
                     if delivery = TaskDelivery.Suspended then
-                        this.Wake current.id
-                        None
-                    else
-                        runtime.FinishTask(record.id, outcome))
+                        this.Wake current.id)
 
         let turnCancellation =
             match record.name, runtime.StepCancellation current.id with
-            | (BuiltInTool.AgentSpawn | BuiltInTool.AgentManage | BuiltInTool.AgentSend), Some turn -> turn.Token
+            | (BuiltInTool.AgentSpawn | BuiltInTool.AgentManage | BuiltInTool.AgentSend | BuiltInTool.ApplyPatch),
+              Some turn -> turn.Token
             | _ -> CancellationToken.None
 
-        let completion, worker =
+        let sameAdapter () =
+            match adapter, catalog.Adapters current |> Map.tryFind record.name with
+            | Some(original: ToolAdapter), Some latest -> obj.ReferenceEquals(original.spec, latest.spec)
+            | _ -> false
+
+        let grant (cancellation: CancellationToken) =
+            let target =
+                match reviewedTarget with
+                | ReviewedTarget.Edit(path, expected, _, _) ->
+                    match config.editRevision path with
+                    | Ok actual when actual = expected -> Ok(WriteTarget.Edit path)
+                    | _ -> Error(Outcome.Denied "The file changed after review. Read it again.")
+                | ReviewedTarget.Other _ ->
+                    match adapter with
+                    | Some(tool: ToolAdapter) when
+                        tool.effect = ToolEffect.IsolatedWrite
+                        || tool.effect = ToolEffect.HostOrExternal
+                        ->
+                        Ok WriteTarget.Opaque
+                    | _ -> Ok WriteTarget.None
+
+            runtime.Run(fun () ->
+                if cancellation.IsCancellationRequested || not (canRun ()) then
+                    Error Outcome.Cancelled
+                else
+                    match reviewedTarget with
+                    | ReviewedTarget.Edit _ when
+                        runtime.ClientTurn current.id
+                        |> Option.exists (fun turn -> turn.interrupt.IsSome)
+                        ->
+                        Error Outcome.Cancelled
+                    | ReviewedTarget.Edit(_, _, settings, rules) when
+                        settings <> (store.RequireSession current.id).settings
+                        || not (Permissions.preservesReview rules (config.rules ()))
+                        || not (sameAdapter ())
+                        ->
+                        Error(Outcome.Denied "Edit authority changed after review. Submit a new request.")
+                    | _ ->
+                        target
+                        |> Result.bind (fun resource -> store.GrantTask(record.id, resource, config.clock ())))
+
+        let admission =
             taskRunner.Start(
                 record,
                 turnCancellation,
-                (fun cancellation ->
-                    runtime.Run(fun () ->
-                        if not cancellation.IsCancellationRequested && canRun () then
-                            match
-                                store.SetTaskState(
-                                    record.id,
-                                    TaskState.Active ActiveTaskState.Running,
-                                    config.clock ()
-                                )
-                            with
-                            | Some(TaskState.Active _) -> true
-                            | _ -> false
-                        else
-                            false)),
+                grant,
                 (this.RunTool current offeredTools record adapter reviewedTarget delivery yieldTurn),
-                (fun outcome ->
-                    runtime.Run(fun () ->
-                        match
-                            store.SetTaskState(
-                                record.id,
-                                TaskState.Done outcome.outcome,
-                                now (),
-                                ?facts = outcome.facts
-                            )
-                        with
-                        | Some(TaskState.Done _)
-                        | None -> false
-                        | Some _ -> true)),
-                finished,
-                this.ReportTask record
+                (fun result ->
+                    this.SettleWorker record result.outcome result.facts (delivery <> TaskDelivery.Suspended)),
+                finished
             )
 
-        let tracked =
-            match adapter with
-            | None -> worker
-            | Some adapter ->
-                runtime.TrackAdapterTask(record.id, (adapter.spec, completion))
+        match admission with
+        | Error refusal ->
+            runtime.AbandonInlineWait record.id
+            store.SetTaskState(record.id, TaskState.Done refusal, now ()) |> ignore
+            runtime.RecordToolOutcome(current.id, refusal)
+            Error refusal
+        | Ok(completion, worker) ->
+            let tracked =
+                match adapter with
+                | None -> worker
+                | Some adapter ->
+                    runtime.TrackAdapterTask(record.id, (adapter.spec, completion))
 
-                task {
-                    try
-                        do! worker
-                    finally
-                        runtime.FinishAdapterTask record.id
-                }
-                :> Task
+                    task {
+                        try
+                            do! worker
+                        finally
+                            runtime.FinishAdapterTask record.id
+                    }
+                    :> Task
 
-        runtime.Track(current.id, tracked, taskId = record.id)
-        completion
+            runtime.Track(current.id, tracked, taskId = record.id)
+            Ok completion
 
     member private this.RunStep (current: Session) cancellation =
         task {
@@ -497,7 +538,7 @@ type Host
         runtime.Close(fun () ->
             let seal =
                 if child.autoClose then
-                    this.CloseSubtree(id, condition = canClose, seal = this.SealStopped false)
+                    this.CloseSubtree(id, autoCloseWhen = canClose, seal = this.SealStopped false)
                     |> List.tryHead
                 else
                     None
@@ -560,15 +601,7 @@ type Host
         let mutable settled = None
 
         let announce () =
-            settled
-            |> Option.iter (fun group ->
-                try
-                    publish (Event.GroupUpdated(group, []))
-                finally
-                    runtime.Run(fun () ->
-                        for ready in store.ReadyGroupSessions() do
-                            if ready <> id && not (runtime.HasSuspendedTurn ready) then
-                                this.Wake ready))
+            settled |> Option.iter (fun group -> publish (Event.GroupUpdated(group, [])))
 
         this.PublishStepRelease id announce (fun release ->
             let suspended = runtime.HasSuspendedTurn id
@@ -585,6 +618,15 @@ type Host
 
             let released = if suspended then None else release ()
 
+            try
+                released
+                |> Option.iter (fun turn ->
+                    store.FinishUnanswered(turn.receipt, turn.interrupt.IsSome || token.IsCancellationRequested))
+            // boundary: Release the live step even when durable settlement must wait for startup recovery.
+            with _ ->
+                runtime.EndStep(id, false, false) |> ignore
+                reraise ()
+
             let handoff =
                 match released with
                 | Some {
@@ -596,15 +638,21 @@ type Host
                 | Some _ -> not token.IsCancellationRequested
                 | None -> false
 
+            if not suspended && released.IsNone then
+                store.FinishPrivate id
+
             let queued = store.HasQueued(id, requiringStep = true)
 
             let groupWork =
                 retryGroup
                 && not suspended
-                && (store.GroupOf id).IsSome
-                && (queued || store.ReadyGroupSessions() |> List.contains id)
+                && ((released.IsNone && queued && not token.IsCancellationRequested)
+                    || store.HasReadyGroupWake id)
 
-            let open_ = not shutdown.IsCancellationRequested && store.IsOpen id
+            let open_ =
+                not shutdown.IsCancellationRequested
+                && store.IsOpen id
+                && (store.ExecutionBlocker id).IsNone
 
             let again = runtime.EndStep(id, open_, groupWork || (handoff && queued))
 
@@ -643,7 +691,7 @@ type Host
 
                         progressed <- progressed || resumed
 
-                        if not ready then
+                        if not ready || (store.ExecutionBlocker id).IsSome then
                             continuing <- false
                         else
                             let ordinaryFirst () =
@@ -664,10 +712,16 @@ type Host
                                 task {
                                     match candidate with
                                     | Some candidate ->
-                                        let! readable =
-                                            HostConfig.probeWake config candidate.reader candidate.trees token.Token
+                                        try
+                                            let! readable =
+                                                HostConfig.probeWake config candidate.reader candidate.trees token.Token
 
-                                        return Some(candidate, readable)
+                                            return Some(candidate, readable)
+                                        // boundary: Hold only this receipt if the workspace probe fails.
+                                        with failure when not token.IsCancellationRequested ->
+                                            store.HoldGroupWake candidate.wake.inputId
+                                            ExceptionDispatchInfo.Throw failure
+                                            return None
                                     | None -> return None
                                 }
 
@@ -680,7 +734,13 @@ type Host
                                             if runtime.HasTurn id then
                                                 []
                                             elif (store.GroupOf id).IsNone then
-                                                store.AttachQueued id
+                                                let rows, receipt = store.ActivateNext id
+
+                                                receipt
+                                                |> Option.iter (fun input ->
+                                                    runtime.StartClientTurn(id, input, None, false))
+
+                                                rows
                                             elif not firstIteration || resumed then
                                                 []
                                             else
@@ -849,9 +909,7 @@ type Host
                         (store.SessionDirectory current.id)
                         write
                         commitObservation
-                        (match reviewedTarget with
-                         | Target.Path path -> Some path
-                         | _ -> None)
+                        reviewedTarget
                         (if delivery = TaskDelivery.Background then
                              ignore
                          else
@@ -865,19 +923,19 @@ type Host
                     Task.FromResult(ToolResult.ofOutcome (Outcome.Denied "The workspace is read-only."))
                 elif
                     not (Workspace.isWritable workspace)
-                    && (match reviewedTarget with
+                    && (match reviewedTarget.Target with
                         | Target.Scope(CommandScope.NetworkSandbox | CommandScope.Unsandboxed) -> true
                         | _ -> false)
                 then
                     Task.FromResult(
                         ToolResult.ofOutcome (Outcome.Denied "Read-only workspaces require an offline sandbox.")
                     )
-                elif HostTools.hostScopeDisabled config reviewedTarget then
+                elif HostTools.hostScopeDisabled config reviewedTarget.Target then
                     Task.FromResult(ToolResult.ofOutcome (Outcome.Denied HostTools.hostScopeDisabledReason))
                 else
                     adapter.run context task.arguments cancellation
 
-        HostBuiltIns.run builtIns.Value current task.turn task reviewedTarget yieldTurn runAdapter
+        HostBuiltIns.run builtIns.Value current task.turn task reviewedTarget.Target yieldTurn runAdapter
 
     member private _.CompactHistory
         (current: Session)
@@ -999,20 +1057,12 @@ type Host
                     classifier
                     (fun token -> runtime.AcquireCharge(store, current.id, token))
                     (fun pending -> runtime.Track(current.id, pending))
+                    (runtime.NonInteractive current.id)
                     current
                     call
                     adapters
                     tool
                     cancellation
-
-            let decision =
-                if
-                    runtime.NonInteractive current.id
-                    && (decision = Decision.Ask || call.name = BuiltInTool.AskUser)
-                then
-                    Decision.Deny $"Non-interactive turns cannot prompt for {call.name}."
-                else
-                    decision
 
             let initial =
                 match decision with
@@ -1037,14 +1087,11 @@ type Host
 
             let pending = initial = TaskState.Active ActiveTaskState.Pending
 
-            let inlineTodo =
-                if pending && call.name = BuiltInTool.Todo then
-                    Some(HostBuiltIns.todo call.arguments)
-                else
-                    None
+            let inBatch = pending && HostBuiltIns.inBatch call.name
 
             let inlineWait =
                 match initial, tool, call.name with
+                | _, _, BuiltInTool.ApplyPatch -> ToolInlineWait.Infinite
                 | (TaskState.Active ActiveTaskState.Pending), Some(_, Some adapter), _ ->
                     match adapter.inlineWait call.arguments with
                     | ToolInlineWait.Bounded _ when Option.isNone finalBatchStart -> ToolInlineWait.Infinite
@@ -1055,13 +1102,26 @@ type Host
                     ToolInlineWait.Infinite
                 | _ -> ToolInlineWait.milliseconds 10000u
 
-            let background = inlineWait = ToolInlineWait.Background
             let adapter = tool |> Option.bind snd
 
             let admitted =
                 runtime.Run(fun () ->
                     if not cancellation.IsCancellationRequested && store.IsOpen current.id then
-                        let record = store.CreateTask(current.id, call, initial, origin)
+                        let worker = pending && not inBatch
+
+                        let record, reserved =
+                            if worker then
+                                store.CreateWorkerTask(
+                                    current,
+                                    call,
+                                    origin,
+                                    call.name <> BuiltInTool.ApplyPatch
+                                    && (adapter.IsSome || inlineWait <> ToolInlineWait.Infinite)
+                                )
+                            else
+                                store.CreateTask(current.id, call, initial, origin), false
+
+                        let background = reserved && inlineWait = ToolInlineWait.Background
                         remember record.id
 
                         match initial with
@@ -1069,7 +1129,7 @@ type Host
                         | _ -> ()
 
                         let completed =
-                            if pending && inlineTodo.IsNone then
+                            if worker then
                                 this.Launch
                                     current
                                     record
@@ -1082,27 +1142,36 @@ type Host
                                     reviewedTarget
                                     yieldTurn
                             else
-                                Task.CompletedTask
+                                Ok Task.CompletedTask
 
-                        Some(record, completed)
+                        match completed with
+                        | Ok worker -> Some(record, worker, reserved)
+                        | Error refusal ->
+                            Some(
+                                { record with
+                                    state = TaskState.Done refusal
+                                },
+                                Task.CompletedTask,
+                                false
+                            )
                     else
                         None)
 
-            match admitted, inlineTodo with
-            | None, _ -> return CallReply.Settled(SettledCallReply.Answered(TaskReply.Finished Outcome.Cancelled))
-            | Some(record, _), Some outcome -> return CallReply.Settled(SettledCallReply.Inline(record.id, outcome))
-            | Some(record, completed), None ->
-                match initial with
+            match admitted with
+            | None -> return CallReply.Settled(BatchReply.Answered(TaskReply.Finished Outcome.Cancelled))
+            | Some(record, _, _) when inBatch -> return CallReply.Settled(HostBuiltIns.batchReply yieldTurn record)
+            | Some(record, completed, reserved) ->
+                match record.state with
                 | TaskState.Done outcome ->
                     publish (Event.TaskChanged record)
-                    return CallReply.Settled(SettledCallReply.Answered(TaskReply.Finished outcome))
+                    return CallReply.Settled(BatchReply.Answered(TaskReply.Finished outcome))
                 | (TaskState.Active(ActiveTaskState.WaitingForPermission _))
                 | (TaskState.Active ActiveTaskState.Approved)
                 | (TaskState.Active ActiveTaskState.WaitingForAnswer) ->
                     publish (Event.TaskChanged record)
                     return CallReply.Waiting(record.id, reviewedTarget, adapter)
-                | (TaskState.Active ActiveTaskState.Pending) when background ->
-                    return CallReply.Settled(SettledCallReply.Answered(TaskReply.Started(record.id, record.output)))
+                | (TaskState.Active ActiveTaskState.Pending) when reserved && inlineWait = ToolInlineWait.Background ->
+                    return CallReply.Settled(BatchReply.Answered(TaskReply.Started(record.id, record.output)))
                 | _ ->
                     let remaining =
                         match inlineWait, finalBatchStart with
@@ -1113,64 +1182,49 @@ type Host
                         | ToolInlineWait.Background, _ -> TimeSpan.Zero
 
                     let! answer =
-                        HostTools.reply runtime.EndInlineWait record completed remaining cancellation
+                        if not reserved then
+                            task {
+                                use _stop = cancellation.Register(fun () -> taskRunner.Cancel record.id |> ignore)
 
-                    return CallReply.Settled(SettledCallReply.Answered answer)
+                                return!
+                                    HostTools.reply
+                                        runtime.EndInlineWait
+                                        record
+                                        completed
+                                        Timeout.InfiniteTimeSpan
+                                        CancellationToken.None
+                            }
+                        else
+                            HostTools.reply runtime.EndInlineWait record completed remaining cancellation
+
+                    return CallReply.Settled(BatchReply.Answered answer)
         }
 
 
     member private this.AppendReplies session replies (notice: string option) (requested: YieldSignal) =
-        let replies =
-            replies
-            |> List.map (fun (call, reply) ->
-                match reply with
-                | SettledCallReply.Inline(id, _) ->
-                    match store.Task id with
-                    | Some { state = TaskState.Done outcome } ->
-                        call, SettledCallReply.Answered(TaskReply.Finished outcome)
-                    | _ -> call, reply
-                | _ -> call, reply)
+        let wake = runtime.GroupTurn session |> Option.map _.wake
 
-        let completed =
-            replies
-            |> List.choose (function
-                | _, SettledCallReply.Inline(id, outcome) -> Some(id, outcome)
-                | _ -> None)
-
-        let results =
-            replies
-            |> List.map (fun (call, reply) ->
-                call,
-                (match reply with
-                 | SettledCallReply.Answered answer -> answer
-                 | SettledCallReply.Inline(_, outcome) -> TaskReply.Finished outcome))
-
-        let yielded =
-            notice.IsNone
-            && (requested.GroupPostRequested
-                || (requested.IsRequested
-                    && (results
-                        |> List.forall (function
-                            | _, TaskReply.Finished(Outcome.Returned _) -> true
-                            | _ -> false))))
-
-        let groupYield = if yielded then runtime.GroupTurn session else None
-
-        let messages =
-            store.AppendTurnResults(
+        let messages, completed, posts, yielded =
+            store.CommitToolBatch(
                 session,
-                results,
+                replies,
                 now (),
-                completed = completed,
-                ?notice = notice,
-                ?groupYield = (groupYield |> Option.map (fun active -> active.wake.inputId))
+                notice,
+                requested.IsRequested,
+                wake,
+                config.maxGroupAutoHops
             )
 
-        if groupYield.IsSome then
+        if wake.IsSome && yielded then
             runtime.SetGroupPost(session, GroupTurnPost.Settled)
+        elif not posts.IsEmpty then
+            runtime.SetGroupPost(session, GroupTurnPost.Published)
 
         for _, outcome in completed do
             runtime.RecordToolOutcome(session, outcome)
+
+        for post in posts do
+            this.AnnouncePost post |> ignore
 
         messages, List.map fst completed, yielded
 
@@ -1186,13 +1240,19 @@ type Host
         let indexed = List.indexed turn.calls
 
         let cancelled =
-            CallReply.Settled(SettledCallReply.Answered(TaskReply.Finished Outcome.Cancelled))
+            CallReply.Settled(BatchReply.Answered(TaskReply.Finished Outcome.Cancelled))
 
         let replies = Array.create indexed.Length None
         let admitted = Array.create indexed.Length None
         let admissionErrors = Array.create indexed.Length None
         let mutable committed = false
-        let yieldRequested = YieldSignal()
+
+        let lastOrdered =
+            turn.calls
+            |> List.tryFindBack (fun call -> HostTools.isOrderedMutation call.name)
+            |> Option.map _.id
+
+        let yieldRequested = YieldSignal(lastOrdered)
 
         let settle failure =
             runtime.Close(fun () ->
@@ -1200,59 +1260,58 @@ type Host
                     if not (store.IsOpen id) then
                         [], []
                     else
-                        let cancelled = ResizeArray<TaskId>()
+                        let interrupted index =
+                            match admitted[index] |> Option.bind store.Task with
+                            | Some record when taskRunner.IsActive record.id ->
+                                match runtime.EndInlineWait record.id with
+                                | Some outcome -> BatchReply.Answered(TaskReply.Finished outcome)
+                                | None -> BatchReply.Answered(TaskReply.Started(record.id, record.output))
+                            | Some({ state = TaskState.Done outcome } as record) ->
+                                runtime.EndInlineWait record.id |> ignore
+                                BatchReply.Answered(TaskReply.Finished outcome)
+                            | Some({
+                                       state = TaskState.Active ActiveTaskState.Running
+                                   } as record) ->
+                                // Recovery owns a released worker's uncommitted result.
+                                BatchReply.Answered(TaskReply.Started(record.id, record.output))
+                            | Some record -> BatchReply.Inline(record.id, Outcome.Cancelled)
+                            | None ->
+                                let outcome =
+                                    failure |> Option.map Outcome.Failed |> Option.defaultValue Outcome.Cancelled
+
+                                BatchReply.Answered(TaskReply.Finished outcome)
 
                         let results =
                             indexed
                             |> List.map (fun (index, call) ->
-                                let answer =
-                                    match replies[index] with
-                                    | Some(CallReply.Settled(SettledCallReply.Answered answer)) -> answer
-                                    | _ ->
-                                        match admitted[index] |> Option.bind store.Task with
-                                        | Some record when taskRunner.IsActive record.id ->
-                                            match runtime.EndInlineWait record.id with
-                                            | Some outcome -> TaskReply.Finished outcome
-                                            | None -> TaskReply.Started(record.id, record.output)
-                                        | Some({ state = TaskState.Done outcome } as record) ->
-                                            runtime.EndInlineWait record.id |> ignore
-                                            TaskReply.Finished outcome
-                                        | Some({
-                                                   state = (TaskState.Active ActiveTaskState.Running)
-                                               } as record) ->
-                                            // A released worker can still have an uncommitted outcome. Recovery owns it.
-                                            TaskReply.Started(record.id, record.output)
-                                        | Some record ->
-                                            cancelled.Add record.id
-                                            TaskReply.Finished Outcome.Cancelled
-                                        | None ->
-                                            TaskReply.Finished(
-                                                match failure with
-                                                | Some reason -> Outcome.Failed reason
-                                                | None -> Outcome.Cancelled
-                                            )
+                                match replies[index] with
+                                | Some(CallReply.Settled(BatchReply.Answered _ as reply)) -> call.id, reply
+                                | _ -> call.id, interrupted index)
 
-                                call.id, answer)
-
-                        let cancelled = List.ofSeq cancelled
-
-                        let messages =
-                            store.AppendTurnResults(id, results, now (), cancelled = cancelled, ?notice = failure)
+                        let messages, completed, _, _ =
+                            store.CommitToolBatch(id, results, now (), failure, false, None, config.maxGroupAutoHops)
 
                         committed <- true
-                        messages, cancelled))
+                        messages, List.map fst completed))
 
         let publishSettlement (messages, changed) =
             changed |> List.iter publishTask
             messages |> List.iter (Event.MessageAppended >> publish)
 
         let mutable waitingMutation = false
+        let mutable editBlocked = false
 
         let answer (stopAdmission: CancellationTokenSource) current finalBatchStart (index, (call: ToolCall, tool)) =
             task {
                 try
                     if stopAdmission.IsCancellationRequested then
                         replies[index] <- Some cancelled
+                    elif editBlocked then
+                        let refusal =
+                            Outcome.Denied
+                                "The preceding edit has not succeeded. Review its result before requesting further tools."
+
+                        replies[index] <- Some(CallReply.Settled(BatchReply.Answered(TaskReply.Finished refusal)))
                     else
                         let ordered = HostTools.isOrderedMutation call.name
 
@@ -1271,6 +1330,12 @@ type Host
                                 stopAdmission.Token
 
                         replies[index] <- Some reply
+
+                        if call.name = BuiltInTool.ApplyPatch then
+                            // An edit is a serial batch. Do not run tests against an unapproved or failed edit.
+                            match reply with
+                            | CallReply.Settled(BatchReply.Answered(TaskReply.Finished(Outcome.Returned _))) -> ()
+                            | _ -> editBlocked <- true
 
                         match reply with
                         | CallReply.Waiting _ when ordered -> waitingMutation <- true
@@ -1439,6 +1504,8 @@ type Host
                             tasks
                             |> List.tryPick (fun (record, _, _) ->
                                 match record.state with
+                                | TaskState.Active ActiveTaskState.Approved when HostBuiltIns.inBatch record.name ->
+                                    None
                                 | TaskState.Active _ when HostTools.isOrderedMutation record.name -> Some record.id
                                 | _ -> None)
 
@@ -1449,7 +1516,7 @@ type Host
                             tasks
                             |> List.tryFind (fun (task, _, _) ->
                                 task.state = TaskState.Active ActiveTaskState.Approved
-                                && task.name <> BuiltInTool.Todo
+                                && not (HostBuiltIns.inBatch task.name)
                                 && allowed task)
                         with
                         | Some(task, target, adapter) ->
@@ -1461,35 +1528,29 @@ type Host
                                 adapter
                                 target
                                 turn.yieldRequested
-                            |> ignore
+                            |> function
+                                | Ok _ -> ()
+                                | Error _ ->
+                                    publishTask task.id
+                                    this.Wake current.id
 
                             false, [], []
                         | None ->
                             let tasksById = tasks |> List.map (fun (task, _, _) -> task.id, task) |> Map.ofList
 
                             let finished outcome =
-                                Some(SettledCallReply.Answered(TaskReply.Finished outcome))
+                                Some(BatchReply.Answered(TaskReply.Finished outcome))
 
                             let settleReply =
                                 function
-                                | CallReply.Settled(SettledCallReply.Inline(id, _)) when turn.interrupted ->
-                                    Some(SettledCallReply.Inline(id, Outcome.Cancelled))
                                 | CallReply.Settled answer -> Some answer
                                 | CallReply.Waiting(id, _, _) ->
                                     match tasksById.TryFind id with
                                     | Some { state = TaskState.Done outcome } -> finished outcome
-                                    | Some {
+                                    | Some({
                                                state = TaskState.Active ActiveTaskState.Approved
-                                               name = BuiltInTool.Todo
-                                               arguments = arguments
-                                           } ->
-                                        let outcome =
-                                            if turn.interrupted then
-                                                Outcome.Cancelled
-                                            else
-                                                HostBuiltIns.todo arguments
-
-                                        Some(SettledCallReply.Inline(id, outcome))
+                                           } as record) when HostBuiltIns.inBatch record.name ->
+                                        Some(HostBuiltIns.batchReply turn.yieldRequested record)
                                     | Some { state = TaskState.Active _ } -> None
                                     | None -> finished (Outcome.Unknown "The task record is missing.")
 
@@ -1529,7 +1590,12 @@ type Host
 
     member private _.MaxStopHookBlocks = 3
 
-    member private this.FinishNaturalTurn (current: Session) (turn: AssistantTurn) (cancellation: CancellationToken) =
+    member private this.FinishNaturalTurn
+        (current: Session)
+        (turn: AssistantTurn)
+        answerId
+        (cancellation: CancellationToken)
+        =
         task {
             cancellation.ThrowIfCancellationRequested()
 
@@ -1560,7 +1626,17 @@ type Host
 
                 return appended.IsSome
             | Ok() ->
-                runtime.Run(fun () -> runtime.ResetStopBlocks current.id)
+                runtime.Run(fun () ->
+                    cancellation.ThrowIfCancellationRequested()
+
+                    match runtime.ClientTurn current.id with
+                    | Some client when client.interrupt.IsNone ->
+                        if not (store.AnswerRun(client.receipt, answerId)) then
+                            invalidOp "The active submission no longer owns this answer."
+                    | _ -> ()
+
+                    runtime.ResetStopBlocks current.id)
+
                 return false
         }
 
@@ -1664,7 +1740,7 @@ type Host
 
                         publish (Event.MessageAppended assistant)
                         groupPost |> Option.iter (Event.GroupMessage >> publish)
-                        return! this.FinishNaturalTurn current turn cancellation
+                        return! this.FinishNaturalTurn current turn assistant.message.id cancellation
                     | TurnCompletion.Incomplete reason ->
                         publish (Event.MessageAppended assistant)
 
@@ -1753,7 +1829,21 @@ type Host
                 cancellation.ThrowIfCancellationRequested()
 
                 let charge invoke =
-                    runtime.ChargeTurn(store, current.id, cancellation, invoke)
+                    runtime.ChargeTurn(
+                        store,
+                        current.id,
+                        cancellation,
+                        fun () ->
+                            runtime.Run(fun () ->
+                                cancellation.ThrowIfCancellationRequested()
+
+                                match runtime.ClientTurn current.id with
+                                | Some client when client.interrupt.IsSome || not (store.BeginAttempt client.receipt) ->
+                                    raise (OperationCanceledException(cancellation))
+                                | _ -> ())
+
+                            invoke ()
+                    )
 
                 let! result, sent =
                     task {
@@ -1828,13 +1918,14 @@ type Host
                     client,
                     attached
                 )
-                |> Result.map (fun (session, stored) ->
-                    context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
+                |> Result.map (fun (session, stored, created) ->
+                    if created then
+                        context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
 
-                    if attached then
-                        this.StartClientTurn(stored, responseSchema)
-                    elif source = Source.User then
-                        this.Wake id
+                        if attached then
+                            this.StartClientTurn(stored, responseSchema)
+                        elif source = Source.User then
+                            this.Wake id
 
                     stored))
 
@@ -1843,7 +1934,7 @@ type Host
         stage.CopyForkFiles(store.SessionDirectory source, messages)
 
         runtime.Admit(fun () ->
-            store.CreateRootFork(settings, id, selector, title, activated, now (), stage, messages)
+            store.CreateRootFork(settings, id, selector, title, activated, now (), stage, source, messages)
             |> Result.map (fun session ->
                 let snapshot =
                     length
@@ -1912,14 +2003,20 @@ type Host
             |> Result.bind (fun () -> requireOpen id)
             |> Result.bind (fun _ -> store.Queue(id, MessageBody.Input(source, parts), now (), ?client = client)))
 
+    member internal this.ResumeRun(input: MessageId) =
+        runtime.Admit(fun () -> store.ResumeRun input |> Result.map this.Wake)
+
     member this.Interrupt(id: SessionId, ?input: MessageId) =
         runtime.AdmitLifecycle(
             (),
             fun () ->
                 let pending =
                     runtime.Run(fun () ->
-                        runtime.BeginInterrupt(id, input)
-                        |> Option.map (fun token -> token, this.InterruptSuspended id))
+                        match runtime.BeginInterrupt(id, input) with
+                        | Some token -> Some(token, this.InterruptSuspended id)
+                        | None ->
+                            input |> Option.iter (fun key -> store.CancelQueued(id, key) |> ignore)
+                            None)
 
                 match pending with
                 | Some(_, Some stops) ->
@@ -2099,19 +2196,24 @@ type Host
             publishTask id
             this.Wake task.session)
 
-    member private this.CloseSubtree(id: SessionId, ?condition: Session -> bool, ?seal) =
+    member private this.CloseSubtree(id: SessionId, ?autoCloseWhen: Session -> bool, ?seal) =
         runtime.AdmitLifecycle(
             [],
             fun () ->
                 let seals, groups =
                     runtime.Run(fun () ->
                         match store.Session id with
-                        | Some current when defaultArg condition (fun _ -> true) current ->
+                        | Some current when defaultArg autoCloseWhen (fun _ -> true) current ->
                             let active = subtree current |> List.filter openOrActive
                             let closed = active |> List.filter (fun child -> not child.closed) |> List.map _.id
 
                             if not closed.IsEmpty then
-                                store.CloseSessions(closed, now ())
+                                store.CloseSessions(
+                                    closed,
+                                    now (),
+                                    ?reporting = (autoCloseWhen |> Option.map (fun _ -> id))
+                                )
+
                                 List.iter trackSessionEnd closed
 
                             let seal = defaultArg seal (this.SealStopped true)
@@ -2370,7 +2472,7 @@ type Host
             Task.FromResult(Error "The host is stopping."),
             fun () ->
                 let admitted =
-                    requireOpen id
+                    requireRunnable id
                     |> Result.bind (fun current ->
                         if shutdown.IsCancellationRequested then
                             Error "The host is stopping."
@@ -2417,7 +2519,7 @@ type Host
     /// like a step, so Interrupt stops it and input waits for it; a busy Session is refused.
     member this.Compact(id: SessionId, ?focus: string) =
         runtime.Admit(fun () ->
-            match requireOpen id with
+            match requireRunnable id with
             | Error message -> Error message
             | Ok current when budgetSpent current -> Error "The Session budget is spent."
             | Ok _ when not (runtime.IsIdle id) || not (runtime.TryStart(id, false)) ->
@@ -2599,8 +2701,7 @@ type Host
             |> Result.map (fun members -> publish (Event.GroupDeleted(id, members))))
 
     member this.PostGroupMessage(id, content, dispatch, ?postId) =
-        runtime.Admit(fun () ->
-            store.PostGroupMessage(id, GroupPoster.User, content, dispatch, now (), ?postId = postId))
+        runtime.Admit(fun () -> store.PostGroupMessage(id, content, dispatch, now (), ?postId = postId))
         |> Result.map this.AnnouncePost
 
     member this.ContinueGroup(id) =

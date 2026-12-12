@@ -1507,6 +1507,7 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
+        | ServerFrame.Reply(_, HostReply.Run _) -> state, []
         | ServerFrame.Reply(id, HostReply.Btw(session, answer)) ->
             match takePending id state with
             | Some(({ request = Request.Btw(_, target, _) } as pending), next) when target = session ->

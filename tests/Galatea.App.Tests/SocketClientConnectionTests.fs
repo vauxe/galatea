@@ -17,6 +17,7 @@ let private hello =
     ServerFrame.Event(
         HostEvent.Host
             {
+                storeId = "fixture"
                 instance = Guid.NewGuid().ToString("N")
 
             }
@@ -329,6 +330,7 @@ let tests =
                                                 ServerFrame.Event(
                                                     HostEvent.Host
                                                         {
+                                                            storeId = "fixture"
                                                             instance = transport.Instance
 
                                                         }
@@ -357,6 +359,7 @@ let tests =
                                                                     ServerFrame.Event(
                                                                         HostEvent.Host
                                                                             {
+                                                                                storeId = "fixture"
                                                                                 instance = transport.Instance
 
                                                                             }

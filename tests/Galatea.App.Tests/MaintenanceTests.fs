@@ -105,6 +105,8 @@ let tests =
                             use command = connection.CreateCommand()
                             command.CommandText <- "PRAGMA user_version=1"
                             command.ExecuteNonQuery() |> ignore
+                            connection.Close()
+                            Galatea.Agent.BackupFiles.writeManifest source
                             let target = Path.Combine(root, "target")
 
                             match Maintenance.restore target source with
@@ -278,6 +280,136 @@ let tests =
                             Expect.isError
                                 (Maintenance.backup source archive)
                                 "backup refuses a non-empty destination"))
+                    testCase "restore invalidates the original scope and holds work before publication" (fun () ->
+                        withDirectorySync "restored-runs-" (fun root ->
+                            let home = Path.Combine(root, "home")
+                            AgentDirectory.initialize home
+                            let session = seed home
+                            let archive = Path.Combine(root, "archive")
+                            let target = Path.Combine(root, "target")
+
+                            let original =
+                                use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                let queue id =
+                                    let request: Galatea.Agent.ClientRequest =
+                                        {
+                                            id = id
+                                            digest = id
+                                            nonInteractive = false
+                                        }
+
+                                    let body =
+                                        Galatea.Agent.MessageBody.Input(
+                                            Galatea.Agent.Source.User,
+                                            [ Galatea.Agent.Part.Text id ]
+                                        )
+
+                                    store.Queue(session, body, DateTimeOffset.UtcNow, request) |> ok |> ignore
+
+                                store.Bind(
+                                    session,
+                                    fun s ->
+                                        { s with
+                                            providerProfile = Some "old snapshot"
+                                            mode = PermissionMode.Bypass
+                                            escalation = EscalationPolicy.Auto
+                                            extraDirs =
+                                                [
+                                                    {
+                                                        path = "/prior"
+                                                        access = WorkspaceAccess.ReadWrite
+                                                    }
+                                                ]
+                                        }
+                                )
+                                |> ok
+
+                                queue "active"
+                                store.ActivateNext session |> ignore
+                                queue "later"
+                                store.StoreId
+
+                            Maintenance.backup home archive |> ok
+                            Maintenance.restore target archive |> ok
+                            use copy = Galatea.Agent.Store.Open(Config.storeDirectory target)
+
+                            let state id =
+                                (copy.LookupRun(RunKey.Command id)).Value.status
+
+                            Expect.notEqual copy.StoreId original "new retry scope"
+                            Expect.equal (state "active") RunStatus.Interrupted "old provider call cannot continue"
+
+                            Expect.equal
+                                (state "later")
+                                RunStatus.Held
+                                "no background dispatch from the restored queue"
+
+                            Expect.isFalse (copy.HasQueued(session, requiringStep = true)) "nothing ready"
+                            let restored = (copy.RequireSession session).settings
+                            Expect.isNone restored.providerProfile "no old endpoint binding"
+                            Expect.equal restored.workspace Galatea.Agent.Workspace.None "no old workspace"
+                            Expect.isEmpty restored.extraDirs "no old directory grants"
+                            Expect.equal restored.mode PermissionMode.Default "no permission bypass"
+                            Expect.equal restored.escalation EscalationPolicy.Ask "no automatic approval"
+
+                            let input =
+                                Galatea.Agent.MessageId (copy.LookupRun(RunKey.Command "later")).Value.inputId
+
+                            Expect.isError (copy.ResumeRun input) "an unbound Session cannot resume"
+                            Expect.equal (state "later") RunStatus.Held "a refused resume leaves the hold in place"
+
+                            copy.Bind(
+                                session,
+                                fun s ->
+                                    { s with
+                                        providerProfile = Some "new snapshot"
+                                    }
+                            )
+                            |> ok
+
+                            Expect.equal (state "later") RunStatus.Held "binding alone never starts work"
+                            Expect.equal (copy.ResumeRun input) (Ok session) "explicit resume"
+                            use source = Galatea.Agent.Store.Open(Config.storeDirectory home)
+                            let prior = (source.RequireSession session).settings
+
+                            Expect.equal
+                                prior.providerProfile
+                                (Some "old snapshot")
+                                "archive preparation leaves the source intact"
+
+                            Expect.equal prior.workspace settings.workspace "source keeps its workspace"))
+                    testCase "restore verifies the database and every Session file before publishing" (fun () ->
+                        withDirectorySync "manifest-" (fun root ->
+                            let home = Path.Combine(root, "home")
+                            AgentDirectory.initialize home
+                            let (Galatea.Agent.SessionId id) = seed home
+                            let archive = Path.Combine(root, "archive")
+                            let target = Path.Combine(root, "target")
+                            Maintenance.backup home archive |> ok
+                            let file = Path.Combine(archive, "sessions", id, "files", "note.txt")
+                            let extra = Path.Combine(archive, "sessions", "unlisted")
+                            let manifest = Path.Combine(archive, "manifest.sha256")
+                            let contents = File.ReadAllBytes manifest
+
+                            let refuse () =
+                                Expect.isError (Maintenance.restore target archive) "damaged or incomplete backup"
+                                Expect.isFalse (Directory.Exists target) "verification precedes installing defaults"
+
+                            File.WriteAllText(file, "bytEs")
+                            refuse ()
+                            File.Delete file
+                            refuse ()
+                            File.WriteAllText(file, "bytes")
+                            File.WriteAllText(extra, "unexpected")
+                            refuse ()
+                            File.Delete extra
+                            File.AppendAllText(manifest, "trailing")
+                            refuse ()
+                            File.Delete manifest
+                            refuse ()
+                            File.WriteAllBytes(manifest, contents)
+                            Maintenance.restore target archive |> ok))
                     testCase "maintenance refuses a source while a Store holds its shared lock" (fun () ->
                         withDirectorySync "galatea-maintenance-busy-" (fun root ->
                             let source = Path.Combine(root, "source")
@@ -339,6 +471,7 @@ let tests =
 
                             Maintenance.backup source archive |> ok
                             let archiveDatabase = Path.Combine(archive, "galatea.sqlite")
+                            let good = File.ReadAllBytes archiveDatabase
                             File.WriteAllText(archiveDatabase, "not a SQLite database")
                             let target = Path.Combine(root, "target")
                             let targetStore = Config.storeDirectory target
@@ -357,7 +490,7 @@ let tests =
                                 (Directory.GetDirectories(root, ".galatea-copy-*"))
                                 "no restore staging remains"
 
-                            File.Copy(database, archiveDatabase, overwrite = true)
+                            File.WriteAllBytes(archiveDatabase, good)
 
                             let invalidTarget = Path.Combine(root, "invalid-target")
                             Directory.CreateDirectory(Path.Combine(invalidTarget, "config.json")) |> ignore

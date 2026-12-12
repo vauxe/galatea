@@ -34,8 +34,34 @@ module internal GroupTimeline =
 
     [<NoEquality; NoComparison>]
     type Timeline =
-        | Ready of (string * int64 * int64)
-        | NeedsTriggerTail of (GroupMessageRecord list -> string * int64 * int64)
+        | Ready of (string * int64)
+        | NeedsTriggerTail of (GroupMessageRecord list -> string * int64)
+
+    let private line (m: GroupMessageRecord) =
+        let handle = bounded 4096 m.handle
+        $"[#%d{m.seq}] @%s{handle}: %s{m.content}"
+
+    let rec private fit limit footer (lines: string list) used count through remaining =
+        match remaining with
+        | [] -> String.concat "\n" (List.rev lines), through
+        | (m: GroupMessageRecord) :: rest ->
+            let line = line m
+            let size = used + (if lines.IsEmpty then 0 else 1) + bytes line
+
+            let next = max through m.seq
+
+            if
+                count < limit
+                && size + (if rest.IsEmpty then 0 else bytes (footer next)) <= 65536
+            then
+                fit limit footer (line :: lines) size (count + 1) next rest
+            else
+                String.concat "\n" (List.rev lines) + footer through, through
+
+
+    let readPage limit messages =
+        let cursor through = $"\n[next_after=%d{through}]"
+        fit limit cursor [] 0 0 0L messages |> fst
 
     let timeline
         (group: GroupRecord)
@@ -62,9 +88,6 @@ module internal GroupTimeline =
         let footer seq =
             $"\n[More unread messages after #%d{seq}; use group_read to inspect.]"
 
-        let line (m: GroupMessageRecord) =
-            let handle = bounded 4096 m.handle
-            $"[#%d{m.seq}] @%s{handle}: %s{m.content}"
         // Even an oversized roster must leave room for the first complete unread message.
         let reserved =
             match messages with
@@ -87,31 +110,14 @@ module internal GroupTimeline =
 
         let header = fitHeader reserved
 
-        let rec fit lines used count through remaining =
-            match remaining with
-            | [] -> String.concat "\n" (List.rev lines), through
-            | (m: GroupMessageRecord) :: rest ->
-                let line = line m
-                let size = used + 1 + bytes line
-
-                let next = max through m.seq
-
-                if count < 64 && size + (if rest.IsEmpty then 0 else bytes (footer next)) <= 65536 then
-                    fit (line :: lines) size (count + 1) next rest
-                else
-                    String.concat "\n" (List.rev lines) + footer through, through
-
-        let unreadStart = recipient.deliveredSeq + 1L
-
         match messages, wake.kind with
-        | [], GroupWakeKind.Continue ->
-            Ready(header + "\nContinue the conversation.", unreadStart, recipient.deliveredSeq)
+        | [], GroupWakeKind.Continue -> Ready(header + "\nContinue the conversation.", recipient.deliveredSeq)
         | _ ->
             let prefix, through =
-                fit [ header ] (bytes header) 0 recipient.deliveredSeq messages
+                fit 64 footer [ header ] (bytes header) 0 recipient.deliveredSeq messages
 
             if through >= wake.triggerSeq then
-                Ready(prefix, unreadStart, through)
+                Ready(prefix, through)
             else
                 let omission first =
                     $"[Unread messages #%d{recipient.deliveredSeq + 1L}..#%d{first - 1L} omitted; use group_read(after=%d{recipient.deliveredSeq}) to inspect.]"
@@ -143,21 +149,27 @@ module internal GroupTimeline =
                         | [] -> first, lines
 
                     let first, lines = prepend (bytes header + 1 + bytes trailing) trigger.seq [] tail
-                    String.concat "\n" (header :: omission first :: lines) + trailing, first, trigger.seq)
+                    String.concat "\n" (header :: omission first :: lines) + trailing, trigger.seq)
 
 [<AutoOpen>]
 module internal GroupStore =
     [<RequireQualifiedAccess>]
     type GroupPostChange =
         | Replay
-        | Posted
+        | Posted of destinations: SessionId list
         | RelayPaused of notice: GroupMessageRecord
 
-    /// A user post resets the automatic relay. An agent post counts one hop toward its limit.
+    [<RequireQualifiedAccess; NoEquality; NoComparison>]
+    type BatchReply =
+        | Answered of TaskReply
+        | Inline of TaskId * Outcome
+        | Post of task: TaskId * message: string * handles: string list * wait: bool
+
+    /// Only addressed human dispatches reset the automatic relay.
     [<RequireQualifiedAccess>]
-    type GroupPoster =
-        | User
-        | Agent of SessionId * maxAutoHops: int
+    type private GroupPoster =
+        | User of postId: string option
+        | Agent of SessionId * input: MessageId * maxAutoHops: int
 
     let private attachedWake tx receipt =
         wakes tx "input_id=@input AND attached_seq IS NOT NULL" [ input receipt ]
@@ -212,7 +224,7 @@ module internal GroupStore =
                     hasRow
                         tx
                         """SELECT 1 FROM sessions WHERE id=@session AND closed=0 AND parent_id IS NULL
-                                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=@session AND queued=1)
+                                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=@session AND (queued=1 OR run_state IN ('active','private')))
                                 AND NOT EXISTS(SELECT 1 FROM tasks WHERE session_id=@session AND done=0)
                                 AND NOT EXISTS(SELECT 1 FROM group_members WHERE session_id=@session)"""
                         [ session sid ]
@@ -328,6 +340,110 @@ module internal GroupStore =
                 trees = trees
             })
 
+    let private postIn tx id (poster: GroupPoster) (content: string) dispatch now =
+        let sender, postId =
+            match poster with
+            | GroupPoster.User key -> None, key
+            | GroupPoster.Agent(sid, _, _) -> Some sid, None
+
+        let dispatch =
+            match dispatch with
+            | GroupDispatch.Handles names ->
+                GroupDispatch.Handles(names |> List.map GroupTimeline.normalizeHandle |> List.distinct |> List.sort)
+            | other -> other
+
+        let client =
+            postId
+            |> Option.map (fun key ->
+                let digest =
+                    StoreJson.groupPost id sender content dispatch
+                    |> Encoding.UTF8.GetBytes
+                    |> SHA256.HashData
+                    |> Convert.ToHexString
+
+                {
+                    id = "client:" + key
+                    nonInteractive = false
+                    digest = digest
+                })
+
+        let prior =
+            client
+            |> Option.bind (fun c ->
+                query
+                    tx
+                    ("SELECT " + columns + ",post_digest FROM group_messages WHERE post_id=@post")
+                    [ "@post", box c.id ]
+                    (fun r -> message r, r.GetString 8 = c.digest)
+                |> List.tryHead)
+
+        match prior with
+        | Some(row, true) -> Ok(row, GroupPostChange.Replay)
+        | Some _ -> Error "The post ID was already used for another request."
+        | None when
+            String.IsNullOrWhiteSpace content
+            || GroupTimeline.bytes content > Galatea.Core.ContentLimits.maximumGroupContentBytes
+            ->
+            Error "Group messages require 1 to 16384 bytes of text."
+        | None ->
+            openGroupLatestSeq tx id
+            |> Result.bind (fun _ ->
+                let members = available tx id
+
+                let actor =
+                    match poster with
+                    | GroupPoster.User _ -> Ok("user", "You")
+                    | GroupPoster.Agent(sid, receipt, _) ->
+                        attachedWake tx receipt
+                        |> Option.filter (fun w -> w.groupId = id && w.sessionId = sid)
+                        |> Option.bind (fun _ -> members |> List.tryFind (fun m -> m.sessionId = sid))
+                        |> Option.map (fun m -> "agent", m.handle)
+                        |> function
+                            | Some v -> Ok v
+                            | None -> Error "The posting member is unavailable."
+
+                actor
+                |> Result.bind (fun (kind, handle) ->
+                    resolve members dispatch
+                    |> Result.bind (fun targets ->
+                        let destinations = targets |> List.map _.sessionId
+
+                        StoreRuns.capacity tx destinations
+                        |> Result.map (fun () -> targets, destinations))
+                    |> Result.map (fun (targets, destinations) ->
+                        let post = append tx id kind sender handle content client now
+
+                        let pausedAt =
+                            match poster, targets with
+                            | _, [] -> None
+                            | GroupPoster.User _, _ ->
+                                resetHops tx id
+                                None
+                            | GroupPoster.Agent(_, _, limit), _ ->
+                                if
+                                    execute
+                                        tx
+                                        "UPDATE groups SET agent_hops=agent_hops+1 WHERE id=@group AND agent_hops<@limit"
+                                        [ group id; "@limit", box limit ]
+                                        =
+                                        0
+                                then
+                                    Some limit
+                                else
+                                    None
+
+                        match pausedAt with
+                        | Some limit ->
+                            let text =
+                                $"Automatic Group relay paused after %d{limit} consecutive agent hops. Dispatch to a member or use Continue to resume."
+
+                            post, GroupPostChange.RelayPaused(append tx id "system" None "System" text None now)
+                        | None ->
+                            for target in targets do
+                                enqueue tx id post.seq now target GroupWakeKind.Parallel
+
+                            post, GroupPostChange.Posted destinations)))
+
     type Store with
         member store.GroupOf(sid) =
             store.ReadTransaction(fun tx -> GroupRows.groupOf tx sid)
@@ -438,107 +554,93 @@ module internal GroupStore =
                 else
                     Error "The Group is unavailable.")
 
-        member store.PostGroupMessage(id, poster: GroupPoster, content, dispatch, now, ?postId: string) =
-            let sender =
-                match poster with
-                | GroupPoster.User -> None
-                | GroupPoster.Agent(sid, _) -> Some sid
+        member store.PostGroupMessage(id, content, dispatch, now, ?postId: string) =
+            store.WriteTransaction(fun tx -> postIn tx id (GroupPoster.User postId) content dispatch now)
 
-            store.WriteTransaction(fun tx ->
-                let dispatch =
-                    match dispatch with
-                    | GroupDispatch.Handles names ->
-                        GroupDispatch.Handles(
-                            names |> List.map GroupTimeline.normalizeHandle |> List.distinct |> List.sort
-                        )
-                    | other -> other
+        // Nothing outside the writer can observe a post without the result that authorized it.
+        member internal store.CommitToolBatch
+            (
+                session,
+                replies: (string * BatchReply) list,
+                now,
+                notice: string option,
+                privateYield,
+                wake: GroupWake option,
+                maxHops
+            ) =
+            store.Write(fun tx ->
+                let current = StoreSessions.sessionIn tx session |> Option.get
+                let completed = ResizeArray<TaskId * Outcome>()
+                let posts = ResizeArray<GroupMessageRecord * GroupPostChange>()
+                let mutable postedAndYielded = false
 
-                let client =
-                    postId
-                    |> Option.map (fun key ->
-                        let digest =
-                            StoreJson.groupPost id sender content dispatch
-                            |> Encoding.UTF8.GetBytes
-                            |> SHA256.HashData
-                            |> Convert.ToHexString
+                let finish task run =
+                    match StoreTasks.taskStateIn tx task with
+                    | None -> TaskReply.Finished Outcome.Cancelled
+                    | Some(TaskState.Done prior) -> TaskReply.Finished prior
+                    | Some(TaskState.Active state) ->
+                        let outcome =
+                            match state with
+                            | ActiveTaskState.Pending
+                            | ActiveTaskState.Approved when notice.IsNone -> run ()
+                            | ActiveTaskState.Pending
+                            | ActiveTaskState.Approved
+                            | ActiveTaskState.WaitingForPermission _
+                            | ActiveTaskState.WaitingForAnswer
+                            | ActiveTaskState.Running -> Outcome.Cancelled
 
-                        {
-                            id = "client:" + key
-                            nonInteractive = false
-                            digest = digest
-                        })
+                        let summary =
+                            match outcome with
+                            | Outcome.Returned [ Part.TodoList items ] ->
+                                Outcome.Returned [ Part.Text(TodoList.confirmation items) ]
+                            | _ -> outcome
 
-                let prior =
-                    client
-                    |> Option.bind (fun c ->
-                        query
-                            tx
-                            ("SELECT " + columns + ",post_digest FROM group_messages WHERE post_id=@post")
-                            [ "@post", box c.id ]
-                            (fun r -> message r, r.GetString 8 = c.digest)
-                        |> List.tryHead)
+                        StoreTasks.setTaskState tx task (TaskState.Done summary) now
+                        completed.Add(task, outcome)
+                        TaskReply.Finished outcome
 
-                match prior with
-                | Some(row, true) -> Ok(row, GroupPostChange.Replay)
-                | Some _ -> Error "The post ID was already used for another request."
-                | None when
-                    String.IsNullOrWhiteSpace content
-                    || GroupTimeline.bytes content > Galatea.Core.ContentLimits.maximumGroupContentBytes
-                    ->
-                    Error "Group messages require 1 to 16384 bytes of text."
-                | None ->
-                    openGroupLatestSeq tx id
-                    |> Result.bind (fun _ ->
-                        let members = available tx id
+                let resolve =
+                    function
+                    | BatchReply.Answered reply -> reply
+                    | BatchReply.Inline(task, outcome) -> finish task (fun () -> outcome)
+                    | BatchReply.Post(task, message, handles, wait) ->
+                        finish task (fun () ->
+                            match wake with
+                            | Some active when active.sessionId = session ->
+                                let actor = GroupPoster.Agent(session, active.inputId, maxHops)
 
-                        let actor =
-                            match sender with
-                            | None -> Ok("user", "You")
-                            | Some sid ->
-                                members
-                                |> List.tryFind (fun m -> m.sessionId = sid)
-                                |> Option.map (fun m -> "agent", m.handle)
-                                |> function
-                                    | Some v -> Ok v
-                                    | None -> Error "The posting member is unavailable."
+                                match postIn tx active.groupId actor message (GroupDispatch.Handles handles) now with
+                                | Error reason -> Outcome.Failed reason
+                                | Ok(post, change) ->
+                                    posts.Add(post, change)
+                                    postedAndYielded <- postedAndYielded || wait
+                                    Outcome.Returned [ Part.Text $"Posted [#%d{post.seq}]." ]
+                            | _ -> Outcome.Failed "Only the active Group turn can publish a post.")
 
-                        actor
-                        |> Result.bind (fun (kind, handle) ->
-                            resolve members dispatch
-                            |> Result.map (fun targets ->
-                                let post = append tx id kind sender handle content client now
+                let results = replies |> List.map (fun (call, reply) -> call, resolve reply)
 
-                                let pausedAt =
-                                    match poster, targets with
-                                    | GroupPoster.User, _ ->
-                                        resetHops tx id
-                                        None
-                                    | _, [] -> None
-                                    | GroupPoster.Agent(_, limit), _ ->
-                                        if
-                                            execute
-                                                tx
-                                                "UPDATE groups SET agent_hops=agent_hops+1 WHERE id=@group AND agent_hops<@limit"
-                                                [ group id; "@limit", box limit ]
-                                                =
-                                                0
-                                        then
-                                            Some limit
-                                        else
-                                            None
+                let succeeded =
+                    function
+                    | _, TaskReply.Finished(Outcome.Returned _) -> true
+                    | _ -> false
 
-                                match pausedAt with
-                                | Some limit ->
-                                    let text =
-                                        $"Automatic Group relay paused after %d{limit} consecutive agent hops. Post a message or use Continue to resume."
+                let yielded =
+                    notice.IsNone
+                    && (postedAndYielded || (privateYield && List.forall succeeded results))
 
-                                    post,
-                                    GroupPostChange.RelayPaused(append tx id "system" None "System" text None now)
-                                | None ->
-                                    for target in targets do
-                                        enqueue tx id post.seq now target GroupWakeKind.Parallel
+                if yielded then
+                    wake |> Option.iter (fun active -> completeWake tx active.inputId)
 
-                                    post, GroupPostChange.Posted))))
+                let bodies =
+                    [
+                        for call, reply in results do
+                            MessageBody.Result(call, reply), None, now
+                        for reason in Option.toList notice do
+                            MessageBody.Notice reason, None, now
+                    ]
+
+                let messages = StoreMessages.appendAfter tx session current.head bodies
+                messages, List.ofSeq completed, List.ofSeq posts, yielded)
 
         member store.ContinueGroup(id, now) =
             store.WriteTransaction(fun tx ->
@@ -556,17 +658,33 @@ module internal GroupStore =
                         |> Option.flatten
                         |> Option.defaultValue -1L
 
+                    let held =
+                        selectWakes tx "group_id=@group AND held=1" [ group id ] " LIMIT 1"
+                        |> List.tryHead
+
                     match
+                        held,
                         candidates
                         |> List.tryFind (fun m -> m.position > last)
                         |> Option.orElse (List.tryHead candidates)
                     with
-                    | None -> Error "No eligible group members to wake."
-                    | Some target ->
-                        resetHops tx id
+                    | Some wake, _ ->
+                        match StoreRuns.executionBlocker tx wake.sessionId with
+                        | Some reason -> Error reason
+                        | None ->
+                            resetHops tx id
 
-                        enqueue tx id trigger now target GroupWakeKind.Continue
-                        Ok target.sessionId))
+                            execute tx "UPDATE group_wakes SET held=0 WHERE input_id=@input" [ input wake.inputId ]
+                            |> ignore
+
+                            Ok wake.sessionId
+                    | None, None -> Error "No eligible group members to wake."
+                    | None, Some target ->
+                        StoreRuns.capacity tx [ target.sessionId ]
+                        |> Result.map (fun () ->
+                            resetHops tx id
+                            enqueue tx id trigger now target GroupWakeKind.Continue
+                            target.sessionId)))
 
         /// Posts after a sequence, optionally only the listed sequences, in order and at most 1000.
         member store.GroupHistory(id, after: int64, limit: int, ?seqs: int64 list) =
@@ -614,7 +732,30 @@ module internal GroupStore =
             store.ReadTransaction(fun tx -> wakes tx "group_id=@group" [ group id ])
 
         member internal store.HasGroupWakes() =
-            store.ReadTransaction(fun tx -> hasRow tx "SELECT 1 FROM group_wakes LIMIT 1" [])
+            store.ReadTransaction(fun tx ->
+                hasRow
+                    tx
+                    ("SELECT 1 FROM group_wakes w WHERE attached_seq IS NOT NULL OR ("
+                     + eligible
+                     + ") LIMIT 1")
+                    [])
+
+        member internal store.HoldGroupWake(receipt) =
+            store.Write(fun tx ->
+                execute
+                    tx
+                    "UPDATE group_wakes SET held=1 WHERE input_id=@input AND attached_seq IS NULL"
+                    [ input receipt ]
+                |> ignore)
+
+        member internal store.HasReadyGroupWake(sid) =
+            store.ReadTransaction(fun tx ->
+                hasRow
+                    tx
+                    ("SELECT 1 FROM group_wakes w WHERE session_id=@session AND "
+                     + eligible
+                     + " LIMIT 1")
+                    [ session sid ])
 
         member internal store.ReadyGroupSessions() =
             store.ReadTransaction(fun tx ->
@@ -647,16 +788,11 @@ module internal GroupStore =
                         |> List.choose (fun tree -> tree.ownerSession |> Option.map (fun owner -> owner, tree.id))
                         |> Map.ofList
 
-                    let unread = history tx row.id recipient.deliveredSeq 65
-
                     let messages =
-                        if wake.kind <> GroupWakeKind.Continue && wake.triggerSeq <= recipient.deliveredSeq then
-                            // Another wake may have advanced the cursor past an omitted trigger.
-                            history tx row.id (wake.triggerSeq - 1L) 1 @ unread
-                        else
-                            unread
+                        history tx row.id recipient.deliveredSeq 65
+                        |> List.takeWhile (fun message -> message.seq <= wake.triggerSeq)
 
-                    let text, first, through =
+                    let text, through =
                         match GroupTimeline.timeline row recipient trees wake messages with
                         | GroupTimeline.Ready timeline -> timeline
                         | GroupTimeline.NeedsTriggerTail finish ->
@@ -698,12 +834,6 @@ module internal GroupStore =
                         tx
                         "UPDATE group_wakes SET attached_seq=@seq WHERE input_id=@input"
                         [ input wake.inputId; "@seq", box through ]
-                    |> ignore
-
-                    execute
-                        tx
-                        "DELETE FROM group_wakes WHERE session_id=@session AND kind='parallel' AND attached_seq IS NULL AND trigger_seq BETWEEN @first AND @seq"
-                        (("@first", box first) :: args)
                     |> ignore
 
                     Some({ wake with attachedSeq = Some through }, stored)

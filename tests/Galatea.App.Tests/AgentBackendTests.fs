@@ -1491,13 +1491,7 @@ let private projectionTests =
                         |> Result.defaultWith failtest
                         |> ignore
 
-                        store.PostGroupMessage(
-                            gid,
-                            Galatea.Agent.GroupStore.GroupPoster.User,
-                            "wake",
-                            Galatea.Agent.GroupDispatch.All,
-                            at
-                        )
+                        store.PostGroupMessage(gid, "wake", Galatea.Agent.GroupDispatch.All, at)
                         |> Result.defaultWith failtest
                         |> ignore
 
@@ -2008,6 +2002,7 @@ let private message id selector workdir text =
             non_interactive = false
             context_only = false
             json_schema = None
+            command = None
         }
 
 let private toSession id session text =
@@ -2021,6 +2016,7 @@ let private toSession id session text =
             non_interactive = false
             context_only = false
             json_schema = None
+            command = None
         }
 
 let private acceptedOf =
@@ -3326,6 +3322,7 @@ let private e2eTests =
                                                     non_interactive = false
                                                     context_only = false
                                                     json_schema = None
+                                                    command = None
                                                 }
                                         )
 
@@ -3380,6 +3377,7 @@ let private e2eTests =
                                             non_interactive = false
                                             context_only = true
                                             json_schema = None
+                                            command = None
                                             attachments = []
                                         }
 
@@ -3630,6 +3628,7 @@ let private e2eTests =
                                 non_interactive = false
                                 context_only = true
                                 json_schema = None
+                                command = None
                             }
 
                         let! receipt = client.Ask(Request.Message submitted)
@@ -4448,6 +4447,8 @@ let private e2eTests =
                 let firstEntered, firstRelease = paused "print answer"
                 let nextEntered, nextRelease = paused "other answer"
 
+                model.Reply("third answer", [])
+
                 withBackend model (fun client workdir ->
                     task {
                         let! _ = client.Subscribe(Some "main")
@@ -4455,12 +4456,23 @@ let private e2eTests =
                         let session, _, position = acceptedOf created
                         let! _ = client.Idle(session, position)
 
+                        let! storeId =
+                            client.WaitFor(
+                                (function
+                                | ServerFrame.Event(HostEvent.Host hello) -> Some hello.storeId
+                                | _ -> None),
+                                "store identity"
+                            )
+
+                        let scoped id store = { storeId = store; commandId = id }
+
                         let print =
                             match toSession "print" session "print prompt" with
                             | Request.Message request ->
                                 Request.Message
                                     { request with
                                         admission = MessageAdmission.RequireIdle None
+                                        command = Some(scoped "stable" storeId)
                                     }
                             | _ -> failtest "expected a message"
 
@@ -4468,8 +4480,30 @@ let private e2eTests =
                         let _, input, _ = acceptedOf accepted
                         do! firstEntered.WaitAsync within
 
+                        match print with
+                        | Request.Message msg ->
+                            let! replay = client.Ask(Request.Message { msg with id = "replay" })
+                            Expect.equal (acceptedOf replay) (acceptedOf accepted) "same command while busy"
+
+                            let! foreign =
+                                client.Ask(
+                                    Request.Message
+                                        { msg with
+                                            id = "foreign"
+                                            command = Some(scoped "stable" "another")
+                                        }
+                                )
+
+                            Expect.stringContains
+                                (problemOf foreign)
+                                "different store"
+                                "identity checked before replay"
+                        | _ -> failtest "expected message"
+
                         let! queued = client.Ask(toSession "other" session "other prompt")
                         let _, otherInput, _ = acceptedOf queued
+                        let! third = client.Ask(toSession "third" session "third prompt")
+                        let _, thirdInput, _ = acceptedOf third
                         firstRelease.SetResult()
 
                         let! _ =
@@ -4509,8 +4543,37 @@ let private e2eTests =
                                 "the next client's reply survives"
                             )
 
+                        let! _ =
+                            client.WaitFor(
+                                (function
+                                | ServerFrame.Event(HostEvent.TurnFinished(target, receipt)) when
+                                    target = session && receipt = thirdInput
+                                    ->
+                                    Some()
+                                | _ -> None),
+                                "third receipt completed"
+                            )
+
+                        for key, expected in
+                            [
+                                RunKey.Command "stable", input
+                                RunKey.Input otherInput, otherInput
+                                RunKey.Input thirdInput, thirdInput
+                            ] do
+                            let! reply = client.Ask(Request.Run("lookup-" + expected, RunRequest.Lookup key))
+
+                            match reply with
+                            | ServerFrame.Reply(_, HostReply.Run run) ->
+                                Expect.equal run.inputId expected "stable receipt"
+                                Expect.equal run.attempts 1L "one attempt"
+
+                                match run.status with
+                                | RunStatus.Answered _ -> ()
+                                | other -> failtestf "unexpected run state %O" other
+                            | other -> failtestf "expected run reply %O" other
+
                         let requests = model.Requests
-                        Expect.hasLength requests 3 "no turn is lost or replayed"
+                        Expect.hasLength requests 4 "no turn is lost or replayed"
                         let later = MessageBody.Input(Source.User, [ Part.Text "other prompt" ])
 
                         Expect.isFalse
@@ -4518,6 +4581,14 @@ let private e2eTests =
                             "isolation"
 
                         Expect.contains (requests[2].messages |> List.map _.body) later "ordinary handoff"
+
+                        let last = MessageBody.Input(Source.User, [ Part.Text "third prompt" ])
+
+                        Expect.isFalse
+                            (requests[2].messages |> List.exists (fun item -> item.body = last))
+                            "third input waits"
+
+                        Expect.contains (requests[3].messages |> List.map _.body) last "third input runs on its own"
 
                         let received = client.Received
 
@@ -8538,6 +8609,7 @@ let private planModeTests =
                                                     non_interactive = false
                                                     context_only = false
                                                     json_schema = None
+                                                    command = None
                                                 }
                                         )
 
@@ -8824,6 +8896,7 @@ let private rootWorktreeTests =
                 non_interactive = false
                 context_only = true
                 json_schema = None
+                command = None
             }
 
     let leaveWorkInCheckout workspace =
@@ -9243,6 +9316,7 @@ let private extraDirectoryTests =
                 non_interactive = false
                 context_only = contextOnly
                 json_schema = None
+                command = None
             }
 
     let create primary extras = opening primary extras None true
@@ -9286,6 +9360,7 @@ let private extraDirectoryTests =
 
                         let config =
                             { HostConfig.defaults store (fun _ -> failtest "no model") [ adapter ] with
+                                editRevision = ApplyPatchTool.revision
                                 permissionScope =
                                     fun _ scope _ ->
                                         Task.FromResult(
@@ -9323,6 +9398,7 @@ let private extraDirectoryTests =
                                 None
                                 (fun _ -> failtest "no classifier")
                                 ignore
+                                false
                                 owner
                                 (call "patch" adapter.spec.name args)
                                 Map.empty
@@ -9338,7 +9414,12 @@ let private extraDirectoryTests =
                                 Path.Combine(work, ".netrc")
                             ] do
                             let! rootDecision, target = decide current path
-                            Expect.equal (rootDecision, target) (Decision.Ask, Target.Path path) "root requires review"
+
+                            Expect.equal
+                                (rootDecision, target.Target)
+                                (Decision.Ask, Target.Path path)
+                                "root requires review"
+
                             let! childDecision, _ = decide child path
 
                             match childDecision with
@@ -9576,6 +9657,7 @@ let private extraDirectoryTests =
                                         non_interactive = false
                                         context_only = true
                                         json_schema = None
+                                        command = None
                                     }
                             )
 
@@ -9938,6 +10020,7 @@ let private batchStorageTests =
                             send (
                                 Request.Message
                                     { submit with
+                                        id = "fresh-idle"
                                         target =
                                             MessageTarget.Selector(
                                                 "fresh-idle",
@@ -10272,7 +10355,7 @@ let private batchStorageTests =
                             let request attachments =
                                 Request.Message
                                     {
-                                        id = "first"
+                                        id = "first-" + selector
                                         target = MessageTarget.Selector(selector, setup)
                                         text = ""
                                         attachments = attachments
@@ -10280,6 +10363,7 @@ let private batchStorageTests =
                                         non_interactive = false
                                         context_only = true
                                         json_schema = None
+                                        command = None
                                     }
 
                             let! invalid = send (request attachments)
@@ -10328,6 +10412,7 @@ let private batchStorageTests =
                                     non_interactive = false
                                     context_only = false
                                     json_schema = None
+                                    command = None
                                 }
 
                         let database = Path.Combine(store.Directory, "galatea.sqlite")
@@ -10399,6 +10484,7 @@ let private batchStorageTests =
                                         non_interactive = false
                                         context_only = false
                                         json_schema = None
+                                        command = None
                                     }
                             )
 

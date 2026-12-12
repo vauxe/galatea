@@ -625,7 +625,15 @@ let tests =
 
                     testCase "a host greeting carries only its identity"
                     <| fun () ->
-                        let frame = ServerFrame.Event(HostEvent.Host { instance = "host-instance" })
+                        let frame =
+                            ServerFrame.Event(
+                                HostEvent.Host
+                                    {
+                                        instance = "host-instance"
+                                        storeId = "fixture"
+                                    }
+                            )
+
                         let decoded = Protocol.encode frame |> ClientProtocol.readFrame 4096 |> ok
                         Expect.equal decoded frame "the greeting preserves host identity"
                         Expect.isNone (Response.requestId decoded) "greetings cannot settle requests"
@@ -1196,6 +1204,7 @@ let tests =
                                                                         non_interactive = false
                                                                         context_only = true
                                                                         json_schema = None
+                                                                        command = None
                                                                         admission = MessageAdmission.Default
                                                                         target =
                                                                             MessageTarget.Selector(
@@ -1858,6 +1867,7 @@ let tests =
                                                                         non_interactive = false
                                                                         context_only = true
                                                                         json_schema = None
+                                                                        command = None
                                                                         admission = MessageAdmission.Default
                                                                     }
                                                             )

@@ -487,10 +487,12 @@ type Store
         execute
             transaction
             """UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory,
-                      workspace_access=@access, extra_dirs=@extraDirs, budget=coalesce(@budget,budget) WHERE id=@id;"""
+                      workspace_access=@access, extra_dirs=@extraDirs, budget=coalesce(@budget,budget),
+                      needs_binding=CASE WHEN @bound THEN 0 ELSE needs_binding END WHERE id=@id;"""
             (workspaceParameters next.workspace
              @ [
                  "@settings", box (StoreJson.encodeSettings next)
+                 "@bound", box next.providerProfile.IsSome
                  "@extraDirs", box (StoreJson.encodeExtraDirs next.extraDirs)
                  "@budget", optional budget
                  "@id", box id
@@ -525,7 +527,9 @@ type Store
         hasRow
             transaction
             """SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
-               AND (@requiringStep = 0 OR kind <> 'system') LIMIT 1;"""
+               AND (@requiringStep = 0 OR (kind <> 'system' AND seq < coalesce(
+                   (SELECT min(seq) FROM messages WHERE session_id=@session AND queued=1 AND run_state='held'),
+                   9223372036854775807))) LIMIT 1;"""
             [ "@session", box id; "@requiringStep", box requiringStep ]
 
 
@@ -633,12 +637,62 @@ type Store
 
     member internal _.WriteTransaction action = writeResult action
 
+    member _.StoreId = read StoreRuns.identity
+
+    member internal _.PrepareRestore() =
+        write (fun tx ->
+            StoreRuns.recover tx
+            // The archive owns history. Only a binding in the destination can supply authority.
+            execute
+                tx
+                """UPDATE sessions SET needs_binding=1,workspace_path=NULL,worktree_id=NULL,
+                   workspace_access=NULL,extra_dirs='[]',activated_tools='[]',
+                   settings=json_set(settings,'$.providerProfile',NULL,
+                       '$.mode',CASE json_extract(settings,'$.mode') WHEN @bypass THEN @default ELSE json_extract(settings,'$.mode') END,
+                       '$.escalation',CASE json_extract(settings,'$.escalation') WHEN @auto THEN @ask ELSE json_extract(settings,'$.escalation') END)"""
+                [
+                    "@bypass", box PermissionMode.Bypass.key
+                    "@default", box PermissionMode.Default.key
+                    "@auto", box EscalationPolicy.Auto.key
+                    "@ask", box EscalationPolicy.Ask.key
+                ]
+            |> ignore
+
+            // A restored store must not run a pending dispatch against the old workspace without user action.
+            execute
+                tx
+                "UPDATE group_wakes SET held=1 WHERE rowid IN (SELECT min(rowid) FROM group_wakes WHERE attached_seq IS NULL GROUP BY session_id)"
+                []
+            |> ignore
+
+            execute tx "UPDATE store_identity SET id=lower(hex(randomblob(16)))" []
+            |> ignore)
+
+    member _.LookupRun(key: RunKey) =
+        read (fun tx -> StoreRuns.lookup tx key)
+
+    member internal _.RecoverRuns() = write StoreRuns.recover
+
+    member internal _.ResumeRun input =
+        writeResult (fun tx -> StoreRuns.resume tx input)
+
+    member internal _.CancelQueued(session, input) =
+        write (fun tx -> StoreRuns.cancelQueued tx session input)
+
+    member internal _.BeginAttempt input =
+        write (fun tx -> StoreRuns.beginAttempt tx input)
+
+    member internal _.AnswerRun(input, answer) =
+        write (fun tx -> StoreRuns.answer tx input answer)
+
+    member internal _.FinishUnanswered(input, interrupted) =
+        write (fun tx -> StoreRuns.finishUnanswered tx input interrupted)
+
+    member internal _.FinishPrivate(id) =
+        write (fun tx -> StoreRuns.finishPrivate tx id)
+
     member internal _.HasPendingChildWork(id) =
-        read (fun tx ->
-            hasQueuedIn tx id true
-            || hasUnfinishedIn tx id
-            // A background task commits its outcome before it queues the notification.
-            || hasUnreportedBackgroundTask tx id)
+        read (fun tx -> hasQueuedIn tx id true || hasUnfinishedIn tx id)
 
     member _.DeliverChildReport(childId: SessionId, now: DateTimeOffset) =
         write (fun tx -> deliverChildReport tx childId now false)
@@ -794,16 +848,49 @@ type Store
     member internal _.CreateRootInput
         (settings, id, selector, title, budget, now, stage: SessionStaging, body, client, attached)
         =
-        createStagedRoot settings id selector title budget Set.empty now stage (fun tx session ->
-            session, admitClientInput tx id None attached client body now)
+        writeResult (fun tx ->
+            match replayReceipt tx id client with
+            | Error reason -> Error reason
+            | Ok(Some stored) -> Ok((sessionIn tx id |> Option.get), stored, false)
+            | Ok None ->
+                StoreRuns.capacity tx [ id ]
+                |> Result.bind (fun () ->
+                    createSession
+                        tx
+                        settings
+                        (SessionLineage.Root(Some selector))
+                        title
+                        now
+                        (Some id)
+                        budget
+                        false
+                        Set.empty)
+                |> Result.map (fun session ->
+                    let stored = admitClientInput tx id None attached client body now
+                    stage.Move(sessionDirectory id)
+                    session, stored, true))
+        |> Result.map (fun (session, stored, created) ->
+            if created then
+                stage.Committed()
+
+            session, stored, created)
 
     member internal _.CreateRootFork
-        (settings: Settings, id, selector, title, activated, now, stage: SessionStaging, messages)
+        (settings: Settings, id, selector, title, activated, now, stage: SessionStaging, source, messages)
         =
         let activated = Set.intersect settings.tools activated
 
         createStagedRoot settings id selector title None activated now stage (fun tx session ->
-            appendAfter tx id None (forkBodies messages) |> ignore
+            appendRootFork tx id messages
+            let (SessionId parent), (SessionId child) = source, id
+
+            execute
+                tx
+                """UPDATE sessions SET needs_binding=1 WHERE id=@id
+                          AND EXISTS(SELECT 1 FROM sessions WHERE id=@parent AND needs_binding=1)"""
+                [ "@id", box child; "@parent", box parent ]
+            |> ignore
+
             session)
 
     member this.ActivateTools(id: SessionId, names: string list) =
@@ -852,6 +939,7 @@ type Store
             now,
             fork: (SessionStaging * Message list) option,
             childId,
+            taskId,
             ?nonInteractive,
             ?reviewedMount
         ) =
@@ -869,23 +957,25 @@ type Store
             | Some owner when not (mountAllowed owner) -> Error "The requested worktree is unavailable."
             | Some _ when not (isOnBranch tx parent None true origin) -> Error "The calling turn is no longer active."
             | Some _ ->
-                createSession
-                    tx
-                    settings
-                    (SessionLineage.Child(parent, origin))
-                    None
-                    now
-                    (Some childId)
-                    None
-                    autoClose
-                    Set.empty
+                StoreRuns.capacity tx [ childId; parent ]
+                |> Result.bind (fun () ->
+                    createSession
+                        tx
+                        settings
+                        (SessionLineage.Child(parent, origin))
+                        None
+                        now
+                        (Some childId)
+                        None
+                        autoClose
+                        Set.empty)
                 |> Result.map (fun child ->
                     fork
                     |> Option.iter (fun (stage, messages) ->
                         appendChildFork tx childId messages
                         stage.Move(this.SessionDirectory childId))
 
-                    queueFromAgent tx child.id origin parent prompt (defaultArg nonInteractive false) now
+                    queueFromAgent tx taskId child.id origin parent prompt (defaultArg nonInteractive false) now
                     |> ignore
 
                     (sessionIn tx child.id).Value))
@@ -1010,10 +1100,10 @@ type Store
                         updateSettings transaction session next None
                         Ok()))
 
-    member internal _.CloseSessions(sessions, now, ?rewind) =
+    member internal _.CloseSessions(sessions, now, ?rewind, ?reporting) =
         write (fun transaction ->
             for session in sessions do
-                closeSession transaction session now
+                closeSession transaction session now (reporting = Some session)
 
             let owners =
                 match rewind with
@@ -1042,34 +1132,6 @@ type Store
             appendAfter transaction session current.head [ body, None, now ]
             |> List.exactlyOne)
 
-    member internal _.AppendTurnResults(session, replies, now, ?cancelled, ?notice, ?completed, ?groupYield) =
-        write (fun transaction ->
-            let current = sessionIn transaction session |> Option.get
-
-            for id in defaultArg cancelled [] do
-                setTaskState transaction id (TaskState.Done Outcome.Cancelled) now
-
-            for id, outcome in defaultArg completed [] do
-                let taskOutcome =
-                    match outcome with
-                    | Outcome.Returned [ Part.TodoList items ] ->
-                        Outcome.Returned [ Part.Text(TodoList.confirmation items) ]
-                    | _ -> outcome
-
-                setTaskState transaction id (TaskState.Done taskOutcome) now
-
-            let bodies =
-                [
-                    for call, reply in replies do
-                        MessageBody.Result(call, reply), None, now
-                    for reason in Option.toList notice do
-                        MessageBody.Notice reason, None, now
-                ]
-
-            groupYield |> Option.iter (GroupRows.completeWake transaction)
-
-            appendAfter transaction session current.head bodies)
-
     member internal _.AppendSummary(session, parent, summary, trailing: Message list, now) =
         write (fun transaction ->
             let copies =
@@ -1093,9 +1155,21 @@ type Store
 
             appendAfter transaction session parent ((MessageBody.Summary summary, None, now) :: copies))
 
-    member internal _.QueueFromAgent(child, origin, parent, prompt, now, ?nonInteractive) =
-        write (fun transaction ->
-            queueFromAgent transaction child origin parent prompt (defaultArg nonInteractive false) now)
+    member internal _.QueueFromAgent((TaskId call as taskId), child, origin, parent, prompt, now, ?nonInteractive) =
+        writeResult (fun tx ->
+            match sessionIn tx child with
+            | Some current when
+                current.parent = Some parent
+                && not current.closed
+                && isOnBranch tx parent None true origin
+                ->
+                if hasRow tx "SELECT 1 FROM messages WHERE id=@input" [ "@input", box call ] then
+                    Error "This task already delivered a child input."
+                else
+                    StoreRuns.capacity tx [ child; parent ]
+                    |> Result.map (fun () ->
+                        queueFromAgent tx taskId child origin parent prompt (defaultArg nonInteractive false) now)
+            | _ -> Error "The child or initiating branch is no longer available.")
 
     member internal _.AgentInputs(SessionId id) =
         read (fun transaction ->
@@ -1108,29 +1182,20 @@ type Store
     /// Stores input for the next step boundary and returns its receipt.
     member _.Queue(session, body: MessageBody, now: DateTimeOffset, ?client: ClientRequest) =
         writeResult (fun transaction ->
+            let admit admission =
+                match StoreRuns.heldReason transaction session with
+                | Some reason -> Error reason
+                | None ->
+                    StoreRuns.capacity transaction [ session ]
+                    |> Result.map (fun () -> queueMessage transaction session 1L admission body now)
+
             match client with
-            | None -> Ok(queueMessage transaction session 1L (Admission.Internal None) body now)
+            | None -> admit (Admission.Internal None)
             | Some request ->
                 match replayReceipt transaction session request with
                 | Ok(Some existing) -> Ok existing
                 | Error reason -> Error reason
-                | Ok None ->
-                    let (SessionId id) = session
-
-                    let full =
-                        query
-                            transaction
-                            """SELECT count(*) FROM
-                               (SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
-                                AND client_id IS NOT NULL LIMIT 64);"""
-                            [ "@session", box id ]
-                            (fun reader -> reader.GetInt64 0 = 64L)
-                        |> List.exactlyOne
-
-                    if full then
-                        Error "Too many queued inputs for this Session; wait for the current turn or interrupt it."
-                    else
-                        Ok(queueMessage transaction session 1L (Admission.Client request) body now))
+                | Ok None -> admit (Admission.Client request))
 
     member internal _.QueueWhenIdle(session, body, now, client: ClientRequest, binding, validate, budget, busy) =
         writeResult (fun transaction ->
@@ -1146,20 +1211,26 @@ type Store
                     || hasQueuedIn transaction session false
                     || hasUnfinishedIn transaction session
                     ->
-                    Error "The Session is busy."
+                    StoreRuns.heldReason transaction session
+                    |> Option.defaultValue "The Session is busy."
+                    |> Error
                 | Some current ->
                     let settings =
-                        match binding with
-                        | None -> Ok current.settings
-                        | Some change -> change current.settings |> Result.bind (validateBinding transaction current)
+                        match StoreRuns.unresolvedEdit transaction session, binding with
+                        | Some reason, _ -> Error reason
+                        | None, None -> Ok current.settings
+                        | None, Some change ->
+                            change current.settings |> Result.bind (validateBinding transaction current)
 
                     settings
                     |> Result.bind (fun next ->
                         validate ()
-                        |> Result.map (fun () ->
+                        |> Result.bind (fun () ->
                             if next <> current.settings || budget <> None then
                                 updateSettings transaction session next budget
 
+                            StoreRuns.capacity transaction [ session ])
+                        |> Result.map (fun () ->
                             let attached =
                                 match body with
                                 | MessageBody.Input(Source.User, _) -> true
@@ -1178,6 +1249,11 @@ type Store
     /// Attaches queued input after the head in arrival order and returns it.
     member _.AttachQueued(session) =
         write (fun tx -> attachQueued tx session)
+
+    member internal _.ActivateNext(session) =
+        write (fun tx ->
+            let rows = attachQueued tx session
+            rows, if rows.IsEmpty then None else StoreRuns.active tx session)
 
     member internal _.HasQueued(id, ?requiringStep: bool) =
         read (fun transaction -> hasQueuedIn transaction id (defaultArg requiringStep false))
@@ -1199,7 +1275,9 @@ type Store
                 transaction
                 (branch
                  + $" SELECT %s{storedMessageColumns} FROM messages WHERE id = @message AND session_id = @session
-                      AND (queued = 1 OR EXISTS (SELECT 1 FROM branch WHERE id = @message));")
+                      AND (queued = 1 OR (kind='assistant' AND origin_id IS NOT NULL)
+                           OR EXISTS (SELECT 1 FROM messages WHERE answer_id=@message AND session_id=@session)
+                           OR EXISTS (SELECT 1 FROM branch WHERE id = @message));")
                 parameters
                 readStoredMessage
             |> List.tryHead
@@ -1253,7 +1331,8 @@ type Store
             match sessionIn transaction id with
             | None -> Error "Session is unavailable."
             | Some session ->
-                let path = pathIn transaction id session.head true false @ queuedIn transaction id
+                let path =
+                    pathIn transaction id session.head true false @ queuedContextIn transaction id
 
                 match before with
                 | None -> Ok(session, path)
@@ -1731,7 +1810,67 @@ type Store
         this.ActivePath(session) |> Option.map snd |> Option.defaultValue []
 
     member internal _.CreateTask(session, call, state, turn: MessageId) =
-        write (fun transaction -> createTask transaction session turn call state)
+        write (fun transaction -> createTask transaction session turn call state false)
+
+    member internal _.CreateWorkerTask(current: Session, call, turn, detachable) =
+        write (fun tx ->
+            let destinations = current.id :: Option.toList current.parent
+            let reserved = detachable && Result.isOk (StoreRuns.capacity tx destinations)
+            createTask tx current.id turn call (TaskState.Active ActiveTaskState.Pending) reserved, reserved)
+
+    member internal _.SettleWorker(record: TaskRecord, outcome, facts, report, now) =
+        write (fun tx ->
+            match taskStateIn tx record.id with
+            | None -> Some Outcome.Cancelled, false
+            | Some(TaskState.Done prior) -> Some prior, false
+            | Some(TaskState.Active _) ->
+                let (TaskId id) = record.id
+
+                let reserved =
+                    report
+                    |> Option.filter (fun _ ->
+                        hasRow tx "SELECT 1 FROM tasks WHERE id=@task AND report_reserved=1" [ "@task", box id ])
+
+                setTaskStateWithFacts tx record.id (TaskState.Done outcome) now facts
+
+                match reserved, sessionIn tx record.session with
+                | Some parts, Some current when not current.closed && isOnBranch tx current.id None true record.turn ->
+                    let stored =
+                        queueMessage
+                            tx
+                            current.id
+                            1L
+                            (Admission.Internal None)
+                            (MessageBody.Input(Source.Task record.id, parts))
+                            now
+
+                    current.parent |> Option.iter (reserveParent tx stored.message.id)
+                    None, true
+                | _ -> None, false)
+
+    member internal _.GrantTask(id, target, now) =
+        write (fun tx -> StoreTasks.grant tx id target now)
+
+    member internal _.ExecutionBlocker session =
+        read (fun tx -> StoreRuns.executionBlocker tx session)
+
+    member internal _.PendingEdits() =
+        read (fun tx ->
+            query
+                tx
+                "SELECT task_id, path FROM edit_claims ORDER BY rowid LIMIT @max"
+                [ "@max", box StoreTasks.maxEditClaims ]
+                (fun row -> row.GetString 0, row.GetString 1))
+
+    member internal _.EditPath id =
+        read (fun tx ->
+            query tx "SELECT path FROM edit_claims WHERE task_id=@id" [ "@id", box id ] (fun row -> row.GetString 0)
+            |> List.tryHead)
+
+    member internal _.ReconcileEdit(id, path) =
+        write (fun tx ->
+            execute tx "DELETE FROM edit_claims WHERE task_id=@id AND path=@path" [ "@id", box id; "@path", box path ] =
+                1)
 
     /// Moves a task to a new state, stamping start and finish times. Returns the previous state.
     member internal _.SetTaskState(id, state, now, ?facts) =
@@ -1787,6 +1926,14 @@ type Store
                     (fun reader -> reader.GetString 0)
 
             let json = StoreJson.strings removed
+
+            execute
+                transaction
+                """INSERT INTO retired_commands(id,input_id,attempts)
+                   SELECT client_id, CASE WHEN run_state='answered' THEN id END, attempts FROM messages
+                   WHERE client_id IS NOT NULL AND session_id IN (SELECT value FROM json_each(@ids))"""
+                [ "@ids", box json ]
+            |> ignore
 
             execute
                 transaction

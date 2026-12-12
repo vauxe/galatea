@@ -105,6 +105,13 @@ module Rule =
 module Permissions =
     let empty = { deny = []; ask = []; allow = [] }
 
+    /// Saving "Always allow" can extend the allow list while the reviewed call is waiting.
+    let preservesReview (previous: Rules) (current: Rules) =
+        previous.deny = current.deny
+        && previous.ask = current.ask
+        && (previous.allow = current.allow
+            || Set.isSubset (Set.ofList previous.allow) (Set.ofList current.allow))
+
     /// The text form that `Rule.parse` reads.
     let format (rule: Rule) =
         match rule.pattern with

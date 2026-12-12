@@ -87,7 +87,7 @@ let groupTests =
                     do! settle f
             }
 
-        testCaseTask "failed wake probing parks its pending wake until another explicit post"
+        testCaseTask "failed wake probing parks its pending wake until explicit Continue"
         <| fun () ->
             task {
                 let mutable probes = 0
@@ -120,9 +120,13 @@ let groupTests =
                 Expect.isNonEmpty (f.store.GroupPendingWakes id) "the wake remains recoverable"
                 broken <- false
                 f.model.Reply(fun _ -> turn "recovered" [])
-                post f "retry" (one "lead") |> ignore
+                post f "does not release the hold" GroupDispatch.NoteOnly |> ignore
                 do! settle f
-                Expect.isEmpty (f.store.GroupPendingWakes id) "explicit post resumes delivery"
+                Expect.equal probes 1 "a note cannot resume the blocked reader"
+                f.host.ContinueGroup id |> Result.defaultWith failtest
+                do! settle f
+                Expect.equal probes 2 "one deliberate retry"
+                Expect.isEmpty (f.store.GroupPendingWakes id) "Continue resumes the held receipt"
             }
 
         testCaseTask "bounded agent relay preserves posts and resets on human posts and Continue"
@@ -132,7 +136,7 @@ let groupTests =
                 create f [ "lead", true; "peer", false ] |> ignore
 
                 let notice =
-                    "Automatic Group relay paused after 1 consecutive agent hops. Post a message or use Continue to resume."
+                    "Automatic Group relay paused after 1 consecutive agent hops. Dispatch to a member or use Continue to resume."
 
                 for round in 1..3 do
                     let before = (history f).Length
@@ -303,7 +307,7 @@ let groupTests =
                 Expect.isEmpty (f.store.GroupPendingWakes id) "no pending wake after the natural reply"
             }
 
-        testCaseTask "group_post yields a member's private turn despite a failed call and a background leaf"
+        testCaseTask "private input cannot publish or yield through group_post even with a background leaf"
         <| fun () ->
             task {
                 let run, release = gate (), gate ()
@@ -362,6 +366,7 @@ let groupTests =
                             call "work" "probe" "{}"
                         ])
 
+                f.model.Reply(fun _ -> turn "private follow-up" [])
                 post f "start" (one "lead") |> ignore
 
                 try
@@ -374,14 +379,19 @@ let groupTests =
                     finishWake.SetResult()
                     do! run.Task.WaitAsync within
                     let! idle = whenStepsIdle f.host f.store within
-                    Expect.isTrue idle "the private turn yields while the leaf is still running"
+                    Expect.isTrue idle "the private turn ends while the leaf is still running"
 
-                    Expect.equal
-                        (history f |> List.map _.content)
-                        [ "start"; "Group reply"; "handoff" ]
-                        "one Group reply and one private post"
+                    Expect.equal (history f |> List.map _.content) [ "start"; "Group reply" ] "no private post"
 
-                    Expect.hasLength f.model.Requests 2 "the private turn did not continue after the batch"
+                    Expect.isTrue
+                        (f.Bodies lead
+                         |> List.exists (function
+                             | MessageBody.Result("handoff", TaskReply.Finished(Outcome.Failed reason)) ->
+                                 reason.Contains("active Group turn", StringComparison.Ordinal)
+                             | _ -> false))
+                        "the denied post has a durable result"
+
+                    Expect.hasLength f.model.Requests 3 "the refused private post cannot yield"
                     f.model.Reply(fun _ -> turn "background follow-up" [])
                 finally
                     finishWake.TrySetResult() |> ignore
@@ -734,10 +744,37 @@ let groupTests =
                 Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
                 Expect.isEmpty (f.store.GroupPendingWakes id) "completed wake"
             }
+        testCaseTask "only the last ordered call can publish and yield"
+        <| fun () ->
+            task {
+                use f = fixture (fun c -> c)
+                create f [ "first", false ] |> ignore
+
+                f.model.Reply(fun _ ->
+                    turn
+                        ""
+                        [
+                            call "early" "group_post" """{"message":"early","wait":true}"""
+                            call "last" "group_post" """{"message":"last","wait":true}"""
+                        ])
+
+                post f "start" (one "first") |> ignore
+                do! settle f
+                Expect.equal (history f |> List.map _.content) [ "start"; "last" ] "no rejected post"
+                Expect.hasLength f.model.Requests 1 "the last call yielded"
+
+                Expect.isTrue
+                    (f.Bodies(sid "first")
+                     |> List.exists (function
+                         | MessageBody.Result("early", TaskReply.Finished(Outcome.Failed reason)) ->
+                             reason.Contains("last ordered", StringComparison.Ordinal)
+                         | _ -> false))
+                    "the earlier call failed before publishing"
+            }
         for terminalYield in [ true; false ] do
             let name =
                 if terminalYield then
-                    "a note-only terminal yield survives restart at tool-result commit"
+                    "a terminal yield is durable when the first public post event arrives"
                 else
                     "a natural Group reply settles its wake at assistant commit"
 
@@ -755,12 +792,7 @@ let groupTests =
 
                                         let committed =
                                             match event with
-                                            | Event.MessageAppended {
-                                                                        message = {
-                                                                                      body = MessageBody.Result("yield",
-                                                                                                                _)
-                                                                                  }
-                                                                    } -> terminalYield
+                                            | Event.GroupMessage { content = "handoff" } -> terminalYield
                                             | Event.MessageAppended {
                                                                         message = {
                                                                                       session = session
@@ -809,6 +841,17 @@ let groupTests =
                     Expect.hasLength f.model.Requests 1 "only the explicit recipient runs"
                     use store = Store.Open(restartDir f.directory)
                     Expect.isEmpty (store.GroupPendingWakes id) "wake settled atomically"
+
+                    if terminalYield then
+                        Expect.isTrue
+                            (store.Path(sid "first")
+                             |> List.exists (fun m ->
+                                 match m.body with
+                                 | MessageBody.Result("yield", TaskReply.Finished(Outcome.Returned _)) -> true
+                                 | _ -> false))
+                            "public visibility includes the result"
+
+                        Expect.isEmpty (store.UnfinishedTasks(sid "first")) "the batch was sealed"
 
                     let model = FakeModel()
 
@@ -975,7 +1018,7 @@ let groupTests =
                 create f [ "a", true; "c", false ] |> ignore
 
                 let enqueue dispatch =
-                    f.store.PostGroupMessage(id, GroupPoster.User, "request", dispatch, f.config.clock ())
+                    f.store.PostGroupMessage(id, "request", dispatch, f.config.clock ())
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -1008,6 +1051,56 @@ let groupTests =
                      |> List.map _.handle)
                     [ "c" ]
                     "only pending work ran"
+            }
+        testCaseTask "group_read pages complete posts and sees a same-batch post only after commit"
+        <| fun () ->
+            task {
+                use f = fixture (fun c -> c)
+                create f [ "reader", false ] |> ignore
+                let reader = sid "reader"
+                let large = String.replicate 4096 "🌐"
+
+                for _ in 1..4 do
+                    post f large GroupDispatch.NoteOnly |> ignore
+
+                let page = GroupTimeline.readPage 32 (history f)
+                Expect.isLessThanOrEqual (GroupTimeline.bytes page) 65536 "UTF-8 page bound"
+                Expect.stringContains page (large + "\n[next_after=3]") "a complete post precedes the cursor"
+                Expect.isFalse (page.Contains("[#4]", StringComparison.Ordinal)) "next post starts on the next page"
+
+                f.model.Reply(fun _ ->
+                    turn
+                        ""
+                        [
+                            call "post" "group_post" """{"message":"new"}"""
+                            call "read" "group_read" """{"after":4}"""
+                            call "oversized" "group_read" """{"limit":65}"""
+                        ])
+
+                f.model.Reply(fun _ ->
+                    turn
+                        ""
+                        [
+                            call "page" "group_read" """{"after":4,"limit":1}"""
+                            call "next" "group_read" """{"after":5}"""
+                        ])
+
+                f.model.Reply(fun _ -> turn "" [])
+                post f "start" (one "reader") |> ignore
+                do! settle f
+
+                let result id =
+                    f.Bodies reader
+                    |> List.pick (function
+                        | MessageBody.Result(key, TaskReply.Finished outcome) when key = id -> Some outcome
+                        | _ -> None)
+
+                let returned text = Outcome.Returned [ Part.Text text ]
+                Expect.equal (result "read") (returned "[#5] @You: start") "no uncommitted sibling"
+                Expect.equal (result "oversized") (Outcome.Failed "Invalid group_read arguments.") "bounded request"
+                Expect.equal (result "page") (returned "[#5] @You: start\n[next_after=5]") "row limit"
+                Expect.equal (result "next") (returned "[#6] @reader: new") "committed post"
+                Expect.equal (f.store.GroupMember reader).Value.deliveredSeq 5L "manual reads do not acknowledge"
             }
         testCaseTask "continue follows a removed speaker and explicit group_read leaves the delivery cursor alone"
         <| fun () ->
@@ -1059,7 +1152,7 @@ let groupTests =
                     use f = fixture (fun c -> c)
                     create f [ "first", true; "next", false ] |> ignore
 
-                    f.store.PostGroupMessage(id, GroupPoster.User, "pending", one "first", f.config.clock ())
+                    f.store.PostGroupMessage(id, "pending", one "first", f.config.clock ())
                     |> Result.defaultWith failtest
                     |> ignore
 

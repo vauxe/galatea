@@ -11,7 +11,7 @@ open ProtocolCodecs
 
 module J = JsonCodec
 
-let version = 8
+let version = 9
 
 [<Struct; NoEquality; NoComparison>]
 type private Name =
@@ -449,13 +449,21 @@ let private writeRequest w =
     | Request.Answer(id, session, question, text) ->
         writeRequestFrame w id "session.answer" answerArgs (struct (session, question, text))
     | Request.QuitAgent id -> writeRequestFrame w id "host.quit" emptyObject ()
+    | Request.Run(id, request) -> writeRequestFrame w id "run" runRequest request
     | Request.Message m ->
         writeRequestFrame
             w
             m.id
             "session.message"
             messageArgs
-            (struct (m.text, m.attachments, m.context_only, m.admission, m.target, m.json_schema, m.non_interactive))
+            (struct (m.text,
+                     m.attachments,
+                     m.context_only,
+                     m.admission,
+                     m.target,
+                     m.json_schema,
+                     m.non_interactive,
+                     m.command))
     | Request.GetSession(id, target) -> writeRequestFrame w id "session.get" getTarget target
     | Request.ContinueSession(id, workdir) -> writeRequestFrame w id "session.continue" continueWorkdir workdir
     | Request.Sessions(id, query) -> writeRequestFrame w id "session.list" sessionsQuery query
@@ -515,8 +523,11 @@ let private readRequest path element =
     | Some "host.quit" ->
         let struct (id, ()) = readRequestFrame row emptyObject &failure
         finish failure (Request.QuitAgent id)
+    | Some "run" ->
+        let struct (id, request) = readRequestFrame row runRequest &failure
+        finish failure (Request.Run(id, request))
     | Some "session.message" ->
-        let struct (id, struct (text, paths, contextOnly, admission, target, schema, nonInteractive)) =
+        let struct (id, struct (text, paths, contextOnly, admission, target, schema, nonInteractive, command)) =
             readRequestFrame row messageArgs &failure
 
         finish
@@ -530,6 +541,7 @@ let private readRequest path element =
                     admission = admission
                     target = target
                     json_schema = schema
+                    command = command
                     non_interactive = nonInteractive
                 })
     | Some "session.list" ->
@@ -740,6 +752,7 @@ let private writeReply (w: Utf8JsonWriter) id payload =
     w.WriteStartObject()
 
     match payload with
+    | HostReply.Run run -> writeReplyField w "run" itemsName runSnapshot run
     | HostReply.History(session, items) ->
         writeField w sessionName identity session
         writeReplyField w "session.history" itemsName historyReply items
@@ -1019,6 +1032,7 @@ let private readReplyBody
                 readResultField envelope row resultItems availableModelsReply &envelopeFailure &failure
             )
         )
+    | "run" -> ValueSome(HostReply.Run(readResultField envelope row resultItems runSnapshot &envelopeFailure &failure))
     | "session.message" ->
         ValueSome(readAdmission envelope row AdmissionKind.Message recordIdentity &envelopeFailure &failure)
     | "session.control" ->

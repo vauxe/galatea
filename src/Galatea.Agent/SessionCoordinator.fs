@@ -7,25 +7,27 @@ open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
-type internal YieldSignal() =
+type internal YieldSignal(lastOrdered: string option) =
     let mutable requested = 0
-    let mutable groupPostRequested = 0
     member _.Request() = Volatile.Write(&requested, 1)
-    member _.RequestGroupPost() = Volatile.Write(&groupPostRequested, 1)
     member _.IsRequested = Volatile.Read(&requested) <> 0
-    member _.GroupPostRequested = Volatile.Read(&groupPostRequested) <> 0
+    member _.IsLastOrdered call = lastOrdered = Some call
 
 [<RequireQualifiedAccess>]
-[<NoEquality; NoComparison>]
-type internal SettledCallReply =
-    | Answered of TaskReply
-    | Inline of TaskId * Outcome
+type internal ReviewedTarget =
+    | Other of Target
+    | Edit of path: string * revision: EditRevision * settings: Settings * rules: Rules
+
+    member this.Target =
+        match this with
+        | ReviewedTarget.Other target -> target
+        | ReviewedTarget.Edit(path, _, _, _) -> Target.Path path
 
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
 type internal CallReply =
-    | Settled of SettledCallReply
-    | Waiting of TaskId * reviewedTarget: Target * adapter: ToolAdapter option
+    | Settled of BatchReply
+    | Waiting of TaskId * reviewedTarget: ReviewedTarget * adapter: ToolAdapter option
 
 [<NoEquality; NoComparison>]
 type internal SuspendedTurn =
@@ -831,6 +833,9 @@ type internal SessionCoordinator(publish: Event -> unit) =
     member _.FinishPromptNotification(id) =
         owner.Settle(fun () -> editTask id (fun task -> { task with prompt = None }))
 
+    member _.ClientTurn(id) =
+        owner.ReadOrChange(fun () -> live id |> clientTurn)
+
     member _.HasClientTurn(id) =
         owner.ReadOrChange(fun () -> (live id |> clientTurn).IsSome)
 
@@ -912,11 +917,11 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     preferOrdinary = true
                 }))
 
-    member _.SetGroupPost(id, post, ?group) =
+    member _.SetGroupPost(id, post) =
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
                 match state.activeTurn with
-                | Some(ActiveTurn.Group turn) when group |> Option.forall ((=) turn.wake.groupId) ->
+                | Some(ActiveTurn.Group turn) ->
                     { state with
                         activeTurn = Some(ActiveTurn.Group { turn with post = post })
                     }
@@ -1207,6 +1212,9 @@ type internal SessionCoordinator(publish: Event -> unit) =
     member _.AbandonInlineWait(id) =
         owner.Settle(fun () -> editTask id (fun state -> { state with inlineReply = None }))
 
+    member _.WaitingInline id =
+        owner.ReadOrChange(fun () -> (taskLive id).inlineReply.IsSome)
+
     /// Returns the result if completion needs to notify the Session.
     member _.FinishTask(id, outcome) =
         owner.Settle(fun () ->
@@ -1223,12 +1231,13 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     /// Returns the inline result if completion won the race.
     member _.EndInlineWait(id) =
-        owner.Settle(fun () ->
-            match (taskLive id).inlineReply with
-            | Some reply ->
-                editTask id (fun state -> { state with inlineReply = None })
+        run (fun () ->
+            owner.Settle(fun () ->
+                match (taskLive id).inlineReply with
+                | Some reply ->
+                    editTask id (fun state -> { state with inlineReply = None })
 
-                match reply with
-                | InlineReply.Finished outcome -> Some outcome
-                | InlineReply.Waiting -> None
-            | None -> None)
+                    match reply with
+                    | InlineReply.Finished outcome -> Some outcome
+                    | InlineReply.Waiting -> None
+                | None -> None))

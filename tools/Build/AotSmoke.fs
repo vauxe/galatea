@@ -55,7 +55,9 @@ let private configure token repo root data url terminal cli =
                 do! term.Expect(@"environment\s*key\s*is\s*ready", 12.)
                 term.Send "\r"
                 do! term.Expect(@"Save\s*&\s*launch", 12.)
-                do! term.Expect(@"gpt-4o", 12.)
+                // The PTY transcript may contain only the changed suffix when the previous row
+                // already showed "gpt-". Verify the full saved model in config.json below.
+                do! term.Expect(@"\b4o\b", 12.)
                 term.Send "\u0013"
                 do! term.Expect(@"Model\s*saved", 12.)
                 let! status = cli [ "status"; "--json" ]
@@ -273,7 +275,7 @@ let run token repo binary root =
             File.Delete(store + suffix)
 
         do
-            use file = File.OpenRead(path repo "tests/Galatea.Agent.Tests/Golden/v5.sqlite.gz")
+            use file = File.OpenRead(path repo "tests/Galatea.Agent.Tests/Golden/v10.sqlite.gz")
             use gzip = new GZipStream(file, CompressionMode.Decompress)
             use database = File.Create store
             gzip.CopyTo database
@@ -304,7 +306,7 @@ let run token repo binary root =
         require
             (listing.StartsWith("golden\tidle\t", StringComparison.Ordinal)
              && listing.TrimEnd().EndsWith("\t/work", StringComparison.Ordinal))
-            $"Unexpected frozen v5 list: {listing}"
+            $"Unexpected frozen v10 list: {listing}"
 
         do! AotProvider.verify server cli work
         let marker = readJson (path root "mcp.pid")
@@ -369,14 +371,11 @@ let run token repo binary root =
                     "-readonly"
                     "-noheader"
                     path restored "agent/galatea.sqlite"
-                    "PRAGMA user_version; PRAGMA journal_mode; SELECT extra_dirs FROM sessions WHERE id='golden'; "
+                    "PRAGMA user_version; PRAGMA journal_mode; SELECT extra_dirs,workspace_path,worktree_id,needs_binding,json_extract(settings,'$.providerProfile') FROM sessions WHERE id='golden'; "
                     + AotProvider.sql
                 ]
 
-        let extraDirs =
-            """[{"path":"/extra/reference","access":"read_only"},{"path":"/extra/output","access":"read_write"}]"""
-
-        require (result = $"5\nwal\n{extraDirs}\nfts-golden\n") $"Unexpected restored SQLite rows: {result}"
+        require (result = "10\nwal\n[]|||1|\nfts-golden\n") $"Unexpected restored SQLite rows: {result}"
         noChildren ()
-        printfn "Clean stop: host exit 0, socket and descendants gone; restored WAL/FTS5 v5 row"
+        printfn "Clean stop: host exit 0, socket and descendants gone; restored WAL/FTS5 v10 row"
     }

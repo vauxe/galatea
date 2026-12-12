@@ -238,7 +238,7 @@ module internal PrintClient =
         }
 
     type RunOutput(format: PrintFormat, output: TextWriter) =
-        let textBuffer = StringBuilder()
+        let mutable answer = ""
         let mutable needsNewline = false
         let mutable target: (string * string) option = None
         let mutable tokens = 0L
@@ -257,32 +257,14 @@ module internal PrintClient =
                 output.WriteLine(Protocol.encode notification)
                 output.Flush()
 
-        member private _.WriteText(text: string) =
-            if text.Length > 0 then
-                output.Write text
-                output.Flush()
-                needsNewline <- not (text.EndsWith('\n'))
-
-        member this.Delta(text: string) =
-            if format = PrintFormat.Text then
-                this.WriteText text
-                textBuffer.Append text |> ignore
-
-        member this.Commit(text: string) =
+        member _.Commit(text: string) =
             match format with
-            | PrintFormat.Json ->
-                textBuffer.Append text |> ignore
-                Ok()
-            | PrintFormat.Text ->
-                let prefix = textBuffer.ToString()
-                textBuffer.Clear() |> ignore
-
-                if text.StartsWith(prefix, StringComparison.Ordinal) then
-                    this.WriteText(text.Substring prefix.Length)
-                    Ok()
-                else
-                    Error "The streamed reply diverged from the committed reply."
-            | PrintFormat.StreamJson -> Ok()
+            | PrintFormat.Json -> answer <- text
+            | PrintFormat.Text when text.Length > 0 ->
+                output.Write text
+                needsNewline <- not (text.EndsWith('\n'))
+            | PrintFormat.Text
+            | PrintFormat.StreamJson -> ()
 
         member _.Finish(outcome: Result<unit, string>) =
             match format with
@@ -300,7 +282,7 @@ module internal PrintClient =
                         w.WriteString("selector", target |> Option.map snd |> Option.toObj)
                         w.WriteString("session_id", target |> Option.map fst |> Option.toObj)
                         w.WriteString("status", status)
-                        w.WriteString("text", textBuffer.ToString())
+                        w.WriteString("text", answer)
                         w.WriteNumber("tokens_charged", tokens)
 
                         match outcome, structuredOutput with
@@ -361,7 +343,7 @@ module internal PrintClient =
                 Task.FromResult(Ok notification)
             | _ -> CliRequest.read connection cancellation
 
-    let private retainedText connection cancellation session id observe (buffer: TurnBuffer) =
+    let private retainedText connection cancellation session id =
         let record = RecordId.create id
         let text = StringBuilder()
 
@@ -382,14 +364,7 @@ module internal PrintClient =
                         }
                     )
 
-                match! CliRequest.exchangeTracked connection cancellation cancellation observe request with
-                | Error(CliRequest.ExchangeError.Disconnected _ as failure) -> return Error failure
-                | _ when buffer.Overflow ->
-                    return
-                        Error(
-                            CliRequest.ExchangeError.InvalidReply
-                                "Too much output arrived while reading the committed reply."
-                        )
+                match! CliRequest.send connection cancellation request with
                 | Ok(ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice))) when
                     slice.record = record
                     && slice.field = RecordField.Text
@@ -401,15 +376,49 @@ module internal PrintClient =
                         return Ok(text.ToString())
                     else
                         return! read slice.range_end (Some slice.total_bytes)
-                | Ok _ ->
-                    return
-                        Error(
-                            CliRequest.ExchangeError.InvalidReply "The host returned an invalid committed reply range."
-                        )
+                | Ok _ -> return Error "The host returned an invalid committed reply range."
                 | Error failure -> return Error failure
             }
 
         read 0L None
+
+    let private disposition (run: RunSnapshot) =
+        let input = run.storeId + "/" + run.inputId
+
+        match run.status with
+        | RunStatus.Answered answer -> Ok answer
+        | RunStatus.Queued -> Error $"Run {input} is queued."
+        | RunStatus.Held -> Error $"Run held. Resume with galatea resume-run {input}"
+        | RunStatus.Active -> Error $"Run {input} is active."
+        | RunStatus.Failed -> Error $"Run {input} failed."
+        | RunStatus.Interrupted -> Error $"Run {input} was interrupted."
+        | RunStatus.Cancelled -> Error $"Run {input} was cancelled."
+
+    let resultOf storeId request connection cancellation (output: TextWriter) =
+        task {
+            match! CliRequest.send connection cancellation (Request.Run(CliRequest.id (), request)) with
+            | Error reason -> return Error reason
+            | Ok(ServerFrame.Reply(_, HostReply.Run run)) when run.storeId = storeId ->
+                match request with
+                | RunRequest.Resume _ ->
+                    output.WriteLine(run.storeId + "/" + run.inputId)
+                    return Ok()
+                | RunRequest.Lookup _ ->
+                    match disposition run with
+                    | Error reason -> return Error reason
+                    | Ok answer ->
+                        match! retainedText connection cancellation run.sessionId answer with
+                        | Error failure -> return Error failure
+                        | Ok text ->
+                            output.Write text
+
+                            if text.Length > 0 && not (text.EndsWith('\n')) then
+                                output.WriteLine()
+
+                            return Ok()
+            | Ok(ServerFrame.Reply(_, HostReply.Run _)) -> return Error "The command belongs to a different store."
+            | Ok _ -> return Error Response.mismatch
+        }
 
     let private awaitTurn
         (connection: IClientConnection)
@@ -423,135 +432,144 @@ module internal PrintClient =
         =
         task {
             let mutable attached = false
-            let mutable stepDelta = false
-            let mutable failure = None
-            let mutable settled = false
-            let mutable finalAssistantText = None
+            let mutable preview = None
+            let mutable notice = None
+            let mutable refresh = false
+            let mutable outcome = None
 
-            let commit text =
-                stepDelta <- false
-
-                if schema.IsSome then
-                    finalAssistantText <- Some text
-                else
-                    match output.Commit text with
-                    | Ok() -> ()
-                    | Error reason ->
-                        failure <- Some reason
-                        settled <- true
-
-            let recordPending notification =
-                buffer.Add notification
-
-                if buffer.Ended then
-                    disarm ()
-
-            while not settled do
-                cancellation.ThrowIfCancellationRequested()
-
-                match! buffer.Read(connection, cancellation) with
-                | Error reason ->
-                    failure <- Some reason
-                    settled <- true
-                    disarm ()
-                | Ok notification when belongs session notification ->
+            let observe notification =
+                if belongs session notification && not refresh then
                     match notification with
+                    | ServerFrame.Event(HostEvent.TurnFinished(_, input)) ->
+                        if input = receipt then
+                            disarm ()
+                            output.Notification notification
+                            refresh <- true
                     | ServerFrame.Event(HostEvent.Session snapshot) ->
                         output.Tokens snapshot.tokens_charged
 
-                        if
-                            attached
-                            || snapshot.state = SessionRunState.Waiting
-                            || snapshot.state = SessionRunState.Closed
-                        then
+                        if attached || snapshot.state = SessionRunState.Closed then
                             output.Notification notification
 
                         match snapshot.state with
                         | SessionRunState.Waiting when attached ->
-                            failure <-
+                            let question = snapshot.question |> Option.map _.text |> Option.defaultValue ""
+
+                            outcome <-
                                 Some(
-                                    "The headless turn needs an interactive answer. "
-                                    + (snapshot.question |> Option.map _.text |> Option.defaultValue "")
-                                    + "\nUse an interactive Session to answer the pending question."
+                                    Error(
+                                        "The headless turn needs an interactive answer. "
+                                        + question
+                                        + "\nUse an interactive Session to answer the pending question."
+                                    )
                                 )
-
-                            settled <- true
                         | SessionRunState.Closed ->
-                            failure <- Some "The Session closed during the headless turn."
-                            settled <- true
                             disarm ()
+                            refresh <- true
                         | _ -> ()
-                    | ServerFrame.Event(HostEvent.TurnFinished(_, input)) when input = receipt ->
-                        disarm ()
-                        output.Notification notification
-
-                        if stepDelta && (output.ReadsText || schema.IsSome) then
-                            failure <- Some "The Session settled after streaming without a committed reply."
-
-                        settled <- true
-                    | ServerFrame.Event(HostEvent.TurnFinished _) -> ()
                     | ServerFrame.Event(HostEvent.Message {
                                                               id = id
-                                                              body = MessageContent.Input(_, _, false)
-                                                          }) when id = receipt && not attached ->
-                        attached <- true
-                        output.Notification notification
+                                                              body = MessageContent.Input(InputSource.User, _, false)
+                                                          }) ->
+                        if attached && id <> receipt then
+                            refresh <- true
+
+                        attached <- id = receipt
+
+                        if attached then
+                            output.Notification notification
                     | _ when attached ->
                         output.Notification notification
 
                         match notification with
-                        | ServerFrame.Event(HostEvent.Delta(_, _, reasoning, text)) when text.Length > 0 ->
-                            stepDelta <- true
-
-                            if not reasoning && schema.IsNone then
-                                output.Delta text
                         | ServerFrame.Event(HostEvent.Message {
                                                                   id = id
-                                                                  body = MessageContent.Assistant(content, _, calls)
-                                                              }) ->
-                            stepDelta <- false
-                            finalAssistantText <- None
-
-                            if (schema.IsNone && output.ReadsText) || (schema.IsSome && calls.IsEmpty) then
-                                if content.complete then
-                                    content.parts
-                                    |> List.choose (function
-                                        | HistoryPart.Text text
-                                        | HistoryPart.Saved(_, text, _) -> Some text
-                                        | HistoryPart.Image _ -> None)
-                                    |> String.concat ""
-                                    |> commit
-                                else
-                                    match! retainedText connection cancellation session id recordPending buffer with
-                                    | Ok text -> commit text
-                                    | Error reason ->
-                                        failure <- Some reason.text
-                                        settled <- true
-
-                                        match reason with
-                                        | CliRequest.ExchangeError.Disconnected _ -> disarm ()
-                                        | _ -> ()
-                        | ServerFrame.Event(HostEvent.Message { body = MessageContent.Notice notice }) ->
-                            stepDelta <- false
-                            failure <- Some notice.text
+                                                                  body = MessageContent.Assistant(content, _, [])
+                                                              }) when content.complete ->
+                            preview <- Some(id, content.parts)
+                        | ServerFrame.Event(HostEvent.Message { body = MessageContent.Notice problem }) ->
+                            notice <- Some problem.text
                         | _ -> ()
                     | _ -> ()
-                | Ok _ -> ()
 
-            return
-                match failure, schema, finalAssistantText with
-                | Some reason, _, _ -> Error reason
-                | None, None, _ -> Ok()
-                | None, Some _, None -> Error "No final assistant reply was committed for JSON schema validation."
-                | None, Some schema, Some text ->
+            // A replay may have no live events. A missing finish must also be detected on a busy stream.
+            while outcome.IsNone do
+                use timer = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                timer.CancelAfter(TimeSpan.FromSeconds 1.)
+
+                while outcome.IsNone && not refresh && not timer.IsCancellationRequested do
+                    try
+                        match! buffer.Read(connection, timer.Token) with
+                        | Ok notification -> observe notification
+                        | Error reason ->
+                            disarm ()
+                            outcome <- Some(Error reason)
+                    with :? OperationCanceledException when timer.IsCancellationRequested ->
+                        ()
+
+                cancellation.ThrowIfCancellationRequested()
+
+                if outcome.IsNone then
+                    let released = refresh
+                    let query = Request.Run(CliRequest.id (), RunRequest.Lookup(RunKey.Input receipt))
+
+                    match! CliRequest.exchange connection cancellation cancellation observe query with
+                    | Ok(ServerFrame.Reply(_, HostReply.Run run)) when run.sessionId = session ->
+                        match run.status with
+                        | RunStatus.Queued
+                        | RunStatus.Active ->
+                            if released then
+                                disarm ()
+
+                                outcome <-
+                                    Some(
+                                        Error
+                                            $"The host released input {run.storeId}/{receipt} without recording its outcome."
+                                    )
+                        | RunStatus.Failed when notice.IsSome ->
+                            disarm ()
+                            outcome <- Some(Error notice.Value)
+                        | _ ->
+                            disarm ()
+                            outcome <- Some(disposition run)
+                    | Ok _ -> outcome <- Some(Error Response.mismatch)
+                    | Error reason ->
+                        cancellation.ThrowIfCancellationRequested()
+                        disarm ()
+                        outcome <- Some(Error reason)
+
+            match outcome.Value with
+            | Error reason -> return Error reason
+            | Ok _ when not output.ReadsText && schema.IsNone -> return Ok()
+            | Ok answer ->
+                let! text =
+                    match preview with
+                    | Some(id, parts) when id = answer ->
+                        parts
+                        |> List.choose (function
+                            | HistoryPart.Text text
+                            | HistoryPart.Saved(_, text, _) -> Some text
+                            | HistoryPart.Image _ -> None)
+                        |> String.concat ""
+                        |> Ok
+                        |> Task.FromResult
+                    | _ -> retainedText connection cancellation session answer
+
+                return
                     result {
-                        let! value =
-                            JsonSchema.validateOutput schema text
-                            |> Result.mapError (fun reason ->
-                                "The final assistant reply failed JSON schema validation: " + reason)
+                        let! text = text
 
-                        do! output.Commit text
-                        output.StructuredOutput value
+                        match schema with
+                        | Some schema ->
+                            let! value =
+                                JsonSchema.validateOutput schema text
+                                |> Result.mapError (fun reason ->
+                                    "The final assistant reply failed JSON schema validation: " + reason)
+
+                            output.StructuredOutput value
+                        | None -> ()
+
+                        output.Commit text
                     }
         }
 
@@ -614,18 +632,18 @@ module internal PrintClient =
             | _ -> return outcome
         }
 
-    let private resolveTarget connection cancellation headlessFork selection =
+    let private resolveTarget connection cancellation headlessFork canReplay selection =
         task {
             match! resolveSelection ignore (Some headlessFork) connection cancellation selection with
             | Error reason -> return Error reason
             | Ok(Some { group_id = Some _ }) ->
                 return Error "This Session belongs to a Group. Post in the Group instead."
-            | Ok(Some { state = SessionRunState.Running }) ->
+            | Ok(Some { state = SessionRunState.Running }) when not canReplay ->
                 return Error "Session is currently running. Wait for it to finish or stop it before submitting input."
             | Ok(Some {
                           state = SessionRunState.Waiting
                           question = question
-                      }) ->
+                      }) when not canReplay ->
                 let detail =
                     question
                     |> Option.map (fun prompt -> " " + prompt.text)
@@ -685,6 +703,7 @@ module internal PrintClient =
                 admission = MessageAdmission.RequireIdle overrides
                 non_interactive = true
                 json_schema = options.jsonSchema
+                command = options.command
             }
 
     let private admissionTimeout = TimeSpan.FromSeconds 15.
@@ -693,7 +712,7 @@ module internal PrintClient =
         | Unsubmitted of session: string
         | CheckHead of session: string * initialHead: string option
 
-    let private withTarget timeout connection (cancellation: CancellationToken) selection submit =
+    let private withTarget timeout connection (cancellation: CancellationToken) canReplay selection submit =
         task {
             let mutable pendingFork = None
 
@@ -776,7 +795,7 @@ module internal PrintClient =
             let! outcome =
                 task {
                     try
-                        match! resolveTarget connection cancellation (timeout, onFork) selection with
+                        match! resolveTarget connection cancellation (timeout, onFork) canReplay selection with
                         | Error reason -> return Error reason
                         | Ok(current, selector) -> return! submit current selector (admit current)
                     with
@@ -801,22 +820,33 @@ module internal PrintClient =
         connection
         cancellation
         =
-        withTarget admissionTimeout connection cancellation options.selection (fun current selector admit ->
-            task {
-                let subscription =
-                    match current with
-                    | Some detail -> Request.SubscribeSession(CliRequest.id (), detail.session)
-                    | None -> Request.Subscribe(CliRequest.id (), Some selector)
+        withTarget
+            admissionTimeout
+            connection
+            cancellation
+            options.command.IsSome
+            options.selection
+            (fun current selector admit ->
+                task {
+                    let selector =
+                        match current, options.command with
+                        | None, Some command -> "session-" + SessionTarget.ofSelector command.commandId
+                        | _ -> selector
 
-                match! CliRequest.subscribe ignore connection cancellation subscription with
-                | Error reason -> return Error reason
-                | Ok session ->
-                    output.Target(session, selector)
-                    current |> Option.iter (fun snapshot -> output.Tokens snapshot.tokens_charged)
+                    let subscription =
+                        match current with
+                        | Some detail -> Request.SubscribeSession(CliRequest.id (), detail.session)
+                        | None -> Request.Subscribe(CliRequest.id (), Some selector)
 
-                    let request = message options current selector text
-                    return! turn admit connection output options.jsonSchema cancellation session request
-            })
+                    match! CliRequest.subscribe ignore connection cancellation subscription with
+                    | Error reason -> return Error reason
+                    | Ok session ->
+                        output.Target(session, selector)
+                        current |> Option.iter (fun snapshot -> output.Tokens snapshot.tokens_charged)
+
+                        let request = message options current selector text
+                        return! turn admit connection output options.jsonSchema cancellation session request
+                })
 
     let run options text output connection cancellation =
         runWithAdmissionTimeout admissionTimeout options text output connection cancellation

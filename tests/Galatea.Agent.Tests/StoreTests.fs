@@ -182,6 +182,7 @@ let private forkRoot (store: Store) (session: Session) =
         session.activatedTools,
         now,
         stage,
+        session.id,
         messages
     )
     |> Result.defaultWith failtest
@@ -535,8 +536,8 @@ let private storageRegressions =
 
                     File.CreateSymbolicLink(lockPath, victim) |> ignore
                     Expect.throwsT<IOException> (fun () -> use _store = Store.Open source in ()) "shared lock"
-                    Expect.isError (Backup.stage ignore source target) "backup source lock"
-                    Expect.isError (Backup.stage Store.Validate source target) "restore source lock"
+                    Expect.isError (Backup.stage StoreCopy.Snapshot source target) "backup source lock"
+                    Expect.isError (Backup.stage StoreCopy.Restore source target) "restore source lock"
                     Expect.isEmpty (Directory.GetFileSystemEntries target) "no staged files on lock refusal"
                     File.Delete lockPath
                     Expect.equal (File.Exists victim) exists "dangling target was never created"
@@ -561,12 +562,12 @@ let private storageRegressions =
                     let target = Directory.CreateDirectory(Path.Combine(directory, "stage")).FullName
 
                     Expect.equal
-                        (Backup.stage ignore source target)
+                        (Backup.stage StoreCopy.Snapshot source target)
                         (Error "Cannot acquire store.lock.")
                         "competing backup"
 
                     Expect.equal
-                        (Backup.stage Store.Validate source target)
+                        (Backup.stage StoreCopy.Restore source target)
                         (Error "Cannot acquire store.lock.")
                         "competing restore")
 
@@ -577,7 +578,7 @@ let private storageRegressions =
                     use _store = Store.Open source
 
                     Expect.throwsT<IOException>
-                        (fun () -> copyTo snapshot.FullName)
+                        (fun () -> copyTo StoreCopy.Snapshot snapshot.FullName)
                         "concurrent first opener invalidates snapshot"))
 
         testCase "new and existing store lock files allow shared stores and exclude maintenance until the last close"
@@ -588,8 +589,8 @@ let private storageRegressions =
 
                 let expectMaintenanceBlocked () =
                     let busy = Error "Cannot acquire store.lock."
-                    Expect.equal (Backup.stage ignore source target) busy "backup while the store is open"
-                    Expect.equal (Backup.stage Store.Validate source target) busy "restore while the store is open"
+                    Expect.equal (Backup.stage StoreCopy.Snapshot source target) busy "backup while the store is open"
+                    Expect.equal (Backup.stage StoreCopy.Restore source target) busy "restore while the store is open"
 
                 do
                     use second =
@@ -599,7 +600,7 @@ let private storageRegressions =
 
                     expectMaintenanceBlocked ()
 
-                Expect.isOk (Backup.stage ignore source target) "closing the last holder releases the lock")
+                Expect.isOk (Backup.stage StoreCopy.Snapshot source target) "closing the last holder releases the lock")
 
         testCase "snapshot copy refuses to merge an existing destination directory"
         <| fun () ->
@@ -614,7 +615,7 @@ let private storageRegressions =
                 let occupied = Directory.CreateDirectory(Path.Combine(snapshot, "sessions"))
 
                 Expect.throwsT<IOException>
-                    (fun () -> BackupFiles.withLockedSource source (fun copyTo -> copyTo snapshot))
+                    (fun () -> BackupFiles.withLockedSource source (fun copyTo -> copyTo StoreCopy.Snapshot snapshot))
                     "exclusive mkdir detects collision"
 
                 Expect.isEmpty (occupied.GetFileSystemInfos()) "colliding destination received no source entries")
@@ -658,7 +659,7 @@ let private storageRegressions =
 
                 File.Delete(db + "-shm")
                 Directory.CreateDirectory backup |> ignore
-                Backup.stage ignore directory backup |> Result.defaultWith failtest
+                Backup.stage StoreCopy.Snapshot directory backup |> Result.defaultWith failtest
                 use saved = Store.Open backup
                 Expect.equal (bodies (saved.Path session)) [ user "only in WAL" ] "backup includes the WAL commit"
             })
@@ -696,6 +697,84 @@ let private storageRegressions =
                     (Some attached)
                     "the original head is intact"
             })
+
+        testCase "an active writer with an unknown target blocks a later patch until settlement"
+        <| withSession (fun _ store root ->
+            let other = created store (settings, None, None, now, None)
+            let pending = TaskState.Active ActiveTaskState.Pending
+            let writer = issueTask store root.id (call "shell") pending
+
+            let edit =
+                issueTask
+                    store
+                    other.id
+                    { call "edit" with
+                        name = BuiltInTool.ApplyPatch
+                    }
+                    pending
+
+            let patch () =
+                store.GrantTask(edit.id, WriteTarget.Edit "/work/file", now)
+
+            Expect.isOk (store.GrantTask(writer.id, WriteTarget.Opaque, now)) "the writer started first"
+            Expect.isError (patch ()) "the writer could change the reviewed file"
+            Expect.isNone (store.Task edit.id).Value.startedAt "no execution grant"
+            Expect.isEmpty (store.PendingEdits()) "no partial claim"
+
+            store.SetTaskState(writer.id, TaskState.Done(Outcome.Returned []), now)
+            |> ignore
+
+            Expect.isOk (patch ()) "a settled writer no longer conflicts")
+
+        testCase "an unknown edit excludes conflicting grants across sessions until reconciliation"
+        <| withSession (fun _ store root ->
+            let other = created store (settings, None, None, now, None)
+
+            let pending session id =
+                issueTask
+                    store
+                    session
+                    { call id with name = "apply_patch" }
+                    (TaskState.Active ActiveTaskState.Pending)
+
+            let a = pending root.id "a"
+            let b = pending other.id "b"
+            let target = WriteTarget.Edit "/work/file"
+            let grant row path = store.GrantTask(row, path, now)
+            Expect.isOk (grant a.id target) "first grant"
+            Expect.isError (grant a.id target) "cannot dispatch twice"
+            Expect.isError (grant b.id target) "one writer at a time"
+            let unknown = TaskState.Done(Outcome.Unknown "lost")
+            store.SetTaskState(a.id, unknown, now) |> ignore
+            store.SetTaskState(a.id, TaskState.Done(Outcome.Returned []), now) |> ignore
+            Expect.equal (store.Task a.id).Value.state unknown "late completion cannot rewrite the result"
+
+            for conflict in
+                [
+                    target
+                    WriteTarget.Edit "/work"
+                    WriteTarget.Edit "/work/file/child"
+                    WriteTarget.Opaque
+                ] do
+                Expect.isError (grant b.id conflict) "retained claim"
+
+            Expect.isNone (store.Task b.id).Value.startedAt "refusal cannot consume a grant"
+            let c = pending other.id "c"
+            Expect.isOk (grant c.id (WriteTarget.Edit "/work/file2")) "independent path"
+            store.SetTaskState(c.id, TaskState.Done(Outcome.Returned []), now) |> ignore
+            let (TaskId id) = a.id
+            Expect.equal (store.PendingEdits()) [ id, "/work/file" ] "only uncertain effects remain"
+            Expect.isTrue (store.ReconcileEdit(id, "/work/file")) "operator checked the target"
+            Expect.isOk (grant b.id target) "fresh work can start"
+            Expect.equal (store.Task a.id).Value.state unknown "historical answer unchanged"
+            store.SetTaskState(b.id, unknown, now) |> ignore
+            store.DeleteRows other.id |> ignore
+            let (TaskId removed) = b.id
+
+            Expect.equal
+                (store.PendingEdits())
+                [ removed, "/work/file" ]
+                "deleting a session cannot release an unknown write")
 
         testCase "rewinding an open private child settles its restored answer and clears an empty head"
         <| withSession (fun _ store root ->
@@ -794,7 +873,7 @@ let private storageRegressions =
                     Expect.isTrue (File.Exists folder) "the failed cleanup can be retried"
 
                 Directory.CreateDirectory archive |> ignore
-                Expect.isOk (Backup.stage ignore root archive) "a pending cleanup does not prevent backup"
+                Expect.isOk (Backup.stage StoreCopy.Snapshot root archive) "a pending cleanup does not prevent backup"
                 Expect.isFalse (File.Exists(Path.Combine(archive, "sessions", "deleted"))) "deleted data is excluded"
 
                 use reopened = Store.Open root
@@ -966,7 +1045,7 @@ let private storageRegressions =
                     (fun () -> use reopened = Store.Open directory in ())
                     "opening the dirty store must fail")
 
-        testCase "a fresh Session store has the schema v5 columns and indexes"
+        testCase "a fresh Session store has the schema v10 columns and indexes"
         <| withStore (fun directory _ ->
             withSqlite directory (fun connection ->
                 use command = connection.CreateCommand()
@@ -1012,6 +1091,7 @@ let private storageRegressions =
                         "last_activity_at"
                         "first_user_id"
                         "activated_tools"
+                        "needs_binding"
                     ]
                     "Session columns"
 
@@ -1035,6 +1115,10 @@ let private storageRegressions =
                         "last_background_id"
                         "background_task_id"
                         "last_todo_id"
+                        "run_state"
+                        "answer_id"
+                        "attempts"
+                        "report_to"
                     ]
                     "message columns"
 
@@ -1053,6 +1137,8 @@ let private storageRegressions =
                         "facts"
                         "started_at"
                         "finished_at"
+                        "opaque_write"
+                        "report_reserved"
                     ]
                     "task columns"
 
@@ -1065,7 +1151,13 @@ let private storageRegressions =
                         "group_timeline"
                         "group_wakes_by_group"
                         "group_wakes_session"
+                        "messages_active_run"
+                        "messages_answer"
+                        "messages_command"
+                        "messages_fork_answer"
+                        "messages_queued_run"
                         "messages_queued_user"
+                        "messages_reports"
                         "messages_session"
                         "messages_session_queued"
                         "messages_session_time"
@@ -1096,7 +1188,185 @@ let private storageRegressions =
 
 let private admissionAndPagingTests =
     [
-        testCase "the ordinary client queue cap preserves receipts and exempts internal inputs"
+        testCase "a command owns one run across concurrent delivery, reopen, rewind and deletion"
+        <| fun () ->
+            withDirectory (fun directory ->
+                let client =
+                    {
+                        id = "stable"
+                        digest = "same"
+                        nonInteractive = false
+                    }
+
+                let session, input, answer, identity =
+                    use store = Store.Open directory
+                    let session = created store (settings, None, None, now, None)
+
+                    let submit () =
+                        store.Queue(session.id, user "hello", now, client)
+                        |> Result.defaultWith failtest
+
+                    let tasks = Array.init 4 (fun _ -> Task.Run(fun () -> submit ()))
+                    let accepted = Task.WhenAll(tasks).GetAwaiter().GetResult()
+                    let input = accepted |> Array.map _.message.id |> Array.distinct |> Array.exactlyOne
+                    let _, receipt = store.ActivateNext session.id
+                    Expect.equal receipt (Some input) "one activation"
+                    Expect.isTrue (store.BeginAttempt input) "attempt recorded"
+                    let answer = store.Append(session.id, assistant [], now).message.id
+                    Expect.isTrue (store.AnswerRun(input, answer)) "settled"
+                    Expect.isFalse (store.AnswerRun(input, answer)) "immutable"
+                    store.MoveHead(session.id, None)
+                    session.id, input, answer, store.StoreId
+
+                use reopened = Store.Open directory
+                let (MessageId inputId) = input
+                let (MessageId answerId) = answer
+                let run = reopened.LookupRun(RunKey.Command client.id) |> Option.get
+                Expect.equal run.status (RunStatus.Answered answerId) "durable answer"
+                Expect.equal run.attempts 1L "one attempt"
+                Expect.equal run.storeId identity "stable store"
+                Expect.equal (reopened.LookupRun(RunKey.Input inputId)) (Some run) "lookup by input"
+                Expect.isSome (reopened.ReadRecord(session, answer)) "retained after rewind"
+                let other = created reopened (settings, None, None, now, None)
+                Expect.isError (reopened.Queue(other.id, user "hello", now, client)) "no reuse on another session"
+                reopened.DeleteRows session |> ignore
+                Expect.isNone (reopened.LookupRun(RunKey.Command client.id)) "deleted result"
+                Expect.isError (reopened.Queue(other.id, user "hello", now, client)) "deletion preserves deduplication")
+
+        testCase "root forks retain a committed answer across summary, source deletion, another fork and rewind"
+        <| fun () ->
+            withDirectory (fun directory ->
+                let client =
+                    {
+                        id = "retained"
+                        digest = "intent"
+                        nonInteractive = false
+                    }
+
+                let input, fork =
+                    use store = Store.Open directory
+                    let original = created store (settings, None, None, now, None)
+
+                    let submitted =
+                        store.Queue(original.id, user "keep", now, client)
+                        |> Result.defaultWith failtest
+
+                    let _, active = store.ActivateNext original.id
+                    Expect.equal active (Some submitted.message.id) "activated"
+                    let (MessageId input) = submitted.message.id
+                    store.BeginAttempt submitted.message.id |> ignore
+                    let answer = store.Append(original.id, assistant [], now).message.id
+                    Expect.isTrue (store.AnswerRun(submitted.message.id, answer)) "completed"
+                    let fork = forkRoot store original
+
+                    Expect.equal
+                        (SessionId (store.LookupRun(RunKey.Input input)).Value.sessionId)
+                        original.id
+                        "live receipt stays with source"
+
+                    store.DeleteRows original.id |> ignore
+                    let copy = forkRoot store fork
+                    store.DeleteRows fork.id |> ignore
+                    let head = (store.RequireSession copy.id).head
+                    store.AppendSummary(copy.id, head, "summary", [], now) |> ignore
+                    Expect.equal (store.Path copy.id |> List.map _.body) [ MessageBody.Summary "summary" ] "compacted"
+                    store.MoveHead(copy.id, None)
+                    input, copy
+
+                use store = Store.Open directory
+                let result = store.LookupRun(RunKey.Command client.id) |> Option.get
+                Expect.equal (store.LookupRun(RunKey.Input input)) (Some result) "both keys resolve the copy"
+                Expect.equal (SessionId result.sessionId) fork.id "last surviving root"
+                Expect.equal result.attempts 1L "no new attempt"
+
+                match result.status with
+                | RunStatus.Answered id ->
+                    let stored = store.ReadRecord(fork.id, MessageId id) |> Option.get
+                    Expect.equal (fst stored).message.body (assistant []) "historical reply on the rewound fork"
+                | other -> failtestf "unexpected status %O" other
+
+                Expect.isError (store.Queue(fork.id, user "keep", now, client)) "history confers no replay rights"
+                store.DeleteRows fork.id |> ignore
+                Expect.isNone (store.LookupRun(RunKey.Input input)) "no remaining copy")
+
+        testCase "rewind holds queued client submissions without copying them into another root"
+        <| withSession (fun _ store root ->
+            let client =
+                {
+                    id = "queued"
+                    digest = "queued"
+                    nonInteractive = false
+                }
+
+            let before = store.Append(root.id, user "old", now)
+
+            let pending =
+                store.Queue(root.id, user "pending", now, client) |> Result.defaultWith failtest
+
+            let _, fork = store.ReadForkPath(root.id, None) |> Result.defaultWith failtest
+            Expect.equal (fork |> List.map _.id) [ before.message.id ] "a pending submission belongs to its source"
+            let _, detached = store.RewindInputs(root.id, None) |> Result.defaultWith failtest
+            store.CloseSessions([], now, rewind = (root.id, None, detached, [])) |> ignore
+
+            Expect.equal
+                (store.LookupRun(RunKey.Command client.id)).Value.status
+                RunStatus.Held
+                "explicit rebase required"
+
+            Expect.equal (store.ActivateNext root.id) ([], None) "cannot attach silently"
+            Expect.equal (store.ResumeRun pending.message.id) (Ok root.id) "rebase"
+            Expect.equal (store.ActivateNext root.id |> snd) (Some pending.message.id) "same receipt")
+
+        testCase "startup interrupts the active run and holds subsequent submissions until resumed in order"
+        <| withSession (fun _ store session ->
+            let submit id =
+                let client =
+                    {
+                        id = id
+                        digest = id
+                        nonInteractive = false
+                    }
+
+                (store.Queue(session.id, user id, now, client) |> Result.defaultWith failtest).message.id
+
+            let first, second, third = submit "first", submit "second", submit "third"
+
+            let status command =
+                (store.LookupRun(RunKey.Command command) |> Option.get).status
+
+            let _, active = store.ActivateNext session.id
+            Expect.equal active (Some first) "first"
+            store.BeginAttempt first |> ignore
+
+            for _ in 1..2 do
+                StartupRecovery.run store now ignore
+                Expect.equal (status "first") RunStatus.Interrupted "active is terminal"
+                Expect.equal (status "second") RunStatus.Held "no automatic execution"
+                Expect.isFalse (store.HasQueued(session.id, requiringStep = true)) "no wake loop"
+                Expect.isEmpty (store.AttachQueued session.id) "no attachment"
+
+            let pending =
+                {
+                    id = "second"
+                    digest = "second"
+                    nonInteractive = false
+                }
+
+            Expect.isOk (store.Queue(session.id, user "second", now, pending)) "replay before held gate"
+            let fresh = { pending with id = "fresh" }
+
+            Expect.isError
+                (store.Queue(session.id, user "new", now, fresh))
+                "fresh input cannot get stuck behind held work"
+
+            Expect.isNone (store.LookupRun(RunKey.Command fresh.id)) "no partial admission"
+            Expect.isError (store.ResumeRun third) "cannot skip held predecessor"
+            Expect.isOk (store.ResumeRun second) "user resume"
+            Expect.equal (store.ActivateNext session.id |> snd) (Some second) "same input"
+            Expect.isTrue (store.CancelQueued(session.id, third)) "cancel held"
+            Expect.equal (status "third") RunStatus.Cancelled "cancel is terminal")
+
+        testCase "the queue cap includes active work and rejects unreserved reports after replay"
         <| withSession (fun _ store session ->
             let enqueue id digest =
                 store.Queue(
@@ -1131,13 +1401,199 @@ let private admissionAndPagingTests =
                     Source.Task(TaskId "task")
                     Source.Peer(PeerOrigin.Session(SessionId "child"))
                 ] do
-                Expect.isOk
+                Expect.isError
                     (store.Queue(session.id, MessageBody.Input(source, [ Part.Text "report" ]), now))
-                    "internal reports are exempt"
+                    "unreserved reports also need capacity"
 
 
-            Expect.hasLength (store.AttachQueued session.id) 66 "ordinary input is attached independently"
-            Expect.isOk (enqueue "overflow" "same") "attachment frees capacity")
+            Expect.hasLength (store.AttachQueued session.id) 1 "only the first submission is attached"
+            Expect.isError (enqueue "overflow" "same") "activation retains capacity"
+            store.FinishUnanswered(first.message.id, false)
+            Expect.isOk (enqueue "overflow" "same") "completion frees capacity")
+
+        testCase "detached settlement consumes the last reserved slot once even if no notification was published"
+        <| fun () ->
+            withDirectory (fun directory ->
+                let session, taskId =
+                    use store = Store.Open directory
+                    let root = created store (settings, None, None, now, None)
+                    let tool = call "detached"
+                    let turn = store.Append(root.id, assistant [ tool ], now)
+                    let record, reserved = store.CreateWorkerTask(root, tool, turn.message.id, true)
+                    Expect.isTrue reserved "reserved before grant"
+
+                    store.GrantTask(record.id, WriteTarget.None, now)
+                    |> Result.defaultWith (fun _ -> failtest "grant")
+
+                    for i in 1..63 do
+                        store.Queue(root.id, user (string i), now)
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                    Expect.isError (store.Queue(root.id, user "extra", now)) "the promised report owns the final slot"
+                    let outcome = Outcome.Returned [ Part.Text "done" ]
+
+                    let settle () =
+                        store.SettleWorker(record, outcome, None, Some [ Part.Text "done" ], now)
+
+                    Expect.equal (settle ()) (None, true) "one commit for outcome and report"
+                    Expect.equal (settle ()) (Some outcome, false) "stale settlement has no second wake"
+                    root.id, record.id
+
+                for _ in 1..2 do
+                    use store = Store.Open directory
+                    StartupRecovery.run store now ignore
+                    let rows = store.Log session
+
+                    let matches body =
+                        rows |> List.filter (fun row -> row.message.body = body)
+
+                    Expect.hasLength
+                        (matches (MessageBody.Input(Source.Task taskId, [ Part.Text "done" ])))
+                        1
+                        "one report across restart"
+
+                    let record = store.Task taskId |> Option.get
+
+                    Expect.hasLength
+                        (matches (MessageBody.Result("detached", TaskReply.Started(taskId, record.output))))
+                        1
+                        "reconstructed handle"
+
+                    Expect.isError (store.Queue(session, user "extra", now)) "the queued report still counts")
+
+        testCase "each delegated request keeps its own reply and capacity through a full parent queue"
+        <| withSession (fun _ store root ->
+            let origin = store.Append(root.id, user "delegate", now).message.id
+
+            let child =
+                store.SeedAgentChild(settings, root.id, origin, "one", now, SpawnContext.Fresh)
+                |> Result.defaultWith failtest
+
+            let follow =
+                store.QueueFromAgent(TaskId "second", child.id, origin, root.id, "two", now)
+                |> Result.defaultWith failtest
+
+            Expect.equal follow.message.id (MessageId "second") "task identity is also the receipt"
+
+            Expect.isError
+                (store.QueueFromAgent(TaskId "second", child.id, origin, root.id, "two", now))
+                "no duplicate child run"
+
+            for i in 1..62 do
+                store.Queue(root.id, user (string i), now)
+                |> Result.defaultWith failtest
+                |> ignore
+
+            Expect.isError
+                (store.QueueFromAgent(
+                    TaskId(System.Guid.NewGuid().ToString("N")),
+                    child.id,
+                    origin,
+                    root.id,
+                    "too late",
+                    now
+                ))
+                "full parent rejects another promise"
+
+            Expect.isError
+                (store.SeedAgentChild(settings, root.id, origin, "three", now, SpawnContext.Fresh))
+                "no partial spawn"
+
+            Expect.hasLength (store.DirectChildren root.id) 1 "one child only"
+            let first = store.AttachQueued child.id |> List.exactlyOne
+            Expect.notEqual first.message.id follow.message.id "separate activations"
+            Expect.isEmpty (store.AttachQueued child.id) "the next request cannot interrupt the first"
+            store.Append(child.id, assistant [], now) |> ignore
+            Expect.equal (store.DeliverChildReport(child.id, now)) (Some root.id) "first reply fits"
+            Expect.isNone (store.DeliverChildReport(child.id, now)) "no duplicate"
+            Expect.equal (store.AttachQueued child.id |> List.exactlyOne).message.id follow.message.id "next receipt"
+            store.Append(child.id, assistant [], now) |> ignore
+            Expect.equal (store.DeliverChildReport(child.id, now)) (Some root.id) "second reply fits"
+            Expect.isError (store.Queue(root.id, user "overflow", now)) "converted both reservations"
+            Expect.isFalse (store.HasQueued child.id) "no leaked child admission")
+
+        testCase "an unstarted fork cannot report its copied history and closing a child returns its slot"
+        <| withSession (fun _ store parent ->
+            let origin = store.Append(parent.id, assistant [], now).message.id
+
+            let spawn () =
+                store.SeedAgentChild(
+                    settings,
+                    parent.id,
+                    origin,
+                    "new request",
+                    now,
+                    SpawnContext.Fork,
+                    autoClose = true
+                )
+                |> Result.defaultWith failtest
+
+            let first = spawn ()
+
+            for _ in 1..2 do
+                StartupRecovery.run store now ignore
+
+            let reports =
+                store.Path parent.id
+                |> List.choose (fun row ->
+                    match row.body with
+                    | MessageBody.Input(Source.Peer _, parts) -> Some(Part.text parts)
+                    | _ -> None)
+
+            Expect.stringContains
+                (reports |> List.exactlyOne)
+                "final answer is unknown"
+                "only the delegated input was interrupted"
+
+            Expect.isFalse (store.Session first.id).Value.closed "no false auto-close"
+            let second = spawn ()
+            store.AttachQueued second.id |> List.exactlyOne |> ignore
+
+            for i in 1..63 do
+                store.Queue(parent.id, user (string i), now)
+                |> Result.defaultWith failtest
+                |> ignore
+
+            Expect.isError (store.Queue(parent.id, user "over", now)) "active child reservation"
+            store.CloseSessions([ second.id ], now)
+            Expect.isOk (store.Queue(parent.id, user "fits", now)) "explicit close releases its outstanding report")
+
+        testCase "an interrupted apply fences the checkout and writers through reopen until the exact claim is released"
+        <| fun () ->
+            withDirectory (fun directory ->
+                let wt = worktreeRef "owned" "/repo" "/managed/owned" "base"
+
+                let claim =
+                    use store = Store.Open directory
+                    store.RegisterWorktree(wt, None, now) |> Result.defaultWith failtest |> ignore
+                    store.SealWorktree(wt.id, Some "dirty", now) |> Result.defaultWith failtest
+                    let root = created store (settings, None, None, now, None)
+
+                    let writer =
+                        issueTask store root.id (call "writer") (TaskState.Active ActiveTaskState.Pending)
+
+                    Expect.isOk (store.GrantTask(writer.id, WriteTarget.Opaque, now)) "active writer"
+                    Expect.isError (store.BeginApply(wt.id, "/target", false)) "the earlier writer wins"
+                    store.SetTaskState(writer.id, TaskState.Done Outcome.Cancelled, now) |> ignore
+                    store.BeginApply(wt.id, "/target", false) |> Result.defaultWith failtest |> snd
+
+                use store = Store.Open directory
+                StartupRecovery.run store now ignore
+                Expect.equal (store.PendingApply()) (Some(claim, wt.id, "/target")) "the crash retained the target"
+                Expect.isError (store.BeginApply(wt.id, "/target", false)) "no automatic retry"
+                Expect.isError (store.BeginWorktreeReclaim(wt.id, now)) "keep the source checkout"
+                let root = created store (settings, None, None, now, None)
+
+                let edit =
+                    issueTask store root.id (call "edit") (TaskState.Active ActiveTaskState.Pending)
+
+                Expect.isError (store.GrantTask(edit.id, WriteTarget.Edit "/target/file", now)) "edit is fenced"
+                Expect.isError (store.GrantTask(edit.id, WriteTarget.Opaque, now)) "shell is fenced"
+                Expect.isFalse (store.FinishApply "stale") "an old acknowledgement is harmless"
+                Expect.isTrue (store.FinishApply claim) "explicit acknowledgement"
+                Expect.isOk (store.GrantTask(edit.id, WriteTarget.Edit "/target/file", now)) "write allowed again"
+                Expect.isError (store.BeginApply(wt.id, "/target", false)) "outstanding edit blocks apply")
 
         testCase "delegated child previews follow their prompt through queue, completion, rewind, and follow-up"
         <| withSession (fun _ store root ->
@@ -1168,7 +1624,14 @@ let private admissionAndPagingTests =
             store.MoveHead(child.id, Some prompt.message.id)
             Expect.equal (preview child) expected "rewind restores the prompt preview"
 
-            store.QueueFromAgent(child.id, rootInput.message.id, root.id, "follow-up", now)
+            store.QueueFromAgent(
+                TaskId(System.Guid.NewGuid().ToString("N")),
+                child.id,
+                rootInput.message.id,
+                root.id,
+                "follow-up",
+                now
+            )
             |> ignore
 
             store.AttachQueued child.id |> ignore
@@ -1371,7 +1834,7 @@ let private admissionAndPagingTests =
 
 let private todoTests =
     [
-        testCase "SQLite v5 reopens existing messages, settings and branch state"
+        testCase "SQLite v10 reopens existing messages, settings and branch state"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -1553,11 +2016,14 @@ let private todoTests =
 
                     let outcome = Outcome.Returned [ Part.TodoList abandoned ]
 
-                    store.AppendTurnResults(
+                    store.CommitToolBatch(
                         session.id,
-                        [ request.id, TaskReply.Finished outcome ],
+                        [ request.id, BatchReply.Inline(pending.id, outcome) ],
                         now,
-                        completed = [ pending.id, outcome ]
+                        None,
+                        false,
+                        None,
+                        24
                     )
                     |> ignore
 
@@ -1588,6 +2054,36 @@ let private todoTests =
     ]
 
 let private unifiedStoreTests =
+    let preparePost (store: Store) (wake: GroupWake) text handles wait =
+        let arguments =
+            JsonOutput.objectText
+                [
+                    "message", JsonOutput.text text
+                    "wake", JsonOutput.items JsonOutput.text handles
+                    "wait", JsonOutput.boolean wait
+                ]
+
+        let tool =
+            { call "post" with
+                name = BuiltInTool.GroupPost
+                arguments = arguments
+            }
+
+        let turn = store.Append(wake.sessionId, assistant [ tool ], now).message.id
+
+        let record =
+            store.CreateTask(wake.sessionId, tool, TaskState.Active ActiveTaskState.Pending, turn)
+
+        let reply = HostBuiltIns.batchReply (YieldSignal(Some tool.id)) record
+
+        let commit () =
+            let _, _, posts, _ =
+                store.CommitToolBatch(wake.sessionId, [ tool.id, reply ], now, None, false, Some wake, 1)
+
+            posts
+
+        record, commit
+
     [
         testCase "new stores refuse either legacy database before touching Session files"
         <| fun () ->
@@ -1622,7 +2118,7 @@ let private unifiedStoreTests =
             |> ignore
 
             let post names =
-                store.PostGroupMessage(id, GroupPoster.User, "review", GroupDispatch.Handles names, now)
+                store.PostGroupMessage(id, "review", GroupDispatch.Handles names, now)
 
             Expect.isError (post [ "a"; "missing" ]) "reject the whole dispatch"
             Expect.isEmpty (store.GroupHistory(id, 0L, 10)) "no partial append"
@@ -1679,7 +2175,220 @@ let private unifiedStoreTests =
             Expect.isOk (store.DeleteGroup id) "delete"
             Expect.isEmpty (store.GroupHistory(id, 0L, 1)) "cascade removes messages")
 
-        testCase "bounded oldest-first claims advance only through complete messages and coalesce only covered wakes"
+        testCase "a restored Session and its forks require independent provider selection"
+        <| withSession (fun _ store session ->
+            store.PrepareRestore()
+            let fork = forkRoot store (store.RequireSession session.id)
+            Expect.isError (store.Queue(fork.id, user "blocked", now)) "fork inherits the hold"
+
+            store.Bind(
+                session.id,
+                fun s ->
+                    { s with
+                        providerProfile = Some "replacement"
+                    }
+            )
+            |> Result.defaultWith failtest
+
+            Expect.isError (store.Queue(fork.id, user "still blocked", now)) "binding is per Session"
+            Expect.isOk (store.Queue(session.id, user "allowed", now)) "explicitly bound root"
+
+            let client =
+                {
+                    id = "print"
+                    digest = "prompt"
+                    nonInteractive = true
+                }
+
+            let submit binding =
+                store.QueueWhenIdle(fork.id, user "prompt", now, client, binding, (fun () -> Ok()), None, false)
+
+            Expect.isError (submit None) "a default provider cannot silently replace the missing profile"
+
+            Expect.isOk
+                (submit (
+                    Some(fun s ->
+                        Ok
+                            { s with
+                                providerProfile = Some "selected"
+                            })
+                ))
+                "bind and submit together")
+
+        testCase "a restored Group requires Continue before its pending dispatch can start"
+        <| withStore (fun _ store ->
+            let id, reader = GroupId "restore", SessionId "reader"
+
+            let memberEdit =
+                GroupMemberEdit.Add(GroupMemberSession.Create(reader, settings), "reader", false)
+
+            store.CreateGroup(id, "Team", [ memberEdit ], now)
+            |> Result.defaultWith failtest
+            |> ignore
+
+            for _ in 1..2 do
+                store.PostGroupMessage(id, "work", GroupDispatch.All, now)
+                |> Result.defaultWith failtest
+                |> ignore
+
+            store.PrepareRestore()
+
+            for _ in 1..2 do
+                StartupRecovery.run store now ignore
+                Expect.isNone (claimWake store reader) "restart does not clear the hold"
+                Expect.isFalse (store.HasGroupWakes()) "held work cannot keep an idle supervisor running"
+
+            Expect.isError (store.ContinueGroup(id, now)) "Continue cannot bind a restored member"
+
+            Expect.isError
+                (store.PostGroupMessage(id, "too early", GroupDispatch.All, now))
+                "no delivery to an unbound member"
+
+            store.Bind(
+                reader,
+                fun settings ->
+                    { settings with
+                        providerProfile = Some "new binding"
+                    }
+            )
+            |> Result.defaultWith failtest
+
+            Expect.equal (store.ContinueGroup(id, now)) (Ok reader) "explicit release"
+
+            for expected in [ 1L; 2L ] do
+                let wake, _ = claimWake store reader |> Option.get
+                Expect.equal wake.triggerSeq expected "original order preserved"
+                appendGroupReply store wake "" |> ignore
+
+            Expect.isEmpty (store.GroupPendingWakes id) "no synthetic extra wake")
+
+        testCase "global capacity is checked in addition to every recipient and released on revocation"
+        <| withSession (fun _ store root ->
+            let id = GroupId "wide"
+
+            let add index =
+                let handle = $"worker%d{index}"
+                GroupMemberEdit.Add(GroupMemberSession.Create(SessionId handle, settings), handle, false)
+
+            store.CreateGroup(id, "Wide", List.init 64 add, now)
+            |> Result.defaultWith failtest
+            |> ignore
+
+            for _ in 1..64 do
+                store.PostGroupMessage(id, "request", GroupDispatch.All, now)
+                |> Result.defaultWith failtest
+                |> ignore
+
+            Expect.isError
+                (store.Queue(root.id, user "overflow", now))
+                "the other Session is empty but the store is full"
+
+            store.DeleteGroup id |> Result.defaultWith failtest
+            Expect.isOk (store.Queue(root.id, user "admitted", now)) "revoked receipts no longer count")
+
+        testCase "failure writing the post result rolls back the timeline, dispatch, task and yield"
+        <| withStore (fun _ store ->
+            let g, a, b = GroupId "team", SessionId "a", SessionId "b"
+
+            let add sid handle =
+                GroupMemberEdit.Add(GroupMemberSession.Create(sid, settings), handle, false)
+
+            store.CreateGroup(g, "Team", [ add a "a"; add b "b" ], now)
+            |> Result.defaultWith failtest
+            |> ignore
+
+            store.PostGroupMessage(g, "start", GroupDispatch.Handles [ "a" ], now)
+            |> Result.defaultWith failtest
+            |> ignore
+
+            let wake, _ = claimWake store a |> Option.get
+
+            let record, submit = preparePost store wake "handoff" [ "b" ] true
+            let commit () = submit () |> ignore
+
+            let sql command =
+                store.Write(fun tx -> StoreSql.execute tx command [] |> ignore)
+
+            let recipients () =
+                store.GroupPendingWakes g |> List.map _.sessionId
+
+            sql
+                "CREATE TEMP TRIGGER fail_result BEFORE INSERT ON messages WHEN NEW.kind='result' BEGIN SELECT RAISE(ABORT,'injected'); END"
+
+            Expect.throwsT<SqliteException> commit "the last write failed"
+            Expect.hasLength (store.GroupHistory(g, 0L, 10)) 1 "no partial post"
+            Expect.equal (recipients ()) [ a ] "sender still attached, no delivery"
+
+            Expect.equal
+                (store.Task record.id).Value.state
+                (TaskState.Active ActiveTaskState.Pending)
+                "task still pending"
+
+            sql "DROP TRIGGER fail_result"
+            commit ()
+
+            for _ in 1..2 do
+                StartupRecovery.run store now ignore
+                Expect.equal (recipients ()) [ b ] "one delivery survives recovery"
+                Expect.hasLength (store.GroupHistory(g, 0L, 10)) 2 "one post survives recovery"
+                Expect.isEmpty (store.UnfinishedTasks a) "task finished")
+
+        testCase "broadcast capacity is atomic and a rejoining member cannot post with the revoked receipt"
+        <| withStore (fun _ store ->
+            let g, a, b = GroupId "team", SessionId "a", SessionId "b"
+
+            let add sid handle =
+                GroupMemberEdit.Add(GroupMemberSession.Create(sid, settings), handle, false)
+
+            store.CreateGroup(g, "Team", [ add a "a"; add b "b" ], now)
+            |> Result.defaultWith failtest
+            |> ignore
+
+            let post dispatch =
+                store.PostGroupMessage(g, "hello", dispatch, now)
+
+            for _ in 1..64 do
+                post (GroupDispatch.Handles [ "b" ]) |> Result.defaultWith failtest |> ignore
+
+            Expect.isError (post GroupDispatch.All) "one full destination refuses every recipient"
+            Expect.hasLength (store.GroupHistory(g, 0L, 100)) 64 "no partial timeline row"
+            Expect.isNone (claimWake store a) "no partial wake"
+            Expect.isOk (post GroupDispatch.NoteOnly) "notes require no slots"
+            let old, _ = claimWake store b |> Option.get
+
+            let edit =
+                {
+                    title = None
+                    archived = None
+                    clearCoordinator = false
+                    members =
+                        [
+                            GroupMemberEdit.Remove b
+                            GroupMemberEdit.Add(GroupMemberSession.Existing b, "b", false)
+                        ]
+                }
+
+            store.EditGroup(g, edit, now) |> Result.defaultWith failtest |> ignore
+            Expect.isOk (post (GroupDispatch.Handles [ "b" ])) "new membership"
+            let current, _ = claimWake store b |> Option.get
+            Expect.notEqual old.inputId current.inputId "fresh destination"
+
+            let send wake handles =
+                let _, commit = preparePost store wake "reply" handles false
+                commit ()
+
+            Expect.isEmpty (send old []) "no publication into the new membership"
+            Expect.hasLength (send current []) 1 "only this activation can publish"
+            Expect.hasLength (send current [ "a" ]) 1 "one relay allowed"
+            Expect.isOk (post GroupDispatch.NoteOnly) "an unrelated human note"
+
+            match send current [ "a" ] with
+            | [ _, GroupPostChange.RelayPaused _ ] -> ()
+            | _ -> failtest "a human note replenished the relay limit"
+
+            Expect.isTrue (store.OwnsGroupWake current.inputId) "note did not disturb the turn")
+
+        testCase "each Group dispatch owns one trigger and cannot see future posts"
         <| withStore (fun _ store ->
             let g, s = GroupId "team", SessionId "reader"
 
@@ -1693,7 +2402,7 @@ let private unifiedStoreTests =
             |> ignore
 
             let post text dispatch =
-                store.PostGroupMessage(g, GroupPoster.User, text, dispatch, now)
+                store.PostGroupMessage(g, text, dispatch, now)
                 |> Result.defaultWith failtest
                 |> fst
 
@@ -1722,12 +2431,7 @@ let private unifiedStoreTests =
             Expect.isLessThanOrEqual (System.Text.Encoding.UTF8.GetByteCount prompt) 65536 "UTF-8 cap"
             Expect.stringStarts prompt "[Group: Team | You: @reader | Members: @reader]" "neutral header"
             let through = first.attachedSeq.Value
-            Expect.isLessThan through messages[6].seq "truncated unread messages"
-
-            Expect.stringContains
-                prompt
-                ($"[More unread messages after #%d{through}; use group_read to inspect.]")
-                "cursor note"
+            Expect.equal through 1L "no later post leaks into the first input"
 
             for m in messages do
                 Expect.equal
@@ -1736,12 +2440,7 @@ let private unifiedStoreTests =
                     "contiguous complete prefix"
 
             let remaining = store.GroupPendingWakes g
-            Expect.hasLength remaining 2 "covered parallel wakes coalesced"
-
-            Expect.isTrue
-                (remaining
-                 |> List.exists (fun w -> w.triggerSeq = messages[6].seq && w.attachedSeq.IsNone))
-                "newer pending row retained"
+            Expect.hasLength remaining 3 "one attached and two pending"
 
             let selected = store.GroupHistory(g, 0L, 1, seqs = [ messages[6].seq ])
             Expect.equal selected [ messages[6] ] "read numbered post"
@@ -1755,7 +2454,11 @@ let private unifiedStoreTests =
                 "next claim resumes with first omitted message"
 
             appendGroupReply store next "" |> ignore
-            Expect.isNone ((claimWake store (s))) "no redundant model turn")
+            let last, input = claim ()
+            Expect.equal last.triggerSeq messages[6].seq "last trigger"
+            Expect.stringContains (text input) messages[6].content "complete trigger"
+            appendGroupReply store last "" |> ignore
+            Expect.isNone (claimWake store s) "no redundant model turn")
 
         testCase "byte-limited wake delivers its complete trigger and retains trailing wakes"
         <| withStore (fun _ store ->
@@ -1773,7 +2476,7 @@ let private unifiedStoreTests =
             |> ignore
 
             let post text dispatch =
-                store.PostGroupMessage(group, GroupPoster.User, text, dispatch, now)
+                store.PostGroupMessage(group, text, dispatch, now)
                 |> Result.defaultWith failtest
                 |> fst
 
@@ -1799,7 +2502,7 @@ let private unifiedStoreTests =
                 (store.GroupPendingWakes(group) |> List.map _.triggerSeq)
                 [ later.seq ]
                 "unseen trailing wake is pending")
-        testCase "an omitted parallel trigger remains queued even when a later post is claimed first"
+        testCase "dispatch order follows the durable post sequence even if the clock goes backwards"
         <| withStore (fun _ store ->
             let group, sid = GroupId "order", SessionId "reader"
 
@@ -1817,7 +2520,7 @@ let private unifiedStoreTests =
             let wake = GroupDispatch.All
 
             let post time dispatch text =
-                store.PostGroupMessage(group, GroupPoster.User, text, dispatch, time)
+                store.PostGroupMessage(group, text, dispatch, time)
                 |> Result.defaultWith failtest
                 |> ignore
 
@@ -1828,16 +2531,18 @@ let private unifiedStoreTests =
 
             post now wake "later trigger"
             let first, _ = (claimWake store (sid)).Value
-            Expect.equal first.triggerSeq 65L "scheduler selected the later post first"
+            Expect.equal first.triggerSeq 1L "first commit first"
             appendGroupReply store first "" |> ignore
-            let second, input = (claimWake store (sid)).Value
+            let second, input = (claimWake store sid).Value
 
             match input.message.body with
             | MessageBody.Input(_, [ Part.Text text ]) ->
-                Expect.stringContains text "[#1] @You: earlier trigger" "omitted trigger reaches the model"
+                Expect.stringContains text "[#65] @You: later trigger" "the second trigger reaches the model"
+                Expect.isFalse (text.Contains("earlier trigger", StringComparison.Ordinal)) "already seen"
             | other -> failtestf "Unexpected input %O" other
 
-            Expect.equal second.attachedSeq (Some 65L) "replaying an omitted trigger preserves the watermark")
+            Expect.equal second.attachedSeq (Some 65L) "watermark")
+
         testCase "claims cap the prefix at 64 messages and oversized final posts point to the durable reply"
         <| withStore (fun _ store ->
             let g, s = GroupId "team", SessionId "reader"
@@ -1852,13 +2557,19 @@ let private unifiedStoreTests =
             |> ignore
 
             for i in 1..70 do
-                store.PostGroupMessage(g, GroupPoster.User, string i, GroupDispatch.All, now)
+                let dispatch =
+                    if i = 64 || i = 70 then
+                        GroupDispatch.All
+                    else
+                        GroupDispatch.NoteOnly
+
+                store.PostGroupMessage(g, string i, dispatch, now)
                 |> Result.defaultWith failtest
                 |> ignore
 
             let wake, _ = (claimWake store (s)).Value
             Expect.equal wake.attachedSeq (Some 64L) "64 messages"
-            Expect.hasLength (store.GroupPendingWakes g) 7 "owned row and six newer triggers"
+            Expect.hasLength (store.GroupPendingWakes g) 2 "owned row and the next trigger"
             let body = String.replicate 5000 "🌙"
 
             let stored, post = appendGroupReply store wake body
@@ -1874,7 +2585,7 @@ let private unifiedStoreTests =
 
             let next, _ = (claimWake store (s)).Value
             appendGroupReply store next "" |> ignore
-            Expect.isEmpty (store.GroupPendingWakes g) "covered wakes coalesced without empty calls")
+            Expect.isEmpty (store.GroupPendingWakes g) "both independent triggers settled")
 
         testCase "timeline worktree visibility follows the recipient mount and roster positions survive removals"
         <| withStore (fun _ store ->
@@ -1905,7 +2616,7 @@ let private unifiedStoreTests =
                 )
                 |> Result.defaultWith failtest
 
-            store.PostGroupMessage(g, GroupPoster.User, "read", GroupDispatch.All, now)
+            store.PostGroupMessage(g, "read", GroupDispatch.All, now)
             |> Result.defaultWith failtest
             |> ignore
 
@@ -1964,7 +2675,7 @@ let private unifiedStoreTests =
             Expect.hasLength group.members 257 "uncapped roster"
 
             let post dispatch =
-                store.PostGroupMessage(id, GroupPoster.User, "wake", dispatch, now)
+                store.PostGroupMessage(id, "wake", dispatch, now)
 
             Expect.isOk (post (GroupDispatch.All)) "all members can receive a wake"
 
@@ -2221,7 +2932,7 @@ let private extraDirectoryTests =
                     Expect.isEmpty (reopened.RequireSession session.id).settings.extraDirs "stale grant can be removed"
                     Expect.isOk (reopened.BeginWorktreeReclaim("tree", now)) "checkout can now be reclaimed")
 
-            testCase "v5 requires the extra directory default and workspace CHECK"
+            testCase "v10 requires the extra directory default and workspace CHECK"
             <| fun () ->
                 for malformed in
                     [
@@ -2243,7 +2954,7 @@ let tests =
         [
             extraDirectoryTests
             testList
-                "SQLite v5 JSON/unit"
+                "SQLite v10 JSON/unit"
                 [
                     testCase "agent post receipts retain escaped content and handles"
                     <| fun () ->
@@ -3063,12 +3774,12 @@ let tests =
                         Expect.isTrue (store.HasQueued session.id) "queued input waits"
                         Expect.hasLength (store.Path session.id) 2 "queued input is not in the path"
 
-                        let attached = store.AttachQueued session.id
-
-                        Expect.equal
-                            (bodies (List.map _.message attached))
-                            [ user "queued 1"; user "queued 2" ]
-                            "arrival order"
+                        let first = store.AttachQueued session.id |> List.exactlyOne
+                        Expect.equal first.message.body (user "queued 1") "first activation"
+                        Expect.isEmpty (store.AttachQueued session.id) "next submission waits"
+                        store.FinishUnanswered(first.message.id, false)
+                        let second = store.AttachQueued session.id |> List.exactlyOne
+                        Expect.equal second.message.body (user "queued 2") "next activation"
 
                         Expect.equal
                             (bodies (store.Path session.id))
@@ -3585,26 +4296,34 @@ let tests =
                             let nested = Path.Combine(source, "sessions", "backup")
 
                             for destination in [ source; nested; directory ] do
-                                Expect.isError (Backup.stage ignore source destination) destination
+                                Expect.isError (Backup.stage StoreCopy.Snapshot source destination) destination
 
                             Expect.isFalse (Directory.Exists nested) "overlap is refused before writing"
 
                             let alias = Path.Combine(directory, "alias")
                             Directory.CreateSymbolicLink(alias, Path.Combine(source, "sessions")) |> ignore
                             let destination = Path.Combine(alias, "backup")
-                            Expect.isError (Backup.stage ignore source destination) "alias enters the source tree"
+
+                            Expect.isError
+                                (Backup.stage StoreCopy.Snapshot source destination)
+                                "alias enters the source tree"
+
                             Expect.isFalse (Directory.Exists destination) "aliased overlap is refused before writing"
 
                             let backup =
                                 Directory.CreateDirectory(Path.Combine(directory, "backup;copy")).FullName
 
-                            Expect.isOk (Backup.stage ignore source backup) "a sibling backup succeeds"
+                            Expect.isOk (Backup.stage StoreCopy.Snapshot source backup) "a sibling backup succeeds"
 
                             for destination in [ backup; Path.Combine(backup, "restore"); directory ] do
-                                Expect.isError (Backup.stage Store.Validate backup destination) destination
+                                Expect.isError (Backup.stage StoreCopy.Restore backup destination) destination
 
                             let stage = Directory.CreateDirectory(Path.Combine(directory, "stage")).FullName
-                            Expect.isOk (Backup.stage Store.Validate backup stage) "validated restore stage succeeds"
+
+                            Expect.isOk
+                                (Backup.stage StoreCopy.Restore backup stage)
+                                "validated restore stage succeeds"
+
                             use restored = Store.Open stage
                             Expect.equal (bodies (restored.Path original)) [ user "retained" ] "history was copied")
 
@@ -3795,7 +4514,28 @@ let tests =
                         store.SetTaskState(pending.id, doneState, now) |> ignore
                         Expect.isEmpty (row root.id).unfinishedTasks "settled tasks leave the unfinished list"
 
-                        store.QueueFromAgent(child.id, answer.id, root.id, "work", now.AddSeconds 4.)
+                        Expect.isError
+                            (store.QueueFromAgent(
+                                TaskId(System.Guid.NewGuid().ToString("N")),
+                                child.id,
+                                answer.id,
+                                root.id,
+                                "work",
+                                now.AddSeconds 4.
+                            ))
+                            "abandoned turn"
+
+                        let current = append root 5. (assistant [])
+
+                        store.QueueFromAgent(
+                            TaskId(System.Guid.NewGuid().ToString("N")),
+                            child.id,
+                            current.id,
+                            root.id,
+                            "work",
+                            now.AddSeconds 4.
+                        )
+                        |> Result.defaultWith failtest
                         |> ignore
 
                         Expect.equal (row child.id).lastActivityAt (now.AddSeconds 4.) "agent input stamps activity"

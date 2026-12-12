@@ -96,7 +96,7 @@ let private reply = MessageBody.Result("c1", TaskReply.Finished outcome)
 let private facts = TaskFacts.Shell(Some 7, false)
 
 let private postMessage (store: Store) =
-    store.PostGroupMessage(group, GroupPoster.User, post, GroupDispatch.NoteOnly, now, postId = "one")
+    store.PostGroupMessage(group, post, GroupDispatch.NoteOnly, now, postId = "one")
     |> Result.defaultWith failtest
     |> snd
 
@@ -132,7 +132,7 @@ let private write directory =
     |> Result.defaultWith failtest
     |> ignore
 
-    Expect.equal (postMessage store) GroupPostChange.Posted "initial receipt"
+    Expect.equal (postMessage store) (GroupPostChange.Posted []) "initial receipt"
 
 // Each test opens its own expanded copy. Store.Open can switch journal modes.
 let private withFrozen version action =
@@ -153,7 +153,7 @@ let private withFrozen version action =
     finally
         directory.Delete true
 
-let private withBaseline action = withFrozen "v5" action
+let private withBaseline action = withFrozen "v10" action
 
 let private rows directory sql =
     let connectionString = SqliteConnectionStringBuilder()
@@ -173,9 +173,9 @@ let private rows directory sql =
 
 let tests =
     testList
-        "SQLite v5 golden/integration"
+        "SQLite v10 golden/integration"
         [
-            for version in [ "v1"; "v2"; "v3"; "v4" ] do
+            for version in [ "v1"; "v2"; "v3"; "v4"; "v5"; "v6"; "v7"; "v8"; "v9" ] do
                 testCase $"the frozen {version} database is rejected without modification"
                 <| fun () ->
                     withFrozen version (fun directory ->
@@ -227,7 +227,7 @@ let tests =
                             Ok())
                         |> Result.defaultWith failtest)
 
-            testCase "open v5 history, extra directories, tasks and Unicode post receipt"
+            testCase "open v10 history, extra directories, tasks and Unicode post receipt"
             <| fun () ->
                 withBaseline (fun directory ->
                     Expect.equal
@@ -311,7 +311,7 @@ let tests =
                         [ [ post; "77AEE9EBC8C28AA96DEB7772AE1F24F36A45D5CE541F345E96B930D4D5A9525B" ] ]
                         "Unicode receipt")
 
-            testCase "new writes match frozen v5 JSON and receipt bytes"
+            testCase "new writes match frozen v10 JSON and receipt bytes"
             <| fun () ->
                 withBaseline (fun baseline ->
                     let newStore = Path.Combine(baseline, "new")

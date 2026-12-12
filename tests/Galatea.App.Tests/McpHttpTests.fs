@@ -52,6 +52,7 @@ let private context: ToolContext =
         sessionDirectory = "/"
         worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
         reviewedPath = None
+        reviewedRevision = None
         offeredTools = fun () -> []
         commitObservation = fun commit -> commit ()
         yieldTurn = ignore

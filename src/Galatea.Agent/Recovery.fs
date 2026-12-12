@@ -140,63 +140,56 @@ module PrivateChildRecovery =
                         []
                         readSession
 
-                let pending =
-                    children
-                    |> List.choose (fun child ->
-                        let queued =
-                            query
-                                tx
-                                "SELECT 1 FROM messages WHERE session_id=@session AND queued=1 LIMIT 1"
-                                [ GroupRows.session child.id ]
-                                ignore
+                for child in children do
+                    let report state =
+                        let headId, parts =
+                            match state with
+                            | Finished(head, parts) ->
+                                if child.autoClose && not child.closed && (queuedIdsIn tx child.id).IsEmpty then
+                                    closeSession tx child.id now true
 
-                        if not child.closed && not queued.IsEmpty then
-                            Some(child, Interrupted)
-                        else
-                            unreportedHead tx child.id
-                            |> Option.bind (fun head ->
-                                if not child.closed && Loop.needsStep (Some head.body) then
-                                    Some(child, Interrupted)
-                                else
-                                    ChildReport.parts head.body
-                                    |> Option.map (fun parts -> child, Finished(head.id, parts))))
+                                head, parts
+                            | Interrupted ->
+                                let current = (sessionIn tx child.id).Value
+                                let notice = MessageBody.Notice "The host stopped before this child turn finished."
 
-                for child, state in pending do
-                    let headId, parts =
-                        match state with
-                        | Finished(head, parts) ->
-                            if child.autoClose && not child.closed then
-                                closeSession tx child.id now
+                                let head =
+                                    appendAfter tx child.id current.head [ notice, None, now ] |> List.exactlyOne
 
-                            head, parts
-                        | Interrupted ->
-                            attachQueued tx child.id |> ignore
-                            let current = (sessionIn tx child.id).Value
-                            let notice = MessageBody.Notice "The host stopped before this child turn finished."
+                                let (SessionId cid) = child.id
 
-                            let head =
-                                appendAfter tx child.id current.head [ notice, None, now ] |> List.exactlyOne
+                                head.message.id,
+                                [
+                                    Part.Text
+                                        $"The host stopped before child Session %s{cid} finished. Its final answer is unknown. Use session_query to inspect its messages and tasks, then resume with agent_send or close it with agent_manage."
+                                ]
 
-                            let (SessionId cid) = child.id
+                        let parent = parentForReport tx child
+                        markChildReported tx child.id headId
 
-                            head.message.id,
-                            [
-                                Part.Text
-                                    $"The host stopped before child Session %s{cid} finished. Its final answer is unknown. Use session_query to inspect its messages and tasks, then resume with agent_send or close it with agent_manage."
-                            ]
+                        match parent with
+                        | Some parent ->
+                            appendAfter tx parent.id parent.head [ childReport child.id parts, None, now ]
+                            |> ignore
+                        | None -> ()
 
-                    markChildReported tx child.id headId
+                    // Preserve a saved answer even if the next request arrived before it committed.
+                    match unreportedHead tx child.id with
+                    | Some head when not child.closed && Loop.needsStep (Some head.body) -> report Interrupted
+                    | Some head ->
+                        ChildReport.parts head.body
+                        |> Option.iter (fun parts -> report (Finished(head.id, parts)))
+                    | None -> ()
 
-                    match parentForReport tx child with
-                    | Some parent ->
-                        appendAfter tx parent.id parent.head [ childReport child.id parts, None, now ]
-                        |> ignore
-                    | None -> ())
+                    if not child.closed then
+                        while not (attachQueued tx child.id).IsEmpty do
+                            report Interrupted)
 
 module internal StartupRecovery =
     let run (store: Store) now reconcile =
         store.RecoverSessionDirectories()
         store.ReclaimDeletedDirectories()
+        store.RecoverRuns()
         Recovery.recover store (store.RecoveryCandidates()) now
         store.RecoverGroupWakes now
         store.RecoverPrivateChildren now

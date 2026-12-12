@@ -6291,12 +6291,16 @@ let historyReply: J.Codec<HistoryReply> =
 
 let hostSnapshot: J.Codec<HostSnapshot> =
     let name0 = JsonEncodedText.Encode "instance"
+    let name1 = JsonEncodedText.Encode "store_id"
     let fieldCodec0 = J.string
+    let fieldCodec1 = identity
 
     let write (w: Utf8JsonWriter) (value: HostSnapshot) =
         w.WriteStartObject()
         J.writeName w "instance" name0
         J.encode fieldCodec0 w value.instance
+        J.writeName w "store_id" name1
+        J.encode fieldCodec1 w value.storeId
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -6304,6 +6308,7 @@ let hostSnapshot: J.Codec<HostSnapshot> =
             J.error path "must be an object"
         else
             let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -6316,6 +6321,8 @@ let hostSnapshot: J.Codec<HostSnapshot> =
                     failure <- J.invalidPropertyName path
                 elif property.NameEquals name0.EncodedUtf8Bytes then
                     failure <- J.storeField path "instance" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    failure <- J.storeField path "store_id" property.Value &slot1
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -6324,12 +6331,547 @@ let hostSnapshot: J.Codec<HostSnapshot> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value1 = J.readPresent path "store_id" fieldCodec1 slot1 &failure
                     let value0 = J.readPresent path "instance" fieldCodec0 slot0 &failure
                     J.checkRequired path "instance" slot0 &failure
+                    J.checkRequired path "store_id" slot1 &failure
 
                     match failure with
                     | ValueSome detail -> Error detail
-                    | ValueNone -> Ok { instance = value0 }
+                    | ValueNone -> Ok { instance = value0; storeId = value1 }
+                | name -> J.fieldError path name "is not a known field"
+
+    J.codec write read
+
+let commandIdentity: J.Codec<CommandIdentity> =
+    let name0 = JsonEncodedText.Encode "store_id"
+    let name1 = JsonEncodedText.Encode "command_id"
+    let fieldCodec0 = identity
+    let fieldCodec1 = identity
+
+    let write (w: Utf8JsonWriter) (value: CommandIdentity) =
+        w.WriteStartObject()
+        J.writeName w "store_id" name0
+        J.encode fieldCodec0 w value.storeId
+        J.writeName w "command_id" name1
+        J.encode fieldCodec1 w value.commandId
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "store_id" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    failure <- J.storeField path "command_id" property.Value &slot1
+                else
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match firstUnknown with
+                | null ->
+                    let value1 = J.readPresent path "command_id" fieldCodec1 slot1 &failure
+                    let value0 = J.readPresent path "store_id" fieldCodec0 slot0 &failure
+                    J.checkRequired path "store_id" slot0 &failure
+                    J.checkRequired path "command_id" slot1 &failure
+
+                    match failure with
+                    | ValueSome detail -> Error detail
+                    | ValueNone -> Ok { storeId = value0; commandId = value1 }
+                | name -> J.fieldError path name "is not a known field"
+
+    J.codec write read
+
+let runKey: J.Codec<RunKey> =
+    let name0 = JsonEncodedText.Encode "kind"
+    let name1 = JsonEncodedText.Encode "command_id"
+    let name2 = JsonEncodedText.Encode "input_id"
+    let encodedTag0 = JsonEncodedText.Encode "command"
+    let encodedTag1 = JsonEncodedText.Encode "input"
+    let fieldCodec0 = identity
+    let fieldCodec1 = identity
+
+    let write (w: Utf8JsonWriter) (value: RunKey) =
+        w.WriteStartObject()
+
+        match value with
+        | RunKey.Command value0 ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag0)
+            else
+                w.WriteString("kind", "command")
+
+            J.writeName w "command_id" name1
+            J.encode fieldCodec0 w value0
+        | RunKey.Input value1 ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag1)
+            else
+                w.WriteString("kind", "input")
+
+            J.writeName w "input_id" name2
+            J.encode fieldCodec1 w value1
+
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable order1 = Int32.MaxValue
+            let mutable slot2 = ValueNone
+            let mutable order2 = Int32.MaxValue
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable unknownOrder = Int32.MaxValue
+            let mutable order = 0
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "kind" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    order1 <- order
+                    failure <- J.storeField path "command_id" property.Value &slot1
+                elif property.NameEquals name2.EncodedUtf8Bytes then
+                    order2 <- order
+                    failure <- J.storeField path "input_id" property.Value &slot2
+                else
+                    if isNull firstUnknown then
+                        unknownOrder <- order
+
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+                order <- order + 1
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match J.requireField path "kind" J.string slot0 with
+                | Error detail -> Error detail
+                | Ok "command" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order2 "input_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null ->
+                        let value0 = J.readPresent path "command_id" fieldCodec0 slot1 &failure
+                        J.checkRequired path "command_id" slot1 &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone -> Ok(RunKey.Command value0)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "input" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "command_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null ->
+                        let value1 = J.readPresent path "input_id" fieldCodec1 slot2 &failure
+                        J.checkRequired path "input_id" slot2 &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone -> Ok(RunKey.Input value1)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok _ -> J.fieldError path "kind" "is not a known case"
+
+    J.codec write read
+
+let runRequest: J.Codec<RunRequest> =
+    let name0 = JsonEncodedText.Encode "kind"
+    let name1 = JsonEncodedText.Encode "key"
+    let name2 = JsonEncodedText.Encode "store_id"
+    let name3 = JsonEncodedText.Encode "input_id"
+    let encodedTag0 = JsonEncodedText.Encode "lookup"
+    let encodedTag1 = JsonEncodedText.Encode "resume"
+    let fieldCodec0 = runKey
+    let fieldCodec1 = identity
+    let fieldCodec2 = identity
+
+    let write (w: Utf8JsonWriter) (value: RunRequest) =
+        w.WriteStartObject()
+
+        match value with
+        | RunRequest.Lookup value0 ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag0)
+            else
+                w.WriteString("kind", "lookup")
+
+            J.writeName w "key" name1
+            J.encode fieldCodec0 w value0
+        | RunRequest.Resume(value1, value2) ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag1)
+            else
+                w.WriteString("kind", "resume")
+
+            J.writeName w "store_id" name2
+            J.encode fieldCodec1 w value1
+            J.writeName w "input_id" name3
+            J.encode fieldCodec2 w value2
+
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable order1 = Int32.MaxValue
+            let mutable slot2 = ValueNone
+            let mutable order2 = Int32.MaxValue
+            let mutable slot3 = ValueNone
+            let mutable order3 = Int32.MaxValue
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable unknownOrder = Int32.MaxValue
+            let mutable order = 0
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "kind" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    order1 <- order
+                    failure <- J.storeField path "key" property.Value &slot1
+                elif property.NameEquals name2.EncodedUtf8Bytes then
+                    order2 <- order
+                    failure <- J.storeField path "store_id" property.Value &slot2
+                elif property.NameEquals name3.EncodedUtf8Bytes then
+                    order3 <- order
+                    failure <- J.storeField path "input_id" property.Value &slot3
+                else
+                    if isNull firstUnknown then
+                        unknownOrder <- order
+
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+                order <- order + 1
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match J.requireField path "kind" J.string slot0 with
+                | Error detail -> Error detail
+                | Ok "lookup" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order2 "store_id" &firstOrder &firstInactive
+                    J.keepEarlierField order3 "input_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null ->
+                        let value0 = J.readPresent path "key" fieldCodec0 slot1 &failure
+                        J.checkRequired path "key" slot1 &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone -> Ok(RunRequest.Lookup value0)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "resume" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "key" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null ->
+                        let value2 = J.readPresent path "input_id" fieldCodec2 slot3 &failure
+                        let value1 = J.readPresent path "store_id" fieldCodec1 slot2 &failure
+                        J.checkRequired path "store_id" slot2 &failure
+                        J.checkRequired path "input_id" slot3 &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone -> Ok(RunRequest.Resume(value1, value2))
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok _ -> J.fieldError path "kind" "is not a known case"
+
+    J.codec write read
+
+let runStatus: J.Codec<RunStatus> =
+    let name0 = JsonEncodedText.Encode "kind"
+    let name1 = JsonEncodedText.Encode "answer_id"
+    let encodedTag0 = JsonEncodedText.Encode "queued"
+    let encodedTag1 = JsonEncodedText.Encode "held"
+    let encodedTag2 = JsonEncodedText.Encode "active"
+    let encodedTag3 = JsonEncodedText.Encode "answered"
+    let encodedTag4 = JsonEncodedText.Encode "failed"
+    let encodedTag5 = JsonEncodedText.Encode "interrupted"
+    let encodedTag6 = JsonEncodedText.Encode "cancelled"
+    let fieldCodec0 = identity
+
+    let write (w: Utf8JsonWriter) (value: RunStatus) =
+        w.WriteStartObject()
+
+        match value with
+        | RunStatus.Queued ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag0)
+            else
+                w.WriteString("kind", "queued")
+        | RunStatus.Held ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag1)
+            else
+                w.WriteString("kind", "held")
+        | RunStatus.Active ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag2)
+            else
+                w.WriteString("kind", "active")
+        | RunStatus.Answered value0 ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag3)
+            else
+                w.WriteString("kind", "answered")
+
+            J.writeName w "answer_id" name1
+            J.encode fieldCodec0 w value0
+        | RunStatus.Failed ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag4)
+            else
+                w.WriteString("kind", "failed")
+        | RunStatus.Interrupted ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag5)
+            else
+                w.WriteString("kind", "interrupted")
+        | RunStatus.Cancelled ->
+            if isNull w.Options.Encoder then
+                w.WriteString(name0, encodedTag6)
+            else
+                w.WriteString("kind", "cancelled")
+
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable order1 = Int32.MaxValue
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable unknownOrder = Int32.MaxValue
+            let mutable order = 0
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "kind" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    order1 <- order
+                    failure <- J.storeField path "answer_id" property.Value &slot1
+                else
+                    if isNull firstUnknown then
+                        unknownOrder <- order
+
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+                order <- order + 1
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match J.requireField path "kind" J.string slot0 with
+                | Error detail -> Error detail
+                | Ok "queued" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "answer_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null -> Ok(RunStatus.Queued)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "held" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "answer_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null -> Ok(RunStatus.Held)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "active" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "answer_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null -> Ok(RunStatus.Active)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "answered" ->
+                    match firstUnknown with
+                    | null ->
+                        let value0 = J.readPresent path "answer_id" fieldCodec0 slot1 &failure
+                        J.checkRequired path "answer_id" slot1 &failure
+
+                        match failure with
+                        | ValueSome detail -> Error detail
+                        | ValueNone -> Ok(RunStatus.Answered value0)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "failed" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "answer_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null -> Ok(RunStatus.Failed)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "interrupted" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "answer_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null -> Ok(RunStatus.Interrupted)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok "cancelled" ->
+                    let mutable firstInactive = firstUnknown
+                    let mutable firstOrder = unknownOrder
+                    J.keepEarlierField order1 "answer_id" &firstOrder &firstInactive
+
+                    match firstInactive with
+                    | null -> Ok(RunStatus.Cancelled)
+                    | name -> J.fieldError path name "is not a known field"
+                | Ok _ -> J.fieldError path "kind" "is not a known case"
+
+    J.codec write read
+
+let runSnapshot: J.Codec<RunSnapshot> =
+    let name0 = JsonEncodedText.Encode "store_id"
+    let name1 = JsonEncodedText.Encode "command_id"
+    let name2 = JsonEncodedText.Encode "input_id"
+    let name3 = JsonEncodedText.Encode "session_id"
+    let name4 = JsonEncodedText.Encode "status"
+    let name5 = JsonEncodedText.Encode "attempts"
+    let fieldCodec0 = identity
+    let fieldCodec1 = identity
+    let fieldCodec2 = identity
+    let fieldCodec3 = identity
+    let fieldCodec4 = runStatus
+    let fieldCodec5 = nonnegative
+
+    let write (w: Utf8JsonWriter) (value: RunSnapshot) =
+        w.WriteStartObject()
+        J.writeName w "store_id" name0
+        J.encode fieldCodec0 w value.storeId
+        J.writeName w "command_id" name1
+        J.encode fieldCodec1 w value.commandId
+        J.writeName w "input_id" name2
+        J.encode fieldCodec2 w value.inputId
+        J.writeName w "session_id" name3
+        J.encode fieldCodec3 w value.sessionId
+        J.writeName w "status" name4
+        J.encode fieldCodec4 w value.status
+        J.writeName w "attempts" name5
+        J.encode fieldCodec5 w value.attempts
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable slot2 = ValueNone
+            let mutable slot3 = ValueNone
+            let mutable slot4 = ValueNone
+            let mutable slot5 = ValueNone
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "store_id" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    failure <- J.storeField path "command_id" property.Value &slot1
+                elif property.NameEquals name2.EncodedUtf8Bytes then
+                    failure <- J.storeField path "input_id" property.Value &slot2
+                elif property.NameEquals name3.EncodedUtf8Bytes then
+                    failure <- J.storeField path "session_id" property.Value &slot3
+                elif property.NameEquals name4.EncodedUtf8Bytes then
+                    failure <- J.storeField path "status" property.Value &slot4
+                elif property.NameEquals name5.EncodedUtf8Bytes then
+                    failure <- J.storeField path "attempts" property.Value &slot5
+                else
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match firstUnknown with
+                | null ->
+                    let value5 = J.readPresent path "attempts" fieldCodec5 slot5 &failure
+                    let value4 = J.readPresent path "status" fieldCodec4 slot4 &failure
+                    let value3 = J.readPresent path "session_id" fieldCodec3 slot3 &failure
+                    let value2 = J.readPresent path "input_id" fieldCodec2 slot2 &failure
+                    let value1 = J.readPresent path "command_id" fieldCodec1 slot1 &failure
+                    let value0 = J.readPresent path "store_id" fieldCodec0 slot0 &failure
+                    J.checkRequired path "store_id" slot0 &failure
+                    J.checkRequired path "command_id" slot1 &failure
+                    J.checkRequired path "input_id" slot2 &failure
+                    J.checkRequired path "session_id" slot3 &failure
+                    J.checkRequired path "status" slot4 &failure
+                    J.checkRequired path "attempts" slot5 &failure
+
+                    match failure with
+                    | ValueSome detail -> Error detail
+                    | ValueNone ->
+                        Ok
+                            {
+                                storeId = value0
+                                commandId = value1
+                                inputId = value2
+                                sessionId = value3
+                                status = value4
+                                attempts = value5
+                            }
                 | name -> J.fieldError path name "is not a known field"
 
     J.codec write read
@@ -11700,6 +12242,7 @@ let messageArgs: J.Codec<_> =
     let name5 = JsonEncodedText.Encode "target"
     let name6 = JsonEncodedText.Encode "json_schema"
     let name7 = JsonEncodedText.Encode "non_interactive"
+    let name8 = JsonEncodedText.Encode "command"
     let fieldCodec0 = (J.utf8String (int ClientLimits.maxMessageUtf8Bytes))
     let fieldCodec1 = (J.list J.string)
     let fieldCodec2 = J.bool
@@ -11710,8 +12253,9 @@ let messageArgs: J.Codec<_> =
     let fieldCodec6 = J.string
     let fieldCodec7 = J.bool
     let fallback7 = J.validatedFallback fieldCodec7 false
+    let fieldCodec8 = commandIdentity
 
-    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6, value7) =
+    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6, value7, value8) =
         w.WriteStartObject()
         J.writeName w "text" name0
         J.encode fieldCodec0 w value0
@@ -11743,6 +12287,12 @@ let messageArgs: J.Codec<_> =
             J.writeName w "non_interactive" name7
             J.encode fieldCodec7 w value7
 
+        match value8 with
+        | Some item ->
+            J.writeName w "command" name8
+            J.encode fieldCodec8 w item
+        | None -> ()
+
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -11757,6 +12307,7 @@ let messageArgs: J.Codec<_> =
             let mutable slot5 = ValueNone
             let mutable slot6 = ValueNone
             let mutable slot7 = ValueNone
+            let mutable slot8 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -11783,6 +12334,8 @@ let messageArgs: J.Codec<_> =
                     failure <- J.storeField path "json_schema" property.Value &slot6
                 elif property.NameEquals name7.EncodedUtf8Bytes then
                     failure <- J.storeField path "non_interactive" property.Value &slot7
+                elif property.NameEquals name8.EncodedUtf8Bytes then
+                    failure <- J.storeField path "command" property.Value &slot8
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -11791,6 +12344,8 @@ let messageArgs: J.Codec<_> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value8 = J.readOptional path "command" fieldCodec8 slot8 &failure
+
                     let value7 =
                         J.readDefault path "non_interactive" fieldCodec7 fallback7 slot7 &failure
 
@@ -11808,12 +12363,12 @@ let messageArgs: J.Codec<_> =
 
                     match failure with
                     | ValueSome detail -> Error detail
-                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6, value7)
+                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6, value7, value8)
                 | name -> J.fieldError path name "is not a known field"
 
     J.codec write read
     |> J.tryMap
-        (fun (text, paths, contextOnly, idle, overrides, target, schema, nonInteractive) ->
+        (fun (text, paths, contextOnly, idle, overrides, target, schema, nonInteractive, command) ->
             if not idle && overrides.IsSome then
                 Error "idle_overrides requires require_idle to be true."
             else
@@ -11823,14 +12378,14 @@ let messageArgs: J.Codec<_> =
                     else
                         MessageAdmission.Default
 
-                Ok(struct (text, paths, contextOnly, admission, target, schema, nonInteractive)))
-        (fun struct (text, paths, contextOnly, admission, target, schema, nonInteractive) ->
+                Ok(struct (text, paths, contextOnly, admission, target, schema, nonInteractive, command)))
+        (fun struct (text, paths, contextOnly, admission, target, schema, nonInteractive, command) ->
             let idle, overrides =
                 match admission with
                 | MessageAdmission.Default -> false, None
                 | MessageAdmission.RequireIdle overrides -> true, overrides
 
-            text, paths, contextOnly, idle, overrides, target, schema, nonInteractive)
+            text, paths, contextOnly, idle, overrides, target, schema, nonInteractive, command)
 
 let renameRequest: J.Codec<RenameRequest> =
     let name0 = JsonEncodedText.Encode "session_id"

@@ -105,6 +105,7 @@ let private greeting instance =
     ServerFrame.Event(
         HostEvent.Host
             {
+                storeId = "fixture"
                 instance = instance
 
             }
@@ -601,7 +602,17 @@ let private integration =
                                             }
 
                                         let! host = read ()
-                                        Expect.equal host (greeting transport.Instance) "host greeting is first"
+
+                                        Expect.equal
+                                            host
+                                            (ServerFrame.Event(
+                                                HostEvent.Host
+                                                    {
+                                                        instance = transport.Instance
+                                                        storeId = store.StoreId
+                                                    }
+                                            ))
+                                            "host greeting is first"
 
                                         let title () =
                                             task {

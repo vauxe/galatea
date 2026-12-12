@@ -48,6 +48,7 @@ let private message id selector workdir (model: string option) =
                 non_interactive = false
                 context_only = true
                 json_schema = None
+                command = None
                 admission = MessageAdmission.Default
             }
     )
@@ -380,6 +381,7 @@ let tests =
                                 non_interactive = false
                                 context_only = false
                                 json_schema = None
+                                command = None
                                 admission = MessageAdmission.RequireIdle None
                             }
 

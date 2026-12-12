@@ -2201,7 +2201,7 @@ let private routingTests =
         ]
 
 let private restoreStartup =
-    testCaseTask "frozen v5 restore and exclusive host startup agree on lineage and recover marked root directories"
+    testCaseTask "frozen v10 restore and exclusive host startup agree on lineage and recover marked root directories"
     <| fun () ->
         withDirectory "root-startup" (fun directory ->
             task {
@@ -2213,7 +2213,7 @@ let private restoreStartup =
                 do
                     use compressed =
                         File.OpenRead(
-                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v5.sqlite.gz")
+                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v10.sqlite.gz")
                         )
 
                     use input =
@@ -2228,6 +2228,9 @@ let private restoreStartup =
                     use command = connection.CreateCommand()
                     command.CommandText <- sql
                     command.ExecuteNonQuery() |> ignore
+                    connection.Close()
+                    File.Delete(Path.Combine(archive, "manifest.sha256"))
+                    BackupFiles.writeManifest archive
 
                 change
                     "INSERT INTO sessions(id,parent_id,root_id,settings,spent,created_at,last_activity_at,origin_turn_id) SELECT 'child',id,id,settings,spent,created_at,last_activity_at,head_id FROM sessions"
@@ -2272,12 +2275,18 @@ let private restoreStartup =
                 Expect.equal refused refusal "Host rejects the same unfinished task"
                 File.Delete installed
                 change """UPDATE tasks SET state='{"WaitingForPermission":["/work"]}' WHERE done=0"""
+
+                let originalIdentity =
+                    use source = Store.Open archive
+                    source.StoreId
+
                 Maintenance.restore app archive |> ok
                 let folder name = Path.Combine(target, "sessions", name)
                 let payload path = Path.Combine(path, "payload")
 
                 let stagePath, marker =
                     use store = Store.Open target
+                    Expect.notEqual store.StoreId originalIdentity "restore starts a new command scope"
                     let stage = store.StageSession()
 
                     for name in [ "uncommitted"; "golden" ] do
@@ -2516,6 +2525,7 @@ let private subscriptionBoundary =
                                         ServerFrame.Event(
                                             HostEvent.Host
                                                 {
+                                                    storeId = "fixture"
                                                     instance = transport.Instance
 
                                                 }
@@ -2551,6 +2561,7 @@ let private subscriptionBoundary =
                         (ServerFrame.Event(
                             HostEvent.Host
                                 {
+                                    storeId = "fixture"
                                     instance = transport.Instance
 
                                 }
@@ -2671,6 +2682,7 @@ let private admission =
                                             non_interactive = false
                                             context_only = false
                                             json_schema = None
+                                            command = None
                                             admission = requireIdle
                                         })
                                     CancellationToken.None
@@ -2852,6 +2864,7 @@ exec {{realGit}} "$@"
                                                         non_interactive = false
                                                         context_only = false
                                                         json_schema = None
+                                                        command = None
                                                         admission = MessageAdmission.Default
                                                     })
                                                 CancellationToken.None

@@ -299,7 +299,14 @@ let observationTests =
                         expected
                         "a cold observation finds the original delegation"
 
-                    f.store.QueueFromAgent(child.id, origin, root.id, "follow-up request", now)
+                    f.store.QueueFromAgent(
+                        TaskId(System.Guid.NewGuid().ToString("N")),
+                        child.id,
+                        origin,
+                        root.id,
+                        "follow-up request",
+                        now
+                    )
                     |> ignore
 
                     f.store.AttachQueued child.id |> ignore

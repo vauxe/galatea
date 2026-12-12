@@ -37,6 +37,7 @@ type internal PrintOptions =
         budget: int64 option
         creation: SessionSetup
         jsonSchema: string option
+        command: CommandIdentity option
     }
 
 type internal MigrateOptions =
@@ -61,7 +62,13 @@ type internal CliInvocation =
     | Setup
     | Attach of SessionSelection * BindingRequest
     | Print of PrintOptions
+    | NewCommand
+    | Result of storeId: string * query: RunRequest
     | Auth of action: AuthAction * path: string option
+    | PendingApply
+    | ReconcileApply of claim: string
+    | PendingEdits
+    | ReconcileEdit of taskId: string * expected: string
     | Backup of destination: string
     | Restore of source: string
     | Migrate of MigrateOptions
@@ -94,6 +101,7 @@ module internal CliArgs =
             budget: int64 option
             creation: SessionSetup
             jsonSchema: string option
+            command: CommandIdentity option
         }
 
     let private value option inlineValue rest action =
@@ -104,6 +112,17 @@ module internal CliArgs =
         | Some text, tail -> parse text tail
         | None, text :: tail when not (isOption text) -> parse text tail
         | _ -> Error(option + " requires a value.")
+
+    let private commandIdentity (raw: string) =
+        match raw.Split('/') with
+        | [| storeId; commandId |] when Guid.TryParseExact(storeId, "N") |> fst ->
+            RequestChecks.identity "Command ID" commandId
+            |> Result.map (fun _ ->
+                {
+                    storeId = storeId
+                    commandId = commandId
+                })
+        | _ -> Error "Use a store-scoped ID from galatea new-command."
 
     let private printFormat =
         function
@@ -255,6 +274,10 @@ module internal CliArgs =
                 })
         | "--provider" -> setting (fun binding text -> { binding with provider = Some text })
         | "--model" -> setting (fun binding text -> { binding with model = Some text })
+        | "--command-id" ->
+            optionValue (fun text ->
+                commandIdentity text
+                |> Result.map (fun key -> { parsed with command = Some key }))
         | "--json-schema" -> optionValue (fun text -> Ok { parsed with jsonSchema = Some text })
         | "--effort" ->
             setting (fun binding text ->
@@ -429,6 +452,7 @@ module internal CliArgs =
                         budget = None
                         creation = SessionSetup.empty
                         jsonSchema = None
+                        command = None
                     }
                     (Array.toList arguments)
 
@@ -461,6 +485,8 @@ module internal CliArgs =
                     "--add-dir and --add-dir-ro with --continue or --resume require --print."
 
             do! check (headless || parsed.format.IsNone) "--output-format requires --print."
+            do! check (headless || parsed.command.IsNone) "--command-id requires --print."
+            do! check (parsed.command.IsNone || not parsed.fork) "Fork before using --command-id."
             do! check (headless || parsed.jsonSchema.IsNone) "--json-schema requires --print."
 
             do!
@@ -471,11 +497,16 @@ module internal CliArgs =
                 )
                 |> Result.map ignore
 
-            let printOverrides =
-                { parsed.binding with
-                    permission_mode = None
-                    escalation = None
-                }
+            do!
+                RequestChecks.modelOptions
+                    parsed.binding.provider
+                    parsed.binding.model
+                    (Change.apply None parsed.binding.reasoning_effort)
+
+            let modelOverride =
+                parsed.binding.provider.IsSome
+                || parsed.binding.model.IsSome
+                || parsed.binding.reasoning_effort <> Change.Keep
 
             do!
                 check
@@ -483,18 +514,29 @@ module internal CliArgs =
                      || (parsed.prompt.IsNone
                          && parsed.budget.IsNone
                          && not creationOptions
-                         && printOverrides = BindingRequest.empty))
-                    "A prompt and execution overrides require --print."
+                         && parsed.binding.tools.IsNone))
+                    "A prompt, budget, creation options and tool overrides require --print."
 
             do!
                 check
-                    (parsed.workdir.IsNone || headless || parsed.continuing)
-                    "--workdir requires --print or --continue."
+                    (headless || not modelOverride || parsed.resume.IsSome)
+                    "Model overrides require --print or --resume."
+
+            do!
+                check
+                    (parsed.workdir.IsNone || headless || reusing)
+                    "--workdir requires --print, --resume or --continue."
 
             let extraDirs = defaultArg parsed.creation.extra_dirs []
 
             let! workdir =
-                if headless || parsed.continuing || worktree || not extraDirs.IsEmpty then
+                if
+                    headless
+                    || parsed.continuing
+                    || parsed.workdir.IsSome
+                    || worktree
+                    || not extraDirs.IsEmpty
+                then
                     existingDirectory cwd "Working directory" (defaultArg parsed.workdir cwd)
                 else
                     AbsolutePath.tryCreate cwd
@@ -524,31 +566,30 @@ module internal CliArgs =
                     extra_dirs = parsed.creation.extra_dirs |> Option.map List.rev
                 }
 
-            if headless then
-                do!
-                    RequestChecks.modelOptions
-                        parsed.binding.provider
-                        parsed.binding.model
-                        (Change.apply None parsed.binding.reasoning_effort)
+            let binding =
+                { parsed.binding with
+                    workdir =
+                        if parsed.continuing then
+                            None
+                        else
+                            parsed.workdir |> Option.map (fun _ -> workdir)
+                }
 
+            if headless then
                 let options =
                     {
                         selection = selection
                         format = defaultArg parsed.format PrintFormat.Text
                         prompt = parsed.prompt
                         binding =
-                            { parsed.binding with
-                                workdir =
-                                    if parsed.continuing then
-                                        None
-                                    else
-                                        parsed.workdir |> Option.map (fun _ -> workdir)
+                            { binding with
                                 extra_dirs = if reusing then creation.extra_dirs else None
                             }
                         workdir = workdir
                         budget = parsed.budget
                         creation = if reusing then SessionSetup.empty else creation
                         jsonSchema = parsed.jsonSchema
+                        command = parsed.command
                     }
 
                 return CliInvocation.Print options
@@ -569,7 +610,7 @@ module internal CliArgs =
 
                 return CliInvocation.Open(SessionSetup.withBinding binding creation)
             else
-                return CliInvocation.Attach(selection, parsed.binding)
+                return CliInvocation.Attach(selection, binding)
         }
 
     let private auth action path =
@@ -621,6 +662,29 @@ module internal CliArgs =
         | [ "delete"; "--force"; session ]
         | [ "delete"; session; "--force" ] when not (isOption session) -> Ok(CliInvocation.Delete(session, true))
         | "delete" :: _ -> Error "Usage: galatea delete <session> [--force]"
+        | [ "pending-apply" ] -> Ok CliInvocation.PendingApply
+        | [ "reconcile-apply"; claim ] when Guid.TryParseExact(claim, "N") |> fst ->
+            Ok(CliInvocation.ReconcileApply claim)
+        | "reconcile-apply" :: _ -> Error "Usage: galatea reconcile-apply <claim-id>"
+        | [ "pending-edits" ] -> Ok CliInvocation.PendingEdits
+        | [ "reconcile-edit"; id; expected ] when
+            Guid.TryParseExact(id, "N") |> fst
+            && (expected = "missing"
+                || (expected.Length = 64 && Seq.forall Uri.IsHexDigit expected))
+            ->
+            Ok(CliInvocation.ReconcileEdit(id, expected))
+        | "reconcile-edit" :: _ -> Error "Usage: galatea reconcile-edit <task-id> <sha256|missing>"
+        | [ "new-command" ] -> Ok CliInvocation.NewCommand
+        | [ "result"; raw ] ->
+            commandIdentity raw
+            |> Result.map (fun key ->
+                CliInvocation.Result(key.storeId, RunRequest.Lookup(RunKey.Command key.commandId)))
+        | [ "result"; "--input"; raw ] ->
+            commandIdentity raw
+            |> Result.map (fun key -> CliInvocation.Result(key.storeId, RunRequest.Lookup(RunKey.Input key.commandId)))
+        | [ "resume-run"; raw ] ->
+            commandIdentity raw
+            |> Result.map (fun key -> CliInvocation.Result(key.storeId, RunRequest.Resume(key.storeId, key.commandId)))
         | [ "list" ] -> Ok CliInvocation.List
         | [ "stop" ] -> Ok(CliInvocation.Stop None)
         | [ "stop"; selector ] when not (isOption selector) -> Ok(CliInvocation.Stop(Some selector))

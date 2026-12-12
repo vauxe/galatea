@@ -167,7 +167,15 @@ let private existingTests =
                     let current, effects =
                         initial
                         |> (ClientTransition.update 0L) (
-                            ClientEvent.Received(ServerFrame.Event(HostEvent.Host { instance = "fixture" }))
+                            ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Host
+                                        {
+                                            instance = "fixture"
+                                            storeId = "fixture"
+                                        }
+                                )
+                            )
                         )
 
                     Expect.isEmpty effects "host metadata never submits work"
@@ -177,7 +185,15 @@ let private existingTests =
                     let stale, _ =
                         current
                         |> (ClientTransition.update 0L) (
-                            ClientEvent.Received(ServerFrame.Event(HostEvent.Host { instance = "old" }))
+                            ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Host
+                                        {
+                                            instance = "old"
+                                            storeId = "fixture"
+                                        }
+                                )
+                            )
                         )
 
                     Expect.equal stale.host current.host "a stale host cannot replace current ownership"
@@ -190,7 +206,15 @@ let private existingTests =
                     let refreshed, _ =
                         reconnecting
                         |> (ClientTransition.update 0L) (
-                            ClientEvent.Received(ServerFrame.Event(HostEvent.Host { instance = "new" }))
+                            ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Host
+                                        {
+                                            instance = "new"
+                                            storeId = "fixture"
+                                        }
+                                )
+                            )
                         )
 
                     Expect.equal

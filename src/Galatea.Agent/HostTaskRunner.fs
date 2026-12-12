@@ -67,6 +67,7 @@ type private ToolWork =
     {
         id: TaskId
         worker: TaskCompletionSource
+        turnCancellation: CancellationToken
         execute: CancellationToken option -> Task<unit>
     }
 
@@ -81,6 +82,10 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
     let tasks = Dictionary<TaskId, ToolExecution>()
     let maxTasks = max 1 config.maxTasks
     let mutable leafRunning = 0
+    let mutable leafOutstanding = 0L
+    let mutable argumentBytes = 0L
+    let outstandingLimit = 4L * int64 maxTasks
+    let byteLimit = 64L * 1024L * 1024L
 
     let dispatch work operation =
         let execute () =
@@ -100,9 +105,9 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
         |> ignore
 
     // Called only by the scheduling owner. The worker enters the host outside the owner.
-    let start work leaf turnCancellation =
+    let start work leaf =
         let operation =
-            OperationCancellation(CancellationTokenSource.CreateLinkedTokenSource(shutdown, turnCancellation))
+            OperationCancellation(CancellationTokenSource.CreateLinkedTokenSource(shutdown, work.turnCancellation))
 
         if leaf then
             leafRunning <- leafRunning + 1
@@ -135,7 +140,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                 match pending.First with
                 | NonNull node ->
                     pending.Remove node
-                    start node.Value true CancellationToken.None
+                    start node.Value true
                 | _ -> ())
 
     let registration = shutdown.Register(fun () -> owner.Settle cancelPending)
@@ -168,14 +173,14 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
         (
             record: TaskRecord,
             turnCancellation: CancellationToken,
-            tryStart: CancellationToken -> bool,
+            tryStart: CancellationToken -> Result<unit, Outcome>,
             run: (string -> unit) -> CancellationToken -> Task<ToolResult>,
-            settle: ToolResult -> bool,
-            finished: Outcome option -> (unit -> unit) -> Outcome option,
-            report: Outcome -> unit
+            settle: ToolResult -> Outcome option,
+            finished: Outcome option -> (unit -> unit) -> unit
         ) =
         let leaf = HostTools.usesLeafSlot record.name
         let query = record.name = BuiltInTool.SessionQuery
+        let bytes = 2L * int64 record.arguments.Length
 
         let completion = TaskSignal.create<unit>()
         let worker = TaskSignal.createCompletion ()
@@ -190,43 +195,47 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                             let mutable started = false
 
                             try
-                                try
-                                    if not token.IsCancellationRequested then
-                                        started <- tryStart token
-
-                                    if started then
-                                        this.PublishTask record.id
-                                        let (FileRef output) = record.output
-                                        let directory = store.SessionDirectory record.session
-
-                                        let! result =
-                                            task {
-                                                use writer = new TaskOutput(Path.Combine(directory, output))
-                                                return! run writer.Write token
-                                            }
-
-                                        if query then
-                                            return result
-                                        else
-                                            let outcome, files =
-                                                Loop.saveLarge config.inlineChars record.id result.outcome
-
-                                            HostTools.writeSaved directory files
-                                            return { result with outcome = outcome }
+                                match
+                                    if token.IsCancellationRequested then
+                                        Error Outcome.Cancelled
                                     else
-                                        return ToolResult.ofOutcome Outcome.Cancelled
+                                        tryStart token
                                 with
-                                | :? OperationCanceledException when not started ->
-                                    return ToolResult.ofOutcome Outcome.Cancelled
-                                | :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                                    return ToolResult.ofOutcome (Outcome.Unknown Recovery.interrupted)
-                                | :? OperationCanceledException ->
-                                    return ToolResult.ofOutcome (Outcome.Unknown "Stopped before it finished.")
-                                // boundary: A tool fault becomes that task's failure; the host keeps serving other work.
-                                | failure -> return ToolResult.ofOutcome (Outcome.Failed failure.Message)
-                            finally
-                                if leaf then
-                                    releaseSlot ()
+                                | Error refusal -> return ToolResult.ofOutcome refusal
+                                | Ok() ->
+                                    started <- true
+                                    this.PublishTask record.id
+                                    let (FileRef output) = record.output
+                                    let directory = store.SessionDirectory record.session
+
+                                    let! result =
+                                        task {
+                                            use writer = new TaskOutput(Path.Combine(directory, output))
+                                            return! run writer.Write token
+                                        }
+
+                                    if query then
+                                        return result
+                                    else
+                                        let outcome, files = Loop.saveLarge config.inlineChars record.id result.outcome
+                                        HostTools.writeSaved directory files
+                                        return { result with outcome = outcome }
+                            with
+                            | :? OperationCanceledException when not started ->
+                                return ToolResult.ofOutcome Outcome.Cancelled
+                            | :? OperationCanceledException when shutdown.IsCancellationRequested ->
+                                return ToolResult.ofOutcome (Outcome.Unknown Recovery.interrupted)
+                            | :? OperationCanceledException ->
+                                return ToolResult.ofOutcome (Outcome.Unknown "Stopped before it finished.")
+                            // boundary: A fault after an edit grant cannot prove that publication failed.
+                            | failure ->
+                                let outcome =
+                                    if started && record.name = BuiltInTool.ApplyPatch then
+                                        Outcome.Unknown failure.Message
+                                    else
+                                        Outcome.Failed failure.Message
+
+                                return ToolResult.ofOutcome outcome
                         }
 
                 let outcome =
@@ -238,19 +247,27 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                         outcome
 
                 let release () =
-                    owner.Settle(fun () -> tasks.Remove record.id |> ignore)
+                    owner.Settle(fun () ->
+                        if tasks.Remove record.id && leaf then
+                            leafOutstanding <- leafOutstanding - 1L
+                            argumentBytes <- argumentBytes - bytes)
 
                 let failCompletion (failure: exn) =
                     try
-                        finished None release |> ignore
+                        finished None release
                     finally
                         completion.SetException failure
                         // A background call may have no inline waiter. SessionCoordinator also observes the worker.
                         completion.Task.Exception |> ignore
 
-                let changed =
+                // A stop or close may already have settled this call. Its durable result wins.
+                let prior =
                     try
-                        settle outcome
+                        try
+                            settle outcome
+                        finally
+                            if leaf && token.IsSome then
+                                releaseSlot ()
                     // boundary: Release the task's waiters before propagating a settlement failure.
                     with failure ->
                         failCompletion failure
@@ -258,35 +275,43 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
 
                 // A subscriber can fail after commit. The model must still receive the durable result.
                 try
-                    if changed then
+                    if prior.IsNone then
                         this.PublishTask record.id
                 finally
-                    let notification =
-                        try
-                            finished (Some outcome.outcome) release
-                        // boundary: Release the task's waiters before propagating a delivery failure.
-                        with failure ->
-                            failCompletion failure
-                            reraise ()
+                    try
+                        finished (Some(defaultArg prior outcome.outcome)) release
+                    // boundary: Release the task's waiters before propagating a delivery failure.
+                    with failure ->
+                        failCompletion failure
+                        reraise ()
 
                     completion.SetResult()
-
-                    notification |> Option.iter report
             }
 
         let work =
             {
                 id = record.id
                 worker = worker
+                turnCancellation = turnCancellation
                 execute = execute
             }
 
         owner.ReadOrChange(fun () ->
-            if shutdown.IsCancellationRequested then
-                settleCancelled work
-            elif leaf && leafRunning >= maxTasks then
-                tasks.Add(record.id, Queued(pending.AddLast work))
+            if
+                leaf
+                && (leafOutstanding >= outstandingLimit || argumentBytes + bytes > byteLimit)
+            then
+                Error(Outcome.Denied "Tool queue capacity reached. Wait for outstanding tasks to finish.")
             else
-                start work leaf turnCancellation)
+                if leaf then
+                    leafOutstanding <- leafOutstanding + 1L
+                    argumentBytes <- argumentBytes + bytes
 
-        completion.Task :> Task, worker.Task
+                if shutdown.IsCancellationRequested then
+                    settleCancelled work
+                elif leaf && leafRunning >= maxTasks then
+                    tasks.Add(record.id, Queued(pending.AddLast work))
+                else
+                    start work leaf
+
+                Ok(completion.Task :> Task, worker.Task))

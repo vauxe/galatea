@@ -1937,7 +1937,16 @@ let tests =
                         let now = DateTimeOffset.UtcNow
 
                         let link (child: Session) =
-                            f.store.QueueFromAgent(child.id, kept, root.id, "earlier work", now) |> ignore
+                            f.store.QueueFromAgent(
+                                TaskId(System.Guid.NewGuid().ToString("N")),
+                                child.id,
+                                kept,
+                                root.id,
+                                "earlier work",
+                                now
+                            )
+                            |> ignore
+
                             f.store.AttachQueued child.id |> ignore
 
                         link retained
@@ -2192,7 +2201,14 @@ let tests =
 
                     let abandoned = childOf f s
 
-                    f.store.QueueFromAgent(abandoned.id, pending.turn, s.id, "abandoned child", DateTimeOffset.UtcNow)
+                    f.store.QueueFromAgent(
+                        TaskId(System.Guid.NewGuid().ToString("N")),
+                        abandoned.id,
+                        pending.turn,
+                        s.id,
+                        "abandoned child",
+                        DateTimeOffset.UtcNow
+                    )
                     |> ignore
 
                     f.store.AttachQueued abandoned.id |> ignore
@@ -2432,6 +2448,7 @@ let tests =
                                 (Some classifier)
                                 (fun _ -> failtest "no charge expected")
                                 ignore
+                                false
                                 current
                                 (call "new" "run" "pwd")
                                 Map.empty
@@ -2489,6 +2506,7 @@ let tests =
                                         (Some classifier)
                                         (fun _ -> failtest "no charge expected")
                                         ignore
+                                        false
                                         child
                                         call
                                         Map.empty

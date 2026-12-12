@@ -1,6 +1,6 @@
 # Client protocol
 
-Galatea uses protocol version 8 between the shared host and its clients, sharing pure domain wire value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`) from `Galatea.Core`. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 9 between the shared host and its clients, sharing pure domain wire value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`) from `Galatea.Core`. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 
@@ -11,18 +11,18 @@ Attached terminal and print clients exchange UTF-8 NDJSON over the user-private 
 The first nonblank line from a compatible host is a connection-level event.
 
 ```json
-{"v":8,"type":"event","event":"host.hello","data":{"instance":"example"}}
+{"v":9,"type":"event","event":"host.hello","data":{"instance":"example","store_id":"c68eb29b25944535a0ac2651994c30aa"}}
 ```
 
 Client requests carry an opaque ID, an operation and its arguments. A reply repeats that ID and carries exactly one of a typed result or an error. Events have their own discriminator and no request ID.
 
 ```json
-{"v":8,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
-{"v":8,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
-{"v":8,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
+{"v":9,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
+{"v":9,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
+{"v":9,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
 ```
 
-Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. Explicit retry sends the same request ID and payload. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
+Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. An explicit Session message retry preserves the command identity and payload. Its socket request ID can change. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
 
 ## Requests
 
@@ -33,6 +33,7 @@ Clients check the reply variant and target before completing a pending request. 
 | `session.continue` | Find the most recently active open standalone root in the absolute `args.workdir` and return its detail. |
 | `session.subscribe` | Follow one detail stream on this connection. |
 | `session.message`, `session.answer`, `session.control` | Admit an input, resolve a question or change a Session. |
+| `run` | [Read one submission or resume a held input](#run-lookup-and-resume). |
 | `session.rename`, `session.delete` | Set the display title or delete a subtree. |
 | `session.history`, `session.btw` | Read committed history or ask an ephemeral side question. |
 | `settings`, `profile`, `group.preset`, `group`, `worktree` | Select a typed suboperation using `args.kind`. |
@@ -51,16 +52,26 @@ Each connection can follow one Session and one Group independently. Use `canonic
 A message supplies text, an attachment list, a context-only flag, an optional turn-scoped `non_interactive` flag (used by headless `-p` turns to suppress interactive prompts—still allowing `Auto` classifier approvals while omitting `ask_user` and denying final prompts without mutating the Session's persisted `escalation`), an optional turn-scoped `json_schema`, and a typed target. A new root uses a selector and creation settings (optional `workdir`—required for managed `worktree`—optional `worktree`, `extra_dirs`, `title`, `provider`, `model`, `reasoning_effort`, `profile`, `instructions`, `raw_prompt`, `tools`, `permission_mode`, `escalation`, and `max_budget`). Subsequent submissions can use its canonical ID.
 
 ```json
-{"v":8,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
+{"v":9,"type":"request","id":"send1","op":"session.message","args":{"command":{"store_id":"c68eb29b25944535a0ac2651994c30aa","command_id":"m1"},"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
 ```
 
 An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Group posts accept text only.
 
-The host commits before sending an admission receipt. Reusing an ID with the same payload returns the original receipt. A different payload with that ID is refused. The persisted request digest has its own encoding so redelivery works across wire versions. For an existing Session, `require_idle` (and turn-scoped `non_interactive` or `json_schema` submissions) admits an isolated turn and permits atomic binding or budget overrides. Later ordinary inputs wait for that turn's matching `turn_finished` event.
+The host commits before sending an admission receipt. Reusing a command ID with the same payload returns the original receipt. A different payload with that ID is refused. For recoverable messages supply `command` with `store_id` from the greeting and a stable `command_id`. The host rejects a different store. Omitting `command` uses the request ID in the current store. The digest covers parsed intent, including the original target and overrides. For an existing Session, `require_idle` (and turn-scoped `non_interactive` or `json_schema` submissions) admits an isolated turn and permits atomic binding or budget overrides. Each ordinary client input runs separately. The receipt's `input` identifies its run. A matching `turn_finished` is a hint to read the committed result.
+
+### Run lookup and resume
+
+```json
+{"v":9,"type":"request","id":"read1","op":"run","args":{"kind":"lookup","key":{"kind":"command","command_id":"m1"}}}
+{"v":9,"type":"request","id":"read2","op":"run","args":{"kind":"lookup","key":{"kind":"input","input_id":"i1"}}}
+{"v":9,"type":"request","id":"resume","op":"run","args":{"kind":"resume","store_id":"c68eb29b25944535a0ac2651994c30aa","input_id":"i1"}}
+```
+
+The reply's `items` contains `store_id`, `command_id`, `input_id`, `session_id`, `attempts` and a tagged `status`. Verify the expected store. The status kind is `queued`, `held`, `active`, `answered`, `failed`, `interrupted` or `cancelled`. Only `answered` includes `answer_id`. Fetch its text with bounded `record_text` ranges, including when the Session head has moved. An empty answer still has an ID. If a source Session was deleted, a surviving root fork can supply the answer. Always read the returned `session_id` and `answer_id` together. Only the input and command keys stay fixed across that change. Lookup can return `not_found` before admission commits. Resume explicitly releases a held input in order. See [Agent core](agent.md#loop) for ownership and recovery.
 
 ### Controls
 
-The `kind` of a `session.control` request selects cancel, close, compact, rewind, fork, budget or bind. Receipt-scoped cancellation affects only the admitted turn. A rewind moves the active head before the named input. A fork copies the selected prefix and preserves source ownership of in-flight tasks. See [controls and deletion](agent.md#controls-and-deletion).
+The `kind` of a `session.control` request selects cancel, close, compact, rewind, fork, budget or bind. Receipt-scoped cancellation affects only the admitted turn. A rewind moves the active head before the named input and holds queued client runs for explicit resume or cancellation. A fork copies the selected prefix and preserves source ownership of in-flight tasks. See [controls and deletion](agent.md#controls-and-deletion).
 
 A binding change carries its own object (`provider`, `model`, `reasoning_effort`, `workdir`, `extra_dirs`, `tools`, `permission_mode`, and `escalation`). Reasoning effort supports `{"action":"keep"}`, `{"action":"clear"}` and `{"action":"set","value":"high"}`. Omission preserves the inherited or current value. Inline agents and Group preset members use the same wire actions. Saved Group preset files retain their disk representation.
 
@@ -82,7 +93,7 @@ The `group` operation creates, lists, reads, edits and subscribes to Groups. A G
 
 ### Dispatch and ordering
 
-Group subscriptions and Session subscriptions have separate lifetimes. A post receipt must match the submitted Group, user author and content. History sequences strictly increase from the requested boundary. A continuation cursor equals the last sequence on a nonempty page. A post targets the Coordinator, all eligible members, named handles, or no recipients. Each target can start independently. Clients merge committed Group messages with paged history. Member Sessions stream their own provisional text.
+Group subscriptions and Session subscriptions have separate lifetimes. A post receipt must match the submitted Group, user author and content. History sequences strictly increase from the requested boundary. A continuation cursor equals the last sequence on a nonempty page. A post targets the Coordinator, all eligible members, named handles, or no recipients. The host accepts all recipients together or refuses the dispatch without a post. Each target then starts independently. See [Group delivery and holds](agent.md#loop). Clients merge committed Group messages with paged history. Member Sessions stream their own provisional text.
 
 A `group.message` event carries the committed message as its `data` object.
 

@@ -197,6 +197,7 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                                 non_interactive = false
                                 context_only = false
                                 json_schema = None
+                                command = None
                             }
                     unconfirmed = true
                     current = true
@@ -465,6 +466,7 @@ let private unitTests =
                         ServerFrame.Event(
                             HostEvent.Host
                                 {
+                                    storeId = "fixture"
                                     instance = name
 
                                 }
@@ -2473,7 +2475,13 @@ let private exitJourney =
                                 task {
                                     do!
                                         peer.Notify(
-                                            ServerFrame.Event(HostEvent.Host { instance = "exit-test" }),
+                                            ServerFrame.Event(
+                                                HostEvent.Host
+                                                    {
+                                                        instance = "exit-test"
+                                                        storeId = "fixture"
+                                                    }
+                                            ),
                                             token
                                         )
 

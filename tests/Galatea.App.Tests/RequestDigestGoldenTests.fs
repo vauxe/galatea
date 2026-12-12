@@ -22,6 +22,7 @@ let private plain =
         non_interactive = false
         context_only = false
         json_schema = None
+        command = None
         admission = MessageAdmission.Default
     }
 

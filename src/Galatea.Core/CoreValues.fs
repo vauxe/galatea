@@ -1,6 +1,32 @@
 namespace Galatea.Core
 
 [<RequireQualifiedAccess>]
+type RunKey =
+    | Command of commandId: string
+    | Input of inputId: string
+
+[<RequireQualifiedAccess>]
+type RunStatus =
+    | Queued
+    | Held
+    | Active
+    | Answered of answerId: string
+    | Failed
+    | Interrupted
+    | Cancelled
+
+/// The immutable input ID identifies a submission even when its branch is no longer current.
+type RunSnapshot =
+    {
+        storeId: string
+        commandId: string
+        inputId: string
+        sessionId: string
+        status: RunStatus
+        attempts: int64
+    }
+
+[<RequireQualifiedAccess>]
 type PermissionMode =
     | Plan
     | Default

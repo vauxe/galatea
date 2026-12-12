@@ -72,7 +72,16 @@ module internal StoreRecovery =
             readMessage
         |> List.tryHead
 
-    let markChildReported tx (SessionId child) (MessageId headId) =
+    let markChildReported tx (SessionId child as session) (MessageId headId) =
+        StoreRuns.finishPrivate tx session
+
+        execute
+            tx
+            """UPDATE messages SET report_to=NULL WHERE session_id=@child AND queued=0
+                      AND report_to IS NOT NULL"""
+            [ "@child", box child ]
+        |> ignore
+
         execute
             tx
             "UPDATE sessions SET parent_reported_id = @headId WHERE id = @child"
@@ -82,7 +91,20 @@ module internal StoreRecovery =
     let parentForReport tx (child: Session) =
         match child.lineage with
         | SessionLineage.Child(parent, origin) when isOnBranch tx parent None true origin ->
-            sessionIn tx parent |> Option.filter (fun s -> not s.closed)
+            let (SessionId id) = child.id
+
+            let sender =
+                query
+                    tx
+                    """SELECT origin_id FROM messages WHERE session_id=@id AND report_to IS NOT NULL AND queued=0
+                            AND kind='peer' ORDER BY seq DESC LIMIT 1"""
+                    [ "@id", box id ]
+                    (fun r -> text r 0 |> Option.map MessageId)
+                |> List.tryHead
+                |> Option.flatten
+
+            sessionIn tx parent
+            |> Option.filter (fun s -> not s.closed && Option.forall (isOnBranch tx parent None true) sender)
         | _ -> None
 
     let childReport child parts =
@@ -99,9 +121,10 @@ module internal StoreRecovery =
             | Some head ->
                 ChildReport.parts head.body
                 |> Option.bind (fun parts ->
+                    let parent = parentForReport tx child
                     markChildReported tx childId head.id
 
-                    parentForReport tx child
+                    parent
                     |> Option.map (fun parent ->
                         queueMessage tx parent.id 1L (Admission.Internal None) (childReport childId parts) now
                         |> ignore

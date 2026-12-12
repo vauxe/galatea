@@ -162,7 +162,7 @@ module internal GroupRows =
             tx
             ("SELECT input_id,group_id,session_id,kind,trigger_seq,attached_seq FROM group_wakes w WHERE "
              + predicate
-             + " ORDER BY created_at,trigger_seq,input_id"
+             + " ORDER BY w.rowid"
              + limit)
             args
             (fun r ->
@@ -188,7 +188,8 @@ module internal GroupRows =
 
     let eligible =
         """attached_seq IS NULL
-        AND NOT EXISTS(SELECT 1 FROM group_wakes active WHERE active.session_id=w.session_id AND active.attached_seq IS NOT NULL)"""
+        AND NOT EXISTS(SELECT 1 FROM group_wakes active WHERE active.session_id=w.session_id
+                       AND (active.held=1 OR active.attached_seq IS NOT NULL))"""
 
     let enqueue tx id trigger now (target: GroupMemberRecord) kind =
         let name =

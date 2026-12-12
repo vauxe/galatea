@@ -49,6 +49,11 @@ type ToolScope =
         sessionDirectory: string
     }
 
+[<RequireQualifiedAccess>]
+type EditRevision =
+    | Missing
+    | Sha256 of string
+
 [<NoEquality; NoComparison>]
 type ToolContext =
     {
@@ -64,6 +69,7 @@ type ToolContext =
         sessionDirectory: string
         /// The resolved path from the permission decision, when the host admitted a path target.
         reviewedPath: string option
+        reviewedRevision: EditRevision option
         worktreeReads: CancellationToken -> Task<Result<string option * string list, string>>
         /// Publishes adapter state while the Session and issuing turn are active.
         commitObservation: (unit -> unit) -> unit
@@ -301,6 +307,7 @@ type HostConfig =
         /// Runs after close drains the Session's workers and again after deletion. Must be idempotent.
         onSessionEnded: SessionId -> unit
         onSessionCompacted: SessionId -> unit
+        editRevision: string -> Result<EditRevision, string>
         permissionScope: Session -> Scope -> CancellationToken -> Task<Result<Scope, string>>
         allowUnsandboxed: unit -> bool
         rules: unit -> Rules
@@ -392,6 +399,7 @@ module HostConfig =
             stop = fun _ _ _ -> Task.FromResult(Ok())
             onSessionEnded = ignore
             onSessionCompacted = ignore
+            editRevision = fun _ -> Error "File edit review is unavailable."
             permissionScope = fun _ scope _ -> Task.FromResult(Ok scope)
             resolveBindModel =
                 fun s request ->

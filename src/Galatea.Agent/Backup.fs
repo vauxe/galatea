@@ -21,23 +21,30 @@ module Backup =
         from.BackupDatabase into
 
     /// Prepares an empty private directory owned by the caller for a single directory rename.
-    let internal stage validate source staged =
+    let internal stage mode source staged =
         if Permissions.within source staged || Permissions.within staged source then
             Error "The store and backup directories must be separate."
         else
             try
                 BackupFiles.withLockedSource source (fun copyTo ->
-                    copyTo staged
-                    validate staged
-                    // SQLite can recover a hot journal or WAL inside this private directory.
-                    let copied = Path.Combine(staged, "galatea.sqlite")
-                    let ready = Path.Combine(staged, "publish.sqlite")
-                    copyDatabase copied ready
+                    copyTo mode staged
 
-                    for suffix in [ "-wal"; "-shm"; "-journal" ] do
-                        File.Delete(copied + suffix)
+                    match mode with
+                    | StoreCopy.Snapshot ->
+                        // Recover a hot journal or WAL inside the private stage only.
+                        let copied = Path.Combine(staged, "galatea.sqlite")
+                        let ready = Path.Combine(staged, "publish.sqlite")
+                        copyDatabase copied ready
 
-                    File.Move(ready, copied, overwrite = true)
+                        for suffix in [ "-wal"; "-shm"; "-journal" ] do
+                            File.Delete(copied + suffix)
+
+                        File.Move(ready, copied, overwrite = true)
+                        Store.Validate staged
+                        BackupFiles.writeManifest staged
+                    | StoreCopy.Restore -> Store.Validate staged
+
+                    Galatea.UnixFileStatus.syncDirectory staged
                     Ok())
             with
             | :? InvalidDataException

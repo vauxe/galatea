@@ -419,6 +419,7 @@ let private existingTests =
                         ServerFrame.Event(
                             HostEvent.Host
                                 {
+                                    storeId = "fixture"
                                     instance = "host"
 
                                 }

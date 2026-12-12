@@ -39,7 +39,7 @@ provider-scope.key           # private HMAC key for cross-process API-key replay
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
-agent/galatea.sqlite         # unified SQLite WAL v5 store (Sessions, messages, tasks, worktrees, Groups)
+agent/galatea.sqlite         # unified SQLite WAL v10 store (Sessions, messages, tasks, worktrees, Groups)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
@@ -111,11 +111,18 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 | `galatea setup` | Opens the TUI like `galatea` (starting the background host if needed) with the four-step setup wizard open, even when a model is configured. Requires an interactive terminal. |
 | `galatea attach [session]` | Attaches the TUI to an existing Session (by selector from `galatea list`), starting the background host if needed. |
 | `galatea -p [prompt]` | Runs one turn on the shared host, starting it if needed. |
+| `galatea new-command` | Generate a store-scoped key before a recoverable print submission. |
+| `galatea result [--input] <store/key>` | Read the answer by command key or input ID. |
+| `galatea resume-run <store/input>` | Release the oldest submission held after restart, restore or rewind. |
+| `galatea pending-apply` | List the outstanding checkout apply with the host stopped. |
+| `galatea reconcile-apply <claim-id>` | Release the claim after [manual inspection](#reconcile-an-interrupted-checkout-apply). |
+| `galatea pending-edits` | List [outstanding edits](#reconcile-an-interrupted-edit) with the host stopped. |
+| `galatea reconcile-edit <task-id> <expected>` | Confirm the inspected contents or absence of the target file offline. |
 | `galatea -c` or `galatea --continue` | Opens the most recently active open root Session in the current working directory. Use `--workdir` to search another directory, and optional `--fork` (with optional `-n`/`--name`) to fork before attaching or submitting. |
-| `galatea -r <selector>` or `galatea --resume <selector>` | Opens the selected Session (optionally with `--fork` and `-n`/`--name` on forks). |
+| `galatea -r <selector>` or `galatea --resume <selector>` | Opens the selected Session. Use `--provider`, `--model`, `--effort` or `--workdir` to rebind it before attaching. Omitting `--workdir` preserves its workspace, including no workspace. Use `--fork` to make a copy and optionally `-n`/`--name` to name it. |
 | `galatea list` | Prints each Session's selector, state, title, and working directory, starting the background host if needed. |
 | `galatea worktrees [list] [--json]` | Lists managed Git worktrees with ID, state, cleanliness/merge status, owner Session, open borrower count, and checkout path, starting the background host if needed. |
-| `galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]` | Applies a `sealed` managed worktree's non-ignored changes (including commits, force-staged files, and untracked files) cleanly as unstaged working-tree edits into a clean same-repository target working tree (defaulting to the current directory), refusing dirty targets, conflicts, managed worktree targets, and submodule gitlink changes. `--reclaim` reclaims the checkout afterward when unborrowed. |
+| `galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]` | Applies a `sealed` managed worktree's non-ignored changes (including commits, force-staged files, and untracked files) cleanly as unstaged working-tree edits into a clean same-repository target working tree at the recorded base commit (defaulting to the current directory), refusing dirty targets, conflicts, managed worktree targets, and submodule gitlink changes. `--reclaim` reclaims the checkout afterward when unborrowed. |
 | `galatea worktrees prune [--id <id>] [--all-sealed] [--json]` | Reclaims sealed managed worktree checkouts without deleting Session history. Default prunes clean/merged checkouts with no open borrowers; `--id <id>` reclaims one worktree explicitly; `--all-sealed` reclaims all unborrowed sealed checkouts (including dirty or unmerged ones). |
 | `galatea status [--watch] [--json]` | Prints live facts and the open Session tree from an already running host. |
 | `galatea delete <session> [--force]` | Deletes a Session and its descendants by ID or root selector (starting the host if needed). `--force` closes and stops an open or active subtree first. |
@@ -140,11 +147,38 @@ In print (`-p`) mode, `--workdir` selects an existing directory, `-w`/`--worktre
 
 | `--output-format` | stdout |
 |---|---|
-| `text` (default) | Assistant text as it streams (or after validation with `--json-schema`), appending any unstreamed committed suffix on turn commit (failing if committed text diverges). |
-| `json` | One result built from verified committed assistant messages (including `record_text` reads when chunked) with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, `error`, and—when `--json-schema` is supplied—`structured_output`. |
-| `stream-json` | One compact [protocol frame](client.md#synchronization) per line through the submitted input's matching `turn_finished` event. |
+| `text` (default) | The final answer after the host commits it. A successful empty answer writes no bytes. |
+| `json` | One result built from the final committed answer (including `record_text` reads when chunked) with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, `error`, and—when `--json-schema` is supplied—`structured_output`. |
+| `stream-json` | Live [protocol frames](client.md#synchronization) including provisional output. A replay can finish without receiving any new events. |
 
-Diagnostics write to stderr. A selected Session that is already running a turn, queued, or waiting for input is refused atomically with exit code 2 without modifying settings or cancelling another client's turn. Once admitted, the print turn runs in isolation until its matching `turn_finished` notification arrives (so later inputs from other clients cannot merge into the print result). A print turn that opens a question or approval prompt cancels its own receipt and exits with code 2 once attached. `Ctrl+C` and `SIGTERM` request receipt-scoped cancellation once the host acknowledges the submitted receipt. Print mode leaves the shared host running.
+For a recoverable script, save the command identity before sending anything. Use a fresh identity for each distinct submission.
+
+```sh
+key=$(galatea new-command)
+galatea -p --command-id "$key" "Summarize the repository"
+# In a later process, read the answer even after other turns have finished.
+galatea result "$key"
+```
+
+A lookup never starts a model request. An unavailable answer returns a nonzero exit code with a diagnostic. A missing command can still be racing admission. Retry the same command with the same prompt, target and options. Use a fixed `--resume` target if another Session may become the latest one. Create a fork separately before using a command ID. If the input ID is known, use `galatea result --input <store/input>`. After restart, restore or rewind, `galatea resume-run <store/input>` explicitly releases the oldest held input and prints its scoped ID. An interrupted run stays interrupted. [Root forks](agent.md#store) can keep an answer readable by the same key after deletion of its original Session. Deleting the final copy removes access to the answer. Restoring a backup creates a new store identity and invalidates old retry keys. Use the restored store ID with the original input ID for lookup. Re-reading an answer can repeat bytes a previous process already wrote.
+
+Diagnostics write to stderr. A selected Session that is already running a turn, queued, or waiting for input is refused atomically with exit code 2 without modifying settings or cancelling another client's turn. After admission, print checks its own run when the matching completion arrives or the refresh interval expires. A print turn that opens a question or approval prompt cancels its own receipt and exits with code 2 once attached. `Ctrl+C` and `SIGTERM` request receipt-scoped cancellation once the host acknowledges the submitted receipt. Print mode leaves the shared host running.
+
+### Reconcile an interrupted edit
+
+If an edit has an unknown outcome, do not retry it blindly. The file may already have changed.
+
+1. Run `galatea stop`, then `galatea pending-edits`. Each line gives a task ID and the JSON-escaped absolute path separated by a tab. Both maintenance commands take the exclusive supervisor lock, so the previous in-process patch worker must have exited.
+2. Inspect the file and its diff. Once satisfied with the observed contents, obtain the SHA-256 of those bytes with `sha256sum` or `shasum -a 256`. Run `galatea reconcile-edit <task-id> <hex-digest>`. Use `missing` in place of the digest only if you verified that the target is absent. A mismatch leaves the claim in place.
+3. Use `galatea resume-run <store/input>` for a held follow-up. Reconciliation alone runs no tools and does not complete or repeat the interrupted request.
+
+### Reconcile an interrupted checkout apply
+
+A stopped host can leave a Git write in progress. Galatea preserves the source checkout and blocks new applies and write-capable adapter grants in that store.
+
+1. Run `galatea stop` and `galatea pending-apply`. A pending row gives the claim ID, source worktree ID and JSON-escaped target path, separated by tabs.
+2. Verify that the previous Git process has exited. Inspect the source checkout, the target commit, the working-tree diff and untracked files. Resolve any partial changes before releasing the claim. Leave the claim in place if the outcome remains unclear.
+3. Run `galatea reconcile-apply <claim-id>` to acknowledge that inspection. The ID must match the current claim. This command only releases the claim. It cannot verify your inspection, run Git, retry the patch or reclaim the checkout.
 
 ### External editor and clipboard helpers
 
@@ -354,10 +388,14 @@ Pass an absolute registration path to manage another account. Without a path, th
 
 ## Store and backup
 
-Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 5; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore omit Session directories queued for deletion and copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
+Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 10, see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup omits Session directories queued for deletion and unfinished work in `sessions/.staging`. Both operations copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
+
+Keep `manifest.sha256` with the database and Session files. Each entry pairs the SHA-256 of one file with its Base64-encoded relative UTF-8 path. Restore requires an exact match for the database and all files under `sessions/`. Missing, extra or modified files, a missing manifest and live SQLite sidecars prevent publication. This checks for corruption. Store the archive in a trusted location because the manifest is unsigned.
+
+If a copy stops before publication, the original store and backup remain usable. Retry the same command with the same empty or absent destination. A hard kill can leave a private `.galatea-copy-*` directory beside the destination. After verifying that no copy is running, discard only the abandoned stage.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy `galatea.sqlite` (including committed WAL data) and copies all non-queued Session directories into an empty or absent destination. Workspace files, managed worktree checkouts, Session private temporary directories (`<sibling>-tmp`), config, credentials, `provider-scope.key`, Skills, profiles, Group presets, `AGENTS.md`, and memory stay outside the backup.
-- **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown` and seals any restored worktree whose recorded path lies outside the new host's managed worktree root so restored instances cannot write to another host's checkout. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.
+- **Restore** into a data directory with no store using `galatea restore <source>`. Restore installs a credential-free default `config.json` only if absent. [Restored Sessions](agent.md#host-startup-and-recovery) have no provider or workspace. History and results remain readable. Configure the destination provider, then run `galatea -r <selector> --provider <name>` for each Session you want to use. Add `--workdir <path>` for a root workspace. An idle standalone root also accepts these options with `-p`. Release held client inputs separately with `galatea resume-run <store/input>` and held Group deliveries with `Continue`. Active client runs become interrupted. Startup recovery settles interrupted work as `Cancelled` or `Unknown` and seals any restored worktree whose recorded path lies outside the new host's managed worktree root so restored instances cannot write to another host's checkout. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.
 - **Migrate**: Stop all hosts and run `galatea migrate <old-dir> <new-dir>` (or pass `--dry-run` to preview without writing) after moving or renaming a project directory. Updates matching directory-backed Sessions in one SQLite transaction, copies workspace `MEMORY.md` files without overwriting existing destinations (preserving the originals), and prints a read-only reminder for any `config.json` permission rules referencing `<old-dir>`. Refuses when `<new-dir>` is not an existing directory, when matching Sessions have unfinished tasks or pending recovery, when non-reclaimed managed worktrees reference `<old-dir>` (apply or prune them first), or when target paths overlap a managed worktree checkout.
 
 Inspect a closed store read-only with:
@@ -372,13 +410,13 @@ Summary of fixed code limits (each owning document defines exact behavior):
 
 | bound | value | owner |
 |---|---|---|
-| concurrent leaf tasks per host | 16 (built-ins exempt; excess tasks queue) | [Agent core](agent.md#host-configuration) |
+| concurrent leaf tasks per host | 16 (built-ins exempt, bounded queue) | [Agent core](agent.md#host-configuration) |
 | child agent nesting depth | 1 (root Sessions only; no grandchildren) | [Agent core](agent.md#delegation) |
 | inline tool result | 30,000 chars (saved with 2,000-char preview) | [Agent core](agent.md#loop) |
 | provider SSE event | 4,194,304 UTF-16 code units | [Providers](providers.md#response-limits) |
 | provider response body | 4 MiB + 512 B per output token | [Providers](providers.md#response-limits) |
 | MCP tool discovery | 256 pages or 4,096 tools | [Execution](execution.md#mcp) |
 | local attached clients | 32 socket connections | [Shared host connections](#shared-host-connections) |
-| queued client inputs per Session | 64 pending messages (internal task/peer reports exempt) | [Agent core](agent.md#store) |
+| queued and active work, including reserved reports | 64 per Session and 4,096 per store | [Agent core](agent.md#store) |
 
 Within a budgeted root subtree, charged provider operations serialize across Sessions sharing that root (child spend counts toward its root); at most one admitted charged operation can overshoot.

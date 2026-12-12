@@ -88,7 +88,7 @@ module internal StoreMessages =
     [<RequireQualifiedAccess>]
     type Admission =
         | Client of ClientRequest
-        | Delegated of origin: MessageId * nonInteractive: bool
+        | Delegated of task: TaskId * origin: MessageId * nonInteractive: bool
         | Internal of origin: MessageId option
 
     let insertMessageWithId
@@ -107,15 +107,17 @@ module internal StoreMessages =
         let client, origin, nonInteractive =
             match admission with
             | Admission.Client request -> Some request, None, request.nonInteractive
-            | Admission.Delegated(origin, nonInteractive) -> None, Some origin, nonInteractive
+            | Admission.Delegated(_, origin, nonInteractive) -> None, Some origin, nonInteractive
             | Admission.Internal origin -> None, origin, false
 
         let sequence =
             query
                 transaction
                 """INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, non_interactive, origin_id, queued,
-                       kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)
+                       kind, has_error, body, created_at, run_state, first_user_id, last_background_id, background_task_id, last_todo_id)
                    VALUES (@id, @session, @parent, @client, @digest, @nonInteractive, @origin, @queued, @kind, @error, @body, @at,
+                       CASE WHEN @client IS NOT NULL AND @kind='user' THEN
+                           CASE WHEN @queued=1 THEN 'queued' ELSE 'active' END END,
                        coalesce((SELECT first_user_id FROM messages WHERE id = @parent),
                            CASE WHEN @preview THEN @id END),
                        CASE WHEN @background IS NOT NULL THEN @id
@@ -171,7 +173,13 @@ module internal StoreMessages =
         }
 
     let insertMessage transaction session parent queued admission body at =
-        insertMessageWithId true (MessageId(newId ())) transaction session parent queued admission body at
+        let id =
+            match admission with
+            | Admission.Delegated(TaskId call, _, _) -> MessageId call
+            | Admission.Client _
+            | Admission.Internal _ -> MessageId(newId ())
+
+        insertMessageWithId true id transaction session parent queued admission body at
 
     let setHead transaction (SessionId session) (message: Message) dirty =
         let (MessageId head) = message.id
@@ -218,7 +226,17 @@ module internal StoreMessages =
         match byClientId transaction session request.id with
         | Some(stored, digest) when digest = Some request.digest -> Ok(Some stored)
         | Some _ -> Error "This request ID was already used for different content."
-        | None -> Ok None
+        | None ->
+            if
+                hasRow
+                    transaction
+                    """SELECT 1 FROM messages WHERE client_id=@id
+                      UNION ALL SELECT 1 FROM retired_commands WHERE id=@id LIMIT 1;"""
+                    [ "@id", box request.id ]
+            then
+                Error "This command was already used in another or deleted Session."
+            else
+                Ok None
 
     let validHead transaction (SessionId id) head =
         head
@@ -239,7 +257,9 @@ module internal StoreMessages =
         for MessageId message in detached do
             execute
                 transaction
-                "UPDATE messages SET queued = 0 WHERE id = @id AND session_id = @session AND queued = 1;"
+                """UPDATE messages SET report_to=NULL, queued=CASE WHEN run_state IS NULL THEN 0 ELSE 1 END,
+                   run_state=CASE WHEN run_state IS NOT NULL THEN 'held' END
+                   WHERE id = @id AND session_id = @session AND queued = 1;"""
                 [ "@id", box message; "@session", box id ]
             |> ignore
 
@@ -308,7 +328,7 @@ module internal StoreMessages =
                 Directory.CreateDirectory(Path.GetDirectoryName target |> nonNull) |> ignore
                 copy (fromPath, target)
 
-    let forkBodies (messages: Message list) =
+    let private forkBodies origin (messages: Message list) =
         let copy (message: Message) (answered: Set<string>, bodies) =
             let nextAnswered, tail =
                 match message.body with
@@ -338,7 +358,7 @@ module internal StoreMessages =
                         Set.empty, List.insertManyAt replies missing bodies
                 | _ -> answered, bodies
 
-            nextAnswered, (message.body, None, message.at) :: tail
+            nextAnswered, (message.body, origin message, message.at) :: tail
 
         List.foldBack copy messages (Set.empty, []) |> snd
 
@@ -375,9 +395,32 @@ module internal StoreMessages =
     let appendAfter transaction session parent bodies =
         appendBodies true transaction session parent bodies
 
+    let appendRootFork tx session path =
+        let origin (message: Message) =
+            match message.body with
+            | MessageBody.Assistant { calls = [] } ->
+                let (MessageId answer) = message.id
+                // Propagate the original run key across further forks, even after the first root is gone.
+                query
+                    tx
+                    """SELECT coalesce(origin_id, (SELECT id FROM messages WHERE answer_id=@answer))
+                       FROM messages WHERE id=@answer AND kind='assistant'"""
+                    [ "@answer", box answer ]
+                    (fun row -> text row 0)
+                |> List.tryPick id
+                |> Option.map MessageId
+            | _ -> None
+
+        appendAfter tx session None (forkBodies origin path) |> ignore
+
     let appendChildFork tx child path =
         // The copied history is context. The new delegation supplies the child preview.
-        appendBodies false tx child None (forkBodies path) |> ignore
+        appendBodies false tx child None (forkBodies (fun _ -> None) path) |> ignore
+        // A crash before activation must not report the copied context as a child answer.
+        let (SessionId id) = child
+
+        execute tx "UPDATE sessions SET parent_reported_id=head_id WHERE id=@id" [ "@id", box id ]
+        |> ignore
 
     let branchThrough stop =
         """WITH RECURSIVE branch(id, parent_id, depth, kind, seq) AS (
@@ -445,17 +488,31 @@ module internal StoreMessages =
     let queuedIn transaction session =
         queuedRows transaction session messageColumns "" readMessage
 
+    let queuedContextIn transaction session =
+        queuedRows transaction session messageColumns " AND run_state IS NULL" readMessage
+
     let queuedIdsIn transaction session =
         queuedRows transaction session "id" "" (fun reader -> MessageId(reader.GetString 0))
 
     let queuedReportsIn transaction session =
         queuedRows transaction session messageColumns " AND kind = 'task'" readMessage
 
-    let queueFromAgent transaction child origin parent prompt nonInteractive now =
+    let reserveParent tx (MessageId input) (SessionId parent) =
+        execute
+            tx
+            "UPDATE messages SET report_to=@parent WHERE id=@input"
+            [ "@parent", box parent; "@input", box input ]
+        |> ignore
+
+    let queueFromAgent transaction task child origin parent prompt nonInteractive now =
         let body =
             MessageBody.Input(Source.Peer(PeerOrigin.Session parent), [ Part.Text prompt ])
 
-        queueMessage transaction child 1L (Admission.Delegated(origin, nonInteractive)) body now
+        let stored =
+            queueMessage transaction child 1L (Admission.Delegated(task, origin, nonInteractive)) body now
+
+        reserveParent transaction stored.message.id parent
+        stored
 
 
     let isOnBranch transaction session head active (MessageId message) =
@@ -796,8 +853,21 @@ module internal StoreMessages =
                 continuation = continuation
             })
 
-    let attachQueued transaction session =
-        match queuedRows transaction session storedMessageColumns "" readStoredMessage with
+    let attachQueued transaction (SessionId id as session) =
+        // Context may precede one submission. Later inputs wait for its terminal disposition.
+        let rows =
+            query
+                transaction
+                $"SELECT %s{storedMessageColumns} FROM messages
+                  WHERE session_id=@session AND queued=1 AND run_state IS NOT 'held'
+                    AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=@session AND run_state IN ('active','private'))
+                    AND seq <= coalesce((SELECT min(seq) FROM messages WHERE session_id=@session
+                          AND queued=1 AND (run_state IN ('queued','held') OR kind IN ('peer','task'))),9223372036854775807)
+                  ORDER BY seq"
+                [ "@session", box id ]
+                readStoredMessage
+
+        match rows with
         | [] -> []
         | queued ->
             let mutable head = (StoreSessions.sessionIn transaction session |> Option.get).head
@@ -810,6 +880,7 @@ module internal StoreMessages =
                         execute
                             transaction
                             """UPDATE messages SET queued = 0, parent_id = @parent,
+                                 run_state = CASE WHEN run_state='queued' THEN 'active' WHEN kind IN ('peer','task') THEN 'private' END,
                                  first_user_id = coalesce((SELECT first_user_id FROM messages WHERE id = @parent), first_user_id),
                                  last_background_id = coalesce(last_background_id,
                                      (SELECT last_background_id FROM messages WHERE id = @parent)),

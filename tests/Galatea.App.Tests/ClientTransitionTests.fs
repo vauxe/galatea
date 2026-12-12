@@ -1161,7 +1161,12 @@ let private existingTests =
 
                     let restarted =
                         { cached with
-                            host = Some { instance = "restarted-host" }
+                            host =
+                                Some
+                                    {
+                                        instance = "restarted-host"
+                                        storeId = "fixture"
+                                    }
                         }
 
                     let _, effects = act ClientAction.RefreshSelectedSessionMetadata restarted
@@ -2170,7 +2175,15 @@ let private existingTests =
 
                     let attached state =
                         state
-                        |> note (ServerFrame.Event(HostEvent.Host { instance = session.instance }))
+                        |> note (
+                            ServerFrame.Event(
+                                HostEvent.Host
+                                    {
+                                        instance = session.instance
+                                        storeId = "fixture"
+                                    }
+                            )
+                        )
                         |> note (
                             ServerFrame.Event(
                                 HostEvent.Session
@@ -2568,6 +2581,7 @@ let private existingTests =
                                 ServerFrame.Event(
                                     HostEvent.Host
                                         {
+                                            storeId = "fixture"
                                             instance = session.instance
 
                                         }

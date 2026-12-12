@@ -938,7 +938,9 @@ let private backupPublication =
                 Ok()
 
             Expect.throwsT<IOException>
-                (fun () -> Maintenance.copyStore (Backup.stage ignore) sourceStore root publish |> ignore)
+                (fun () ->
+                    Maintenance.copyStore (Backup.stage StoreCopy.Snapshot) sourceStore root publish
+                    |> ignore)
                 "an archive occupied during staging prevents publication"
 
             Expect.equal (Directory.GetFileSystemEntries archive) [| obstruction |] "no partial archive was published"
@@ -2293,7 +2295,7 @@ let private controlledApply =
 
                 match conflict with
                 | Error reason ->
-                    for detail in [ wt.baseCommit; wt.path; "target HEAD"; "Git:" ] do
+                    for detail in [ wt.baseCommit; wt.path; "target HEAD" ] do
                         Expect.stringContains reason detail "drift diagnostic"
                 | Ok _ -> failtest "conflicting apply succeeded"
 
@@ -2302,6 +2304,9 @@ let private controlledApply =
 
                 File.WriteAllText(target "baseline", "shared")
                 commit repo
+                let! drift = apply repo false
+                Expect.isError drift "identical bytes at a different target commit still require a fresh review"
+                Galatea.GitFixture.run repo [ "switch"; "--detach"; wt.baseCommit ] |> ignore
 
                 let! applied =
                     request (

@@ -103,7 +103,7 @@ let tests =
                     (JsonCodec.decodeText ProtocolCodecs.todoItem """{"title":"Task","status":"unknown"}""")
                     "todo state is typed at the reply boundary"
 
-            testCase "shared todo and worktree states retain their exact v8 JSON"
+            testCase "shared todo and worktree states retain their exact v9 JSON"
             <| fun () ->
                 let todos = [ "pending"; "in_progress"; "done"; "skipped"; "failed" ]
                 let states = [ "creating"; "active"; "sealed"; "reclaim_pending"; "reclaimed" ]
@@ -205,6 +205,7 @@ let tests =
                                 non_interactive = false
                                 context_only = false
                                 json_schema = None
+                                command = None
                                 admission = MessageAdmission.Default
                                 target = MessageTarget.Selector("review", setup)
                             }
@@ -278,6 +279,7 @@ let tests =
                                 non_interactive = false
                                 context_only = false
                                 json_schema = None
+                                command = None
                                 target = target
                                 admission = admission
                             }

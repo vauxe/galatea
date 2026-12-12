@@ -22,6 +22,7 @@ let private message target extra : Request =
             non_interactive = false
             context_only = false
             json_schema = None
+            command = None
         }
         |> extra
     )
@@ -64,6 +65,9 @@ let private slice: HistoryRange =
 
 let private requests: (string * Request) list =
     [
+        "by command", Request.Run("q", RunRequest.Lookup(RunKey.Command "command"))
+        "by receipt", Request.Run("q", RunRequest.Lookup(RunKey.Input "input"))
+        "resume held", Request.Run("q", RunRequest.Resume("store", "input"))
         "answer", Request.Answer("a", "s", "q", "yes")
         "quit", Request.QuitAgent "q"
         "rename",
@@ -239,12 +243,12 @@ let tests =
                     | Ok decoded -> Expect.equal decoded request name
                     | Error found -> failtestf "%s: %O" name found
 
-            testCase "message JSON schema preserves v8 bytes on omission and round-trips when supplied"
+            testCase "message JSON schema preserves v9 bytes on omission and round-trips when supplied"
             <| fun () ->
                 let absent = message (MessageTarget.Session "s") id
 
                 let frozen =
-                    """{"v":8,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":["a.txt"],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
+                    """{"v":9,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":["a.txt"],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
 
                 Expect.equal (ClientProtocol.encode absent) frozen "existing request bytes"
                 Expect.equal (Protocol.decode 4096 frozen) (Ok absent) "non_interactive defaults to false"

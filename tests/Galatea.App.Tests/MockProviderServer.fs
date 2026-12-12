@@ -16,6 +16,7 @@ type internal MockProviderServer
         ?shellCommand: string,
         ?toolCall: ToolCall,
         ?toolCallAt: int,
+        ?script: Map<int, ToolCall>,
         ?emitDeltas: bool,
         ?observeRequest: JsonElement -> unit,
         ?reply: int -> string
@@ -32,7 +33,6 @@ type internal MockProviderServer
     let handlers = ResizeArray<Task>()
     let mutable requestCount = 0
     let mutable imageCount = 0
-    let mutable callSent = 0
 
     let firstCall =
         toolCall
@@ -93,11 +93,14 @@ type internal MockProviderServer
                 do! release.Task.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
 
             let output, deltas =
-                match firstCall with
-                | Some call when
-                    requestNumber = defaultArg toolCallAt 1
-                    && Interlocked.CompareExchange(&callSent, 1, 0) = 0
-                    ->
+                let planned =
+                    match script with
+                    | Some calls -> Map.tryFind requestNumber calls
+                    | None when requestNumber = defaultArg toolCallAt 1 -> firstCall
+                    | None -> None
+
+                match planned with
+                | Some call ->
                     [|
                         TestJson.element (
                             TestJson.objectValue

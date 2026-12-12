@@ -15,6 +15,60 @@ module J = JsonOutput
 
 let privateChildTests =
     [
+        testCaseTask "an agent cannot supply the first provider binding for a restored child"
+        <| fun () ->
+            task {
+                use f =
+                    fixture (fun c ->
+                        { c with
+                            resolveBindModel =
+                                fun s _ ->
+                                    Ok
+                                        { s with
+                                            providerProfile = Some "agent selection"
+                                        }
+                        })
+
+                let parent = createdIn f (settings PermissionMode.Bypass)
+                let child = childOf f parent
+                f.store.PrepareRestore()
+
+                f.host.Bind(
+                    parent.id,
+                    fun s ->
+                        Ok
+                            { s with
+                                providerProfile = Some "user selection"
+                                mode = PermissionMode.Bypass
+                            }
+                )
+                |> Result.defaultWith failtest
+
+                let (SessionId sid) = child.id
+
+                let arguments =
+                    J.objectText
+                        [
+                            "action", J.text "bind_model"
+                            "session", J.text sid
+                            "provider", J.text "other"
+                        ]
+
+                f.model.Reply(fun _ -> turn "" [ call "bind" "agent_manage" arguments ])
+                f.model.Reply(fun _ -> turn "done" [])
+                send f parent.id "bind the child"
+                do! settle f
+
+                Expect.isTrue
+                    (f.Bodies parent.id
+                     |> List.exists (function
+                         | MessageBody.Result("bind", TaskReply.Finished(Outcome.Failed reason)) ->
+                             reason.Contains("Restored Session", StringComparison.Ordinal)
+                         | _ -> false))
+                    "the first selection belongs to the user"
+
+                Expect.isNone (f.store.RequireSession child.id).settings.providerProfile "child remains unbound"
+            }
         testCaseTask "a private writer edits the same checkout across turns and its parent manages its lifetime"
         <| fun () ->
             task {
@@ -144,6 +198,10 @@ let privateChildTests =
                 let sid = sessionText child.id
                 let wt = Workspace.ownedWorktree child.settings.workspace |> Option.get
                 let spawn = receipt "spawn"
+                let prompt = f.store.AgentInputs child.id |> List.head |> fst
+                let (MessageId input) = prompt.message.id
+                Expect.equal (spawn.GetProperty("input_id").GetString()) input "the durable delegated input"
+                Expect.isSome (f.store.Task(TaskId input)) "the parent call owns that receipt"
 
                 for key, expected in [ "session_id", sid; "worktree_id", wt.id; "base_commit", wt.baseCommit ] do
                     Expect.equal (spawn.GetProperty(key: string).GetString()) expected key
@@ -898,7 +956,7 @@ let privateChildTests =
                 |> ignore
 
                 if closed then
-                    f.store.CloseSessions([ child.id ], now) |> ignore
+                    f.store.CloseSessions([ child.id ], now, reporting = child.id) |> ignore
 
                 let reports () =
                     f.Bodies root.id
@@ -977,7 +1035,7 @@ let privateChildTests =
                 do! settle f
             }
 
-        testCaseTask "one-shot child drains a settled background task whose notification is still in flight"
+        testCaseTask "a committed background result is deliverable before its subscriber returns"
         <| fun () ->
             task {
                 let publishing = signal ()
@@ -1033,9 +1091,10 @@ let privateChildTests =
                     let child = f.store.DirectChildren parent.id |> List.exactlyOne
                     do! eventually (fun () -> not (f.host.IsStepping child.id)) "first answer finished"
 
-                    Expect.isFalse
-                        (f.store.Session child.id).Value.closed
-                        "the pending notification keeps the child open"
+                    Expect.contains
+                        (f.Bodies child.id)
+                        (MessageBody.Assistant(turn "used background result" []))
+                        "the committed task report was already available"
                 finally
                     release.Set()
 
@@ -1263,7 +1322,17 @@ let privateChildTests =
                 |> Result.defaultWith failtest
 
             f.store.AttachQueued child.id |> List.exactlyOne |> ignore
-            let follow = f.store.QueueFromAgent(child.id, origin, root.id, "round 2", now)
+
+            let follow =
+                f.store.QueueFromAgent(
+                    TaskId(System.Guid.NewGuid().ToString("N")),
+                    child.id,
+                    origin,
+                    root.id,
+                    "round 2",
+                    now
+                )
+                |> Result.defaultWith failtest
 
             let answer =
                 f.store.Append(child.id, MessageBody.Assistant(turn "answer-1" []), now)
@@ -1388,7 +1457,14 @@ let privateChildTests =
             f.store.Append(follow.id, MessageBody.Assistant(turn "first answer" []), f.config.clock ())
             |> ignore
 
-            f.store.QueueFromAgent(follow.id, branch, root.id, "attached second prompt", f.config.clock ())
+            f.store.QueueFromAgent(
+                TaskId(System.Guid.NewGuid().ToString("N")),
+                follow.id,
+                branch,
+                root.id,
+                "attached second prompt",
+                f.config.clock ()
+            )
             |> ignore
 
             f.store.AttachQueued follow.id |> ignore
@@ -1423,8 +1499,8 @@ let privateChildTests =
 
             Expect.equal
                 (reports root.id |> List.sort)
-                (List.sort [ child.id; sibling.id; follow.id ])
-                "one report each from the active branch"
+                (List.sort [ child.id; sibling.id; follow.id; follow.id ])
+                "the saved answer and the next interrupted request have distinct reports"
 
             Expect.contains
                 (f.Bodies sibling.id)

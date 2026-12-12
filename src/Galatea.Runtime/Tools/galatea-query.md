@@ -2,7 +2,7 @@ Pass `{"sql":"SELECT ..."}` to run one read-only SQLite query over the Session s
 
 ```sql
 sessions(id, parent_id, root_id, origin_turn_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, first_user_id, parent_reported_id, auto_close, activated_tools)
-messages(seq, id, session_id, parent_id, client_id, client_digest, non_interactive, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)
+messages(seq, id, session_id, parent_id, client_id, client_digest, non_interactive, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id, run_state, answer_id, attempts)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, facts, started_at, finished_at)
 worktrees(id, owner_session_id, repo_root, path, base_commit, state, diff_summary, created_at, updated_at)

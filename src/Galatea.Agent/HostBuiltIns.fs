@@ -24,7 +24,6 @@ module internal HostBuiltIns =
             closeChild: (unit -> bool) -> SessionId -> Task<Result<WorktreeRecord option, string>>
             applyWorktree: string * string * bool * CancellationToken -> Task<Result<WorktreeRecord * string, string>>
             prepareStopTask: TaskRecord -> unit -> unit
-            announcePost: GroupMessageRecord * GroupPostChange -> GroupMessageRecord
         }
 
     type private ChildAction =
@@ -136,7 +135,9 @@ module internal HostBuiltIns =
             else
                 let previous = (host.store.RequireSession child).settings
 
-                host.config.resolveBindModel previous request
+                match host.store.ExecutionBlocker child with
+                | Some reason -> Error reason
+                | None -> host.config.resolveBindModel previous request
                 |> Result.bind (fun resolved ->
                     let next =
                         { previous with
@@ -196,6 +197,7 @@ module internal HostBuiltIns =
 
     let private spawnChildSession
         host
+        taskId
         origin
         childId
         (request: SpawnRequest)
@@ -256,6 +258,7 @@ module internal HostBuiltIns =
                     host.config.clock (),
                     fork,
                     childId,
+                    taskId,
                     nonInteractive = host.runtime.NonInteractive parent.id,
                     ?reviewedMount = reviewed
                 )
@@ -273,7 +276,15 @@ module internal HostBuiltIns =
     let private success text =
         ToolResult.ofOutcome (Outcome.Returned [ Part.Text text ])
 
-    let private runAgent host (current: Session) origin yieldTurn request (cancellation: CancellationToken) =
+    let private runAgent
+        host
+        (current: Session)
+        (TaskId receipt as taskId)
+        origin
+        yieldTurn
+        request
+        (cancellation: CancellationToken)
+        =
         task {
             let resolved =
                 request
@@ -299,7 +310,7 @@ module internal HostBuiltIns =
                 match mounted with
                 | Error reason -> return failed reason
                 | Ok((workspace, _) as mounted) ->
-                    let spawn = spawnChildSession host origin childId request resolved mounted
+                    let spawn = spawnChildSession host taskId origin childId request resolved mounted
 
                     let commit fork =
                         host.runtime.Run(fun () ->
@@ -349,6 +360,7 @@ module internal HostBuiltIns =
                         let text =
                             J.objectText
                                 [
+                                    "input_id", J.text receipt
                                     "auto_close", J.boolean child.autoClose
                                     "base_commit", J.optional J.text (wt |> Option.map _.baseCommit)
                                     "session_id", J.text sid
@@ -358,7 +370,15 @@ module internal HostBuiltIns =
                         return success text
         }
 
-    let private sendToAgent host (current: Session) origin arguments yieldTurn (cancellation: CancellationToken) =
+    let private sendToAgent
+        host
+        (current: Session)
+        (TaskId receipt as taskId)
+        origin
+        arguments
+        yieldTurn
+        (cancellation: CancellationToken)
+        =
         let parse root =
             ToolArguments.requiredText BuiltInTool.AgentSend "session" root
             |> Result.bind (fun target ->
@@ -398,22 +418,25 @@ module internal HostBuiltIns =
                     elif Loop.rootBudgetSpent host.store.Session parent then
                         Outcome.Failed "The Session budget is spent."
                     else
-                        host.store.QueueFromAgent(
-                            child.id,
-                            origin,
-                            parent.id,
-                            message,
-                            host.config.clock (),
-                            nonInteractive = host.runtime.NonInteractive parent.id
-                        )
-                        |> ignore
+                        match
+                            host.store.QueueFromAgent(
+                                taskId,
+                                child.id,
+                                origin,
+                                parent.id,
+                                message,
+                                host.config.clock (),
+                                nonInteractive = host.runtime.NonInteractive parent.id
+                            )
+                        with
+                        | Error reason -> Outcome.Failed reason
+                        | Ok _ ->
+                            host.wake child.id
 
-                        host.wake child.id
+                            if wait then
+                                yieldPrivateTurn host.runtime parent.id yieldTurn
 
-                        if wait then
-                            yieldPrivateTurn host.runtime parent.id yieldTurn
-
-                        Outcome.Returned [ Part.Text "Sent." ]
+                            Outcome.Returned [ Part.Text(J.objectText [ "input_id", J.text receipt ]) ]
                 | _ -> Outcome.Failed "No open child Session has that ID.")
             |> Task.FromResult
 
@@ -581,117 +604,88 @@ module internal HostBuiltIns =
                 Task.FromResult(Outcome.Returned [ Part.Text "Stop requested." ])
             | None -> Task.FromResult(Outcome.Failed "No task with that ID belongs to this Session or its descendants.")
 
-    [<RequireQualifiedAccess>]
-    type private GroupCall =
-        | Post of string * string list * bool
-        | Read of int64 * int64 list option * int
+    let inBatch name =
+        name = BuiltInTool.Todo || name = BuiltInTool.GroupPost
 
-    let private groupArguments name arguments =
+    let batchReply (signal: YieldSignal) (record: TaskRecord) =
+        let inlineResult outcome = BatchReply.Inline(record.id, outcome)
+
+        match record.name with
+        | BuiltInTool.Todo -> inlineResult (todo record.arguments)
+        | BuiltInTool.GroupPost ->
+            let decode root =
+                match
+                    ToolArguments.only [ "message"; "wake"; "wait" ] (ToolArguments.fields root),
+                    ToolArguments.text root "message",
+                    ToolArguments.optional root "wake" (ToolArguments.array ToolArguments.tryText) [],
+                    ToolArguments.optionalBool root "wait" false
+                with
+                | true, Some _, Some _, Some true when not (signal.IsLastOrdered record.callId) ->
+                    Error "A yielding group_post must be the last ordered call."
+                | true, Some message, Some names, Some wait -> Ok(BatchReply.Post(record.id, message, names, wait))
+                | _ -> Error "Invalid group_post arguments."
+
+            ToolArguments.parse record.name decode record.arguments
+            |> Result.defaultWith (Outcome.Failed >> inlineResult)
+        | _ -> invalidOp "The tool cannot settle in the result transaction."
+
+    let private readGroup host id origin arguments (token: CancellationToken) =
         let decode root =
-            let fields = ToolArguments.fields root
-            let only allowed = ToolArguments.only allowed fields
-
             let optional key decode fallback =
                 ToolArguments.optional root key decode fallback
 
             let number = ToolArguments.tryInt64 >> Option.filter (fun n -> n >= 0L)
-            let invalid = Error $"Invalid %s{name} arguments."
 
-            match name with
-            | BuiltInTool.GroupPost when only [ "message"; "wake"; "wait" ] ->
-                match
-                    ToolArguments.text root "message",
-                    optional "wake" (ToolArguments.array ToolArguments.tryText) [],
-                    ToolArguments.optionalBool root "wait" false
-                with
-                | Some message, Some names, Some wait -> Ok(GroupCall.Post(message, names, wait))
-                | _ -> invalid
-            | BuiltInTool.GroupRead when only [ "after"; "seqs"; "limit" ] ->
-                match
-                    optional "after" number 0L,
-                    optional "seqs" (ToolArguments.array number >> Option.map Some) None,
-                    optional "limit" number 64L
-                with
-                | Some after, Some seqs, Some limit when limit > 0L ->
-                    Ok(GroupCall.Read(after, seqs, int (min 1000L limit)))
-                | _ -> invalid
-            | _ -> invalid
+            match
+                ToolArguments.only [ "after"; "seqs"; "limit" ] (ToolArguments.fields root),
+                optional "after" number 0L,
+                optional
+                    "seqs"
+                    (ToolArguments.array (number >> Option.filter (fun n -> n > 0L))
+                     >> Option.filter (fun ids -> ids.Length <= 64)
+                     >> Option.map Some)
+                    None,
+                optional "limit" number 32L
+            with
+            | true, Some after, Some seqs, Some limit when limit >= 1L && limit <= 64L -> Ok(after, seqs, int limit)
+            | _ -> Error "Invalid group_read arguments."
 
-        ToolArguments.parse name decode arguments
+        let result =
+            match ToolArguments.parse BuiltInTool.GroupRead decode arguments with
+            | Error reason -> failed reason
+            | Ok(after, seqs, limit) ->
+                host.runtime.Run(fun () ->
+                    match host.store.GroupMember id with
+                    | Some m when host.store.IsOpenOnBranch(id, origin) && not token.IsCancellationRequested ->
+                        host.store.GroupHistory(m.groupId, after, limit + 1, ?seqs = seqs)
+                        |> GroupTimeline.readPage limit
+                        |> success
+                    | _ -> failed "The Group member is unavailable.")
 
-    let private runGroup host id origin name arguments (yieldTurn: YieldSignal) (token: CancellationToken) =
-        let runtime = host.runtime
-        let store = host.store
-
-        let active () =
-            host.store.IsOpenOnBranch(id, origin) && not token.IsCancellationRequested
-
-        task {
-            let caller = runtime.Run(fun () -> if active () then store.GroupMember id else None)
-
-            match caller, groupArguments name arguments with
-            | None, _ -> return failed "An open, unmuted Group member is required."
-            | _, Error reason -> return failed reason
-            | Some m, Ok call ->
-                let group = m.groupId
-
-                match call with
-                | GroupCall.Post(message, handles, wait) ->
-                    let result =
-                        runtime.Run(fun () ->
-                            if not (active ()) then
-                                Error "The calling turn is no longer active."
-                            else
-                                store.PostGroupMessage(
-                                    group,
-                                    GroupPoster.Agent(id, host.config.maxGroupAutoHops),
-                                    message,
-                                    GroupDispatch.Handles handles,
-                                    host.config.clock ()
-                                )
-                                |> Result.map (fun result ->
-                                    if wait then
-                                        yieldTurn.RequestGroupPost()
-
-                                    runtime.SetGroupPost(id, GroupTurnPost.Published, group = group)
-                                    result))
-
-                    match result with
-                    | Error reason -> return failed reason
-                    | Ok result ->
-                        let post = host.announcePost result
-                        return success $"Posted [#%d{post.seq}]."
-                | GroupCall.Read(after, seqs, limit) ->
-                    return
-                        runtime.Run(fun () ->
-                            if
-                                not (active ())
-                                || store.GroupMember id |> Option.forall (fun actual -> actual.groupId <> group)
-                            then
-                                failed "The Group member is unavailable."
-                            else
-                                store.GroupHistory(group, after, limit, ?seqs = seqs)
-                                |> List.map (fun post -> $"[#%d{post.seq}] @%s{post.handle}: %s{post.content}")
-                                |> String.concat "\n"
-                                |> success)
-        }
+        Task.FromResult result
 
     let run host (current: Session) origin (task: TaskRecord) reviewedTarget yieldTurn runAdapter =
         match task.name with
         | name when current.parent.IsSome && BuiltInTool.delegation.Contains name ->
             fun _ _ ->
                 Task.FromResult(ToolResult.ofOutcome (Outcome.Denied "Only a Root Session can delegate to children."))
-        | BuiltInTool.GroupPost
-        | BuiltInTool.GroupRead -> fun _ -> runGroup host current.id origin task.name task.arguments yieldTurn
+        | BuiltInTool.GroupRead -> fun _ -> readGroup host current.id origin task.arguments
         | BuiltInTool.AgentSpawn ->
-            fun _ -> runAgent host current origin yieldTurn (HostTools.agentArguments current.settings task.arguments)
+            fun _ ->
+                runAgent
+                    host
+                    current
+                    task.id
+                    origin
+                    yieldTurn
+                    (HostTools.agentArguments current.settings task.arguments)
         | BuiltInTool.AgentManage ->
             fun _ token ->
                 manageAgent host current origin task.arguments reviewedTarget token
                 |> ToolResult.fromTask
         | BuiltInTool.AgentSend ->
             fun _ token ->
-                sendToAgent host current origin task.arguments yieldTurn token
+                sendToAgent host current task.id origin task.arguments yieldTurn token
                 |> ToolResult.fromTask
         | BuiltInTool.TaskStop -> fun _ _ -> stopFromTool host current.id task.arguments |> ToolResult.fromTask
         | BuiltInTool.ToolSearch ->

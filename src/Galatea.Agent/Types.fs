@@ -666,6 +666,9 @@ module internal BuiltInTool =
     [<Literal>]
     let Memory = "memory"
 
+    [<Literal>]
+    let ApplyPatch = "apply_patch"
+
     let delegation = set [ AgentSpawn; AgentSend; AgentManage ]
 
     let automatic = set [ GroupPost; GroupRead; ToolSearch ]

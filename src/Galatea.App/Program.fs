@@ -508,6 +508,7 @@ let private usage (output: TextWriter) =
 
     output.WriteLine "  galatea -c, --continue   Attach to the most recent open root Session in the working directory."
     output.WriteLine "  galatea -r, --resume <selector>  Attach to a specific Session."
+    output.WriteLine "    --provider <name>  --model <id>  --effort <level>  --workdir <dir>  Rebind on --resume."
     output.WriteLine "    --fork              Copy the Session selected by --continue or --resume into a new Session."
     output.WriteLine "    -n, --name <title>  Name a new Session or fork."
     output.WriteLine "  galatea -w, --worktree   Open a new draft for a managed Git worktree."
@@ -528,6 +529,7 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "    --output-format text|json|stream-json  Print text (default), one result, or wire notifications."
 
+    output.WriteLine "    --command-id <store/key>  Reuse this identity on retry."
     output.WriteLine "    --json-schema <json>  Require the final assistant reply to match this JSON Schema."
     output.WriteLine "                          JSON output includes the validated value as structured_output."
 
@@ -550,6 +552,13 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "    --tools <names>  Restrict tools to a comma-separated list. Pass an empty string to disable all tools."
 
+    output.WriteLine "  galatea pending-apply     Inspect a checkout apply with the host stopped."
+    output.WriteLine "  galatea reconcile-apply <claim-id>   Release a manually verified checkout apply."
+    output.WriteLine "  galatea pending-edits     List outstanding edits with the host stopped."
+    output.WriteLine "  galatea reconcile-edit <task-id> <sha256|missing>   Confirm the inspected file state offline."
+    output.WriteLine "  galatea new-command       Allocate a store-scoped ID for a script."
+    output.WriteLine "  galatea result [--input] <store/key>   Read a submitted answer without running the model."
+    output.WriteLine "  galatea resume-run <store/input>       Resume a held submission."
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
     output.WriteLine "  galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]  Apply a sealed checkout."
     output.WriteLine "  galatea worktrees [list] [--json]  Inspect managed checkouts."
@@ -670,7 +679,45 @@ let private run arguments =
     | Ok CliInvocation.Setup -> attach SetupLaunch.Always SessionSelection.New SessionSetup.empty BindingRequest.empty
     | Ok(CliInvocation.Attach(selection, binding)) -> attach SetupLaunch.Manual selection SessionSetup.empty binding
     | Ok(CliInvocation.Print options) -> print options
+    | Ok CliInvocation.NewCommand ->
+        withShutdown (fun ct ->
+            withHost true ct (fun connection ->
+                task {
+                    match! CliRequest.read connection ct with
+                    | Ok(ServerFrame.Event(HostEvent.Host host)) ->
+                        Console.WriteLine(host.storeId + "/" + CliRequest.id ())
+                        return Ok()
+                    | Ok _ -> return Error Response.mismatch
+                    | Error reason -> return Error reason
+                })
+            |> _.GetAwaiter().GetResult())
+        |> finish
+    | Ok(CliInvocation.Result(storeId, request)) ->
+        withShutdown (fun ct ->
+            withHost true ct (fun connection -> PrintClient.resultOf storeId request connection ct Console.Out)
+            |> _.GetAwaiter().GetResult())
+        |> finish
     | Ok(CliInvocation.Auth(action, path)) -> AuthCommands.run action path |> finish
+    | Ok CliInvocation.PendingApply ->
+        Maintenance.pendingApply (AgentDirectory.defaultPath ())
+        |> Result.map (
+            Option.iter (fun (claim, id, path) ->
+                let escaped = System.Text.Json.JsonEncodedText.Encode(path: string)
+                Console.WriteLine($"{claim}\t{id}\t{escaped}"))
+        )
+        |> finish
+    | Ok(CliInvocation.ReconcileApply claim) ->
+        Maintenance.reconcileApply (AgentDirectory.defaultPath ()) claim |> finish
+    | Ok CliInvocation.PendingEdits ->
+        Maintenance.pendingEdits (AgentDirectory.defaultPath ())
+        |> Result.map (
+            List.iter (fun (id, path) ->
+                let escaped = System.Text.Json.JsonEncodedText.Encode(path: string)
+                Console.WriteLine($"{id}\t{escaped}"))
+        )
+        |> finish
+    | Ok(CliInvocation.ReconcileEdit(id, expected)) ->
+        Maintenance.reconcileEdit (AgentDirectory.defaultPath ()) id expected |> finish
     | Ok(CliInvocation.Backup destination) ->
         match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
         | Error detail -> finish (Error detail)
@@ -696,6 +743,10 @@ let private run arguments =
             Console.WriteLine(
                 "Configure providers and tools in {0} before resuming work.",
                 Path.Combine(directory, "config.json")
+            )
+
+            Console.WriteLine(
+                "Rebind each restored Session with galatea -r <session> --provider <name>. Add --workdir <path> for a root workspace."
             )
 
             Console.WriteLine(

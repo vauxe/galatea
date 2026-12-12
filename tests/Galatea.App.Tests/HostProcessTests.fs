@@ -153,6 +153,7 @@ type private Client(data, work) =
                         non_interactive = false
                         context_only = false
                         json_schema = None
+                        command = None
                         admission = MessageAdmission.Default
                         target = MessageTarget.Selector(selector, setup)
                     }
@@ -559,6 +560,18 @@ let private cliTests =
                         (CliInvocation.Attach(SessionSelection.Resume "saved", BindingRequest.empty))
                         "interactive resume"
 
+                match parsed [ "-r"; "saved"; "--provider"; "mock" ] with
+                | CliInvocation.Attach(SessionSelection.Resume "saved", binding) ->
+                    Expect.equal binding.provider (Some "mock") "explicit provider"
+                    Expect.isNone binding.workdir "no implicit grant of the launch directory"
+                | _ -> failtest "Expected an interactive provider binding."
+
+                match parsed [ "-r"; "saved"; "--provider"; "mock"; "--model"; "chosen"; "--workdir"; "." ] with
+                | CliInvocation.Attach(SessionSelection.Resume "saved", binding) ->
+                    Expect.equal binding.model (Some "chosen") "model override"
+                    Expect.equal binding.workdir (Some(AbsolutePath.create (Path.GetFullPath cwd))) "selected workspace"
+                | _ -> failtest "Expected an interactive workspace binding."
+
                 match parsed [ "--permission-mode"; "default"; "--escalation"; "auto" ] with
                 | CliInvocation.Open setup ->
                     Expect.equal setup.permission_mode (Some PermissionMode.Default) "interactive mode"
@@ -616,6 +629,8 @@ let private cliTests =
                         [ "-p"; "--output-format"; "csv" ]
                         [ "-r" ]
                         [ "-c"; "--model"; "chosen" ]
+                        [ "-r"; "saved"; "--provider"; " " ]
+                        [ "-r"; "saved"; "--workdir"; "missing-directory-56391" ]
                         [ "-p"; "--permission-mode"; "unknown" ]
                         [ "-p"; "--max-budget"; "0" ]
                         [ "-p"; "--max-budget"; "9223372036854775808" ]
@@ -1004,6 +1019,20 @@ let private cliTests =
 
         ]
 
+let private runReply id session status =
+    ServerFrame.Reply(
+        id,
+        HostReply.Run
+            {
+                storeId = "store"
+                commandId = "command"
+                sessionId = session
+                inputId = "input"
+                status = status
+                attempts = 1L
+            }
+    )
+
 let private printAdmissionTests =
     testCaseTask "print sends no Cancel after a local send refusal or EOF during admission or retained text"
     <| fun () ->
@@ -1087,6 +1116,11 @@ let private printAdmissionTests =
                                 |> List.iter (fun notification -> incoming.Writer.TryWrite notification |> ignore)
 
                                 Task.FromResult(Ok())
+                            | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                                incoming.Writer.TryWrite(runReply id canonical (RunStatus.Answered "assistant"))
+                                |> ignore
+
+                                Task.FromResult(Ok())
                             | Request.Message _
                             | Request.ReadHistory _ ->
                                 incoming.Writer.TryComplete() |> ignore
@@ -1129,6 +1163,7 @@ let private printAdmissionTests =
                      |> Seq.map (function
                          | Request.Subscribe _ -> "subscribe"
                          | Request.Message _ -> "message"
+                         | Request.Run _ -> "run"
                          | Request.ReadHistory(_, { view = HistoryReadView.RecordText _ }) -> "record_text"
                          | _ -> "unexpected")
                      |> Seq.toList)
@@ -1136,6 +1171,7 @@ let private printAdmissionTests =
                         "subscribe"
                         "message"
                         if stage = "retained text" then
+                            "run"
                             "record_text"
                     ]
                     "no Cancel was sent"
@@ -1546,6 +1582,16 @@ let private printOutputTests =
                                     committed "other" "other client reply" []
                                 ]
                                 |> List.iter emit
+                            | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                                emit (
+                                    runReply
+                                        id
+                                        "session"
+                                        (if stage = "missing commit" then
+                                             RunStatus.Failed
+                                         else
+                                             RunStatus.Answered "retained")
+                                )
                             | Request.ReadHistory(id,
                                                   {
                                                       view = HistoryReadView.RecordText(record, field, range)
@@ -1600,7 +1646,7 @@ let private printOutputTests =
 
                         Expect.equal
                             (text "text" json)
-                            (if complete then first + chunk + tail else first)
+                            (if complete then chunk + tail else "")
                             "only complete committed text"
 
                         Expect.isFalse
@@ -1612,7 +1658,7 @@ let private printOutputTests =
                     }
 
             for stage in [ "suffix"; "divergent" ] do
-                testCaseTask ("text reconciles the live stream with a " + stage + " commit")
+                testCaseTask ("text waits for the final answer after a " + stage + " commit")
                 <| fun () ->
                     task {
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
@@ -1631,7 +1677,7 @@ let private printOutputTests =
                                                                       body = MessageContent.Assistant _
                                                                       id = "commit"
                                                                   }) ->
-                                Expect.equal (writer.ToString()) prefix "text is written before the assistant commit"
+                                Expect.equal (writer.ToString()) "" "provisional text stays off stdout"
                             | _ -> ()
 
                         let handle emit =
@@ -1656,6 +1702,8 @@ let private printOutputTests =
                                     committed "other" "other client reply" []
                                 ]
                                 |> List.iter emit
+                            | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                                emit (runReply id "session" (RunStatus.Answered "next"))
                             | _ -> failtest "unexpected request"
 
                         let connection, _ = scriptedPrint observe handle
@@ -1666,20 +1714,12 @@ let private printOutputTests =
 
                         output.Finish result
 
-                        if stage = "suffix" then
-                            Expect.isOk result "committed text extends the live prefix"
+                        Expect.isOk result "only the selected answer is final"
 
-                            Expect.equal
-                                (writer.ToString())
-                                (full + " next step" + Environment.NewLine)
-                                "write only the suffix and next commit"
-                        else
-                            Expect.isError result "divergence fails the turn"
-
-                            Expect.equal
-                                (writer.ToString())
-                                (prefix + Environment.NewLine)
-                                "the divergent commit is not emitted"
+                        Expect.equal
+                            (writer.ToString())
+                            (" next step" + Environment.NewLine)
+                            "no tool step or provisional text"
                     }
 
             testCaseTask "print checks the committed text against its schema before reporting success"
@@ -1704,6 +1744,8 @@ let private printOutputTests =
                                 finished
                             ]
                             |> List.iter emit
+                        | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                            emit (runReply id "session" (RunStatus.Answered "invalid"))
                         | _ -> failtest "unexpected request"
 
                     let connection, _ = scriptedPrint ignore handle
@@ -1748,6 +1790,8 @@ let private printOutputTests =
                                 finished
                             ]
                             |> List.iter emit
+                        | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                            emit (runReply id "session" (RunStatus.Answered "valid"))
                         | _ -> failtest "unexpected request"
 
                     let connection, _ = scriptedPrint ignore handle
@@ -1794,6 +1838,8 @@ let private printOutputTests =
                                     HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                 )
                             )
+                        | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                            emit (runReply id "session" (RunStatus.Answered "own"))
                         | _ -> failtest "unexpected request"
 
                     let connection, _ = scriptedPrint ignore handle
@@ -1827,6 +1873,7 @@ let private printCancelGatingTests =
                     "interrupted before attachment"
                     "interrupted after attachment"
                     "closed after acknowledgment"
+                    "released without settlement"
                     "finished before acknowledgment"
                 ] do
                 testCaseTask stage
@@ -1868,7 +1915,10 @@ let private printCancelGatingTests =
                                     for _ in 1..17 do
                                         emit (ServerFrame.Event(HostEvent.Delta("session", None, false, payload)))
 
-                                if stage = "finished before acknowledgment" then
+                                if
+                                    stage = "finished before acknowledgment"
+                                    || stage = "released without settlement"
+                                then
                                     emit (ServerFrame.Event(HostEvent.TurnFinished("session", "input")))
 
                                 if stage <> "admission timeout" then
@@ -1917,6 +1967,40 @@ let private printCancelGatingTests =
                                         )
 
                                     emit (ServerFrame.Event(HostEvent.Delta("session", None, true, "interrupt")))
+                            | Request.Run(id, RunRequest.Lookup(RunKey.Input "input")) ->
+                                emit (
+                                    runReply
+                                        id
+                                        "session"
+                                        (if stage = "finished before acknowledgment" then
+                                             RunStatus.Answered "empty"
+                                         elif stage = "released without settlement" then
+                                             RunStatus.Active
+                                         else
+                                             RunStatus.Interrupted)
+                                )
+                            | Request.ReadHistory(id,
+                                                  {
+                                                      view = HistoryReadView.RecordText(record, field, _)
+                                                  }) ->
+                                emit (
+                                    ServerFrame.Reply(
+                                        id,
+                                        HostReply.History(
+                                            "session",
+                                            HistoryReply.RecordText
+                                                {
+                                                    record = record
+                                                    field = field
+                                                    range_start = 0L
+                                                    range_end = 0L
+                                                    total_bytes = 0L
+                                                    complete = true
+                                                    text = ""
+                                                }
+                                        )
+                                    )
+                                )
                             | _ -> failtest "unexpected request"
 
                         let observe =
@@ -1984,10 +2068,235 @@ let private printCancelGatingTests =
                     }
         ]
 
+type private EditScenario =
+    | Complete
+    | Changed
+    | StopAfterWrite
+    | Crash
+
+let private editTest name scenario =
+    testCaseTask name
+    <| fun () ->
+        withHostDirectory (fun root data ->
+            task {
+                let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
+                let note = Path.Combine(work, "note")
+                let tested = Path.Combine(work, "tested")
+                File.WriteAllText(note, "before\n")
+
+                let script =
+                    [
+                        1,
+                        {
+                            id = "inspect"
+                            name = "read"
+                            arguments = """{"path":"note"}"""
+                        }
+                        2,
+                        {
+                            id = "edit"
+                            name = "apply_patch"
+                            arguments = """{"path":"note","patch":"@@\n-before\n+after"}"""
+                        }
+                        if scenario = Complete then
+                            3,
+                            {
+                                id = "verify"
+                                name = "shell"
+                                arguments =
+                                    """{"command":"grep -qx after note && echo pass >> tested","description":"test the new contents"}"""
+                            }
+                    ]
+                    |> Map.ofList
+
+                use provider =
+                    new MockProviderServer(script = script, reply = fun i -> $"answer-{i}")
+
+                provider.Configure data
+                let config = Config.configurationPath data
+                let settings = Json.Nodes.JsonNode.Parse(File.ReadAllText config) |> nonNull
+
+                settings["permissions"] <-
+                    TestJson.node (parse """{"escalation":"ask","ask":["apply_patch"],"allow":["shell"]}""")
+
+                if scenario = Crash || scenario = StopAfterWrite then
+                    settings["hooks"] <-
+                        TestJson.node (
+                            parse
+                                """{"post_tool_use":[{"matcher":"apply_patch","command":"touch published && sleep 15"}]}"""
+                        )
+
+                File.WriteAllText(config, settings.ToJsonString())
+                use host = start data work [ "host" ]
+                use _cleanup = stopHostOnExit host
+                do! waitForHost host
+                use store = agentStore data
+                use first = new Client(data, work)
+                use second = new Client(data, work)
+                let! receipt = first.Message "a" "main" "inspect, edit and test"
+                let session = nonNull (text "session" receipt)
+                let sid = SessionId session
+                let a = nonNull (text "input" receipt)
+
+                let status input =
+                    (store.LookupRun(RunKey.Input input)).Value.status
+
+                let waiting () =
+                    store.UnfinishedTasks sid
+                    |> List.tryFind (fun t ->
+                        match t.state with
+                        | ActiveTaskState.WaitingForPermission _ -> true
+                        | _ -> false)
+
+                do! Fixtures.eventually 10. "edit permission requested" (fun () -> (waiting ()).IsSome)
+                let edit = (waiting ()).Value
+                Expect.equal edit.name "apply_patch" "read precedes approval"
+                let (TaskId taskId) = edit.id
+                let! queued = second.Message "b" "main" "follow-up"
+                let b = nonNull (text "input" queued)
+                Expect.equal (status b) RunStatus.Queued "the follow-up cannot overtake the edit"
+
+                if scenario = Changed then
+                    File.AppendAllText(note, "external\n")
+
+                for id in [ "approve"; "again" ] do
+                    let answer =
+                        if scenario = Complete then
+                            "Always allow"
+                        else
+                            "Approve once"
+
+                    second.Send(Request.Answer(id, session, BackendProjection.questionId edit, answer))
+                    let! reply = second.Until(hasId id)
+                    Expect.equal (TestJson.operation reply = "session.answer") (id = "approve") (reply.GetRawText())
+
+                let read input expected =
+                    task {
+                        do!
+                            Fixtures.eventually 12. "terminal answer" (fun () ->
+                                match status input with
+                                | RunStatus.Answered _ -> true
+                                | _ -> false)
+
+                        let! code, result, reason =
+                            command data work [ "result"; "--input"; store.StoreId + "/" + input ]
+
+                        Expect.equal code 0 reason
+                        Expect.equal (result.TrimEnd()) expected "answer belongs to the submitted input"
+                    }
+
+                if scenario = Crash || scenario = StopAfterWrite then
+                    do!
+                        Fixtures.eventually 10. "post-hook holds the published edit" (fun () ->
+                            File.Exists(Path.Combine(work, "published")))
+
+                    Expect.equal (File.ReadAllText note) "after\n" "publication before settlement"
+                    Expect.equal (store.PendingEdits()) [ taskId, note ] "the grant owns the path"
+
+                match scenario with
+                | Complete ->
+                    do! read b "answer-5"
+                    do! read a "answer-4"
+                    Expect.equal (File.ReadAllText note) "after\n" "one published edit"
+                    Expect.equal (File.ReadAllText tested) "pass\n" "one test against the new contents"
+                    Expect.equal (store.PendingEdits()) [] "settlement releases the write"
+
+                    Expect.equal
+                        (store.Tasks sid |> List.map _.name)
+                        [ "read"; "apply_patch"; "shell" ]
+                        "one task per tool"
+
+                    for record in store.Tasks sid do
+                        match record.state with
+                        | TaskState.Done(Outcome.Returned _) -> ()
+                        | state -> failtestf "%s did not succeed: %O" record.name state
+                | Changed ->
+                    do! read a "answer-3"
+                    do! read b "answer-4"
+
+                    match (store.Task edit.id).Value.state with
+                    | TaskState.Done(Outcome.Denied reason) -> Expect.stringContains reason "changed" "stale approval"
+                    | state -> failtestf "expected refusal, got %O" state
+
+                    Expect.equal
+                        (File.ReadAllText note)
+                        "before\nexternal\n"
+                        "the patch still matched but the revision changed"
+
+                    Expect.equal (store.PendingEdits()) [] "no grant"
+                | StopAfterWrite ->
+                    second.Send(Request.Control("interrupt", ControlRequest.Cancel(session, Some a)))
+                    let! _ = second.Until(hasId "interrupt")
+                    do! read b "answer-3"
+                    Expect.equal (status a) RunStatus.Interrupted "the client interrupted its run"
+
+                    match (store.Task edit.id).Value.state with
+                    | TaskState.Done(Outcome.Returned _) -> ()
+                    | state -> failtestf "host discarded a definite result: %O" state
+
+                    Expect.equal (store.PendingEdits()) [] "a known publication needs no reconciliation"
+                    Expect.equal provider.RequestCount 3 "only the queued input continues"
+                | Crash ->
+                    host.Kill(true)
+                    do! host.WaitForExitAsync()
+                    use recovered = start data work [ "host" ]
+                    use _shutdown = stopHostOnExit recovered
+                    do! waitForHost recovered
+
+                    let unknown () =
+                        match (store.Task edit.id).Value.state with
+                        | TaskState.Done(Outcome.Unknown _) -> ()
+                        | state -> failtestf "lost result was %O" state
+
+                    unknown ()
+                    Expect.equal (status a) RunStatus.Interrupted "no fabricated success"
+                    Expect.equal (status b) RunStatus.Held "no automatic follow-up"
+                    let resume = [ "resume-run"; store.StoreId + "/" + b ]
+                    let! refused, _, reason = command data work resume
+                    Expect.notEqual refused 0 "unresolved edit blocks resume"
+                    Expect.stringContains reason taskId "identify the outstanding edit"
+                    Expect.equal (status b) RunStatus.Held "a refused resume preserves the held input"
+                    Expect.equal provider.RequestCount 2 "no replay or test"
+
+                    let sha =
+                        Security.Cryptography.SHA256.HashData(File.ReadAllBytes note)
+                        |> Convert.ToHexStringLower
+
+                    let reconcile hash =
+                        command data work [ "reconcile-edit"; taskId; hash ]
+
+                    let! busy, _, _ = reconcile sha
+                    Expect.notEqual busy 0 "offline operation only"
+                    do! stopHost recovered
+                    let! code, listing, errors = command data work [ "pending-edits" ]
+                    Expect.equal code 0 errors
+                    Expect.stringContains listing taskId "inspect outstanding writes"
+                    let! wrong, _, _ = reconcile (String.replicate 64 "0")
+                    Expect.notEqual wrong 0 "stale reconciliation"
+                    Expect.equal (store.PendingEdits()) [ taskId, note ] "a mismatch preserves the claim"
+                    let! ok, _, errors = reconcile sha
+                    Expect.equal ok 0 errors
+                    use reopened = start data work [ "host" ]
+                    use _close = stopHostOnExit reopened
+                    do! waitForHost reopened
+                    let! resumed, _, errors = command data work resume
+                    Expect.equal resumed 0 errors
+                    do! read b "answer-3"
+                    unknown ()
+                    Expect.equal (status a) RunStatus.Interrupted "inspection does not change history"
+                    Expect.equal (File.ReadAllText note) "after\n" "no repeated write"
+                    Expect.equal provider.RequestCount 3 "only the follow-up ran"
+            })
+
 let private printProcessTests =
     testList
         "print CLI/e2e"
         [
+            editTest "approved edit runs once before the test and the next client input" Complete
+            editTest "approved edit rejects a changed file even when the patch still matches" Changed
+            editTest "approved edit keeps its known result when interrupted during feedback" StopAfterWrite
+            editTest "approved edit interrupted after publication needs offline reconciliation" Crash
+
             testCaseTask "print continue and resume refuse a Session already waiting or running"
             <| fun () ->
                 Fixtures.withDirectory "galatea-host-" (fun root ->
@@ -2641,6 +2950,416 @@ let private printProcessTests =
                         Expect.equal (TestJson.operation (Array.last events)) "turn_finished" "the same turn settles"
                     })
 
+            testCaseTask "retained result survives fork deletion compaction rewind and interrupted backup and restore"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
+                        let archive = Path.Combine(root, "archive")
+                        let target = Directory.CreateDirectory(Path.Combine(root, "restored")).FullName
+                        let answer = String.replicate 5000 "a🌐"
+
+                        use provider =
+                            new MockProviderServer(reply = fun i -> if i = 1 then answer else "summary")
+
+                        provider.Configure data
+
+                        let run home args =
+                            task {
+                                let! code, output, errors = command home work args
+                                Expect.equal code 0 errors
+                                return output.TrimEnd()
+                            }
+
+                        let! original, input, fork =
+                            task {
+                                use host = start data work [ "host" ]
+                                use _stop = stopHostOnExit host
+                                do! waitForHost host
+                                use store = agentStore data
+                                use client = new Client(data, work)
+                                let! receipt = client.Message "kept" "source" "original question"
+                                let session = nonNull (text "session" receipt)
+                                let input = nonNull (text "input" receipt)
+                                let key = store.StoreId + "/kept"
+
+                                let checkAnswer () =
+                                    task {
+                                        let! result = run data [ "result"; key ]
+                                        Expect.equal result answer "all UTF-8 pages belong to the same receipt"
+                                    }
+
+                                do!
+                                    Fixtures.eventually 10. "original answer" (fun () ->
+                                        match store.LookupRun(RunKey.Input input) with
+                                        | Some { status = RunStatus.Answered _ } -> true
+                                        | _ -> false)
+
+                                let request id op message =
+                                    task {
+                                        client.Send message
+                                        let! reply = client.Until(hasId id)
+                                        Expect.equal (TestJson.operation reply) op (reply.GetRawText())
+                                    }
+
+                                let control id action =
+                                    request id "session.control" (Request.Control(id, action))
+
+                                do! control "fork" (ControlRequest.Fork(session, "copy", None))
+                                let fork = SessionTarget.ofSelector "copy"
+                                let sid = SessionId fork
+                                let before = store.Path sid |> List.head |> _.id |> BackendProjection.messageText
+                                do! request "delete" "session.delete" (Request.DeleteSession("delete", session, true))
+                                do! checkAnswer ()
+                                do! control "compact" (ControlRequest.Compact(fork, None))
+
+                                do!
+                                    Fixtures.eventually 10. "summary installed" (fun () ->
+                                        match store.Head sid with
+                                        | Some { body = MessageBody.Summary _ } -> true
+                                        | _ -> false)
+
+                                do! checkAnswer ()
+                                do! control "rewind" (ControlRequest.Rewind(fork, before))
+                                Expect.isNone (store.Head sid) "the reply is no longer on the active branch"
+                                do! checkAnswer ()
+                                Expect.equal provider.RequestCount 2 "reads never prompt the provider"
+                                return key, input, fork
+                            }
+
+                        let files = Path.Combine(Config.storeDirectory data, "sessions", fork, "files")
+                        Directory.CreateDirectory files |> ignore
+                        // Give the parent time to observe the private stage without relying on a fixed sleep.
+                        for i in 1..512 do
+                            File.WriteAllText(Path.Combine(files, string i), "retained")
+
+                        let interrupt home args parent destination =
+                            task {
+                                use copy = start home work args
+                                use _cleanup = killProcessOnExit copy
+                                copy.StandardInput.Close()
+                                let clock = Stopwatch.StartNew()
+
+                                let staging () =
+                                    Directory.GetDirectories(parent, ".galatea-copy-*")
+                                    |> Array.exists (fun dir ->
+                                        File.Exists(Path.Combine(dir, "store", "galatea.sqlite")))
+
+                                while not copy.HasExited
+                                      && clock.Elapsed < TimeSpan.FromSeconds 8.
+                                      && not (staging ()) do
+                                    do! Task.Delay 1
+
+                                Expect.isTrue (staging ()) "database copied before interrupting file staging"
+                                copy.Kill(true)
+                                do! copy.WaitForExitAsync()
+                                Expect.isFalse (Directory.Exists destination) "no partial publication"
+                            }
+
+                        let backup = [ "backup"; archive ]
+                        do! interrupt data backup root archive
+                        let! _ = run data backup
+                        let manifest = Path.Combine(archive, "manifest.sha256")
+                        let frozen = File.ReadAllBytes manifest
+                        let restore = [ "restore"; archive ]
+                        do! interrupt target restore target (Config.storeDirectory target)
+                        let! _ = run target restore
+                        Expect.equal (File.ReadAllBytes manifest) frozen "restore never changes the backup"
+
+                        let storeId =
+                            use restored = agentStore target
+
+                            Expect.equal
+                                (File.ReadAllText(
+                                    Path.Combine(restored.SessionDirectory(SessionId fork), "files", "512")
+                                ))
+                                "retained"
+                                "all staged files"
+
+                            restored.StoreId
+
+                        do!
+                            task {
+                                use reopened = start target work [ "host" ]
+                                use _close = stopHostOnExit reopened
+                                do! waitForHost reopened
+                                let! stale, _, _ = command target work [ "result"; original ]
+                                Expect.notEqual stale 0 "old identity rejected"
+                                let! result = run target [ "result"; "--input"; storeId + "/" + input ]
+                                Expect.equal result answer "restored receipt resolves without a configured model"
+                            }
+
+                        provider.Configure target
+                        use configured = start target work [ "host" ]
+                        use _stopConfigured = stopHostOnExit configured
+                        do! waitForHost configured
+                        let prompt = [ "-p"; "-r"; fork ]
+                        let! denied, _, _ = command target work (prompt @ [ "blocked" ])
+                        Expect.notEqual denied 0 "even a configured default requires explicit selection"
+                        Expect.equal provider.RequestCount 2 "no provider calls before binding"
+
+                        let! rebound =
+                            run target (prompt @ [ "--provider"; "mock"; "--workdir"; work; "retry" ])
+
+                        Expect.equal rebound "summary" "select a new provider and workspace on the restored fork"
+                        Expect.equal provider.RequestCount 3 "one request after binding"
+                        use bound = agentStore target
+                        let selected = (bound.RequireSession(SessionId fork)).settings
+                        Expect.isSome selected.providerProfile "provider persisted"
+
+                        Expect.equal
+                            selected.workspace
+                            (Workspace.Dir(work, WorkspaceAccess.ReadWrite))
+                            "new workspace"
+                    })
+
+            testCaseTask "a stalled history reader cannot block a second client or lose its result"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        let large = String('\001', HistoryRange.maxBytes)
+
+                        use provider =
+                            new MockProviderServer(reply = fun i -> if i = 1 then large else "available")
+
+                        provider.Configure data
+                        use host = start data root [ "host" ]
+                        use _stop = stopHostOnExit host
+                        do! waitForHost host
+                        use store = agentStore data
+                        use client = new Client(data, root)
+                        let! receipt = client.Message "first" "busy" "large reply"
+                        let session = nonNull (text "session" receipt)
+                        let input = nonNull (text "input" receipt)
+
+                        let answer () =
+                            match store.LookupRun(RunKey.Input input) with
+                            | Some { status = RunStatus.Answered answer } -> Some answer
+                            | _ -> None
+
+                        do! Fixtures.eventually 10. "large reply settled" (fun () -> (answer ()).IsSome)
+                        let record = RecordId.create (answer ()).Value
+
+                        let view =
+                            HistoryReadView.RecordText(
+                                record,
+                                RecordField.Text,
+                                {
+                                    offset = 0L
+                                    maximumBytes = HistoryRange.maxBytes
+                                }
+                            )
+
+                        use slow =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        slow.Connect(UnixDomainSocketEndPoint(Fixtures.sharedSocketPath data))
+                        slow.SendTimeout <- 500
+                        use stream = new NetworkStream(slow)
+
+                        let requests =
+                            [
+                                for i in 1..130 ->
+                                    ClientProtocol.encode (
+                                        Request.ReadHistory(string i, { session = session; view = view })
+                                    )
+                            ]
+                            |> String.concat "\n"
+
+                        stream.Write(Encoding.UTF8.GetBytes(requests + "\n"))
+                        do! Fixtures.eventually 5. "reader leaves bytes undrained" (fun () -> slow.Available > 0)
+                        let! next = client.Message "next" "busy" "follow-up"
+                        let key = store.StoreId + "/" + nonNull (text "input" next)
+
+                        do!
+                            Fixtures.eventually 5. "other client completed" (fun () ->
+                                match store.LookupRun(RunKey.Command "next") with
+                                | Some { status = RunStatus.Answered _ } -> true
+                                | _ -> false)
+
+                        let! code, body, errors = command data root [ "result"; "--input"; key ]
+                        Expect.equal code 0 errors
+                        Expect.equal (body.TrimEnd()) "available" "independent client"
+
+                        do!
+                            Fixtures.eventually 6. "only the over-budget connection closes" (fun () ->
+                                try
+                                    slow.Send([| 10uy |]) = 0
+                                with
+                                | :? SocketException as e when e.SocketErrorCode = SocketError.TimedOut -> false
+                                | :? SocketException -> true)
+
+                        let! code, result, errors =
+                            command data root [ "result"; "--input"; store.StoreId + "/" + input ]
+
+                        Expect.equal code 0 errors
+                        Expect.equal (result.TrimEnd('\n')) large "the original answer remains readable"
+                    })
+
+            testCaseTask "a script can replay a scoped submission and read the same answer after a hard restart"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        use provider = new MockProviderServer()
+                        provider.Configure data
+                        use host = start data root [ "host" ]
+                        use _cleanup = stopHostOnExit host
+                        do! waitForHost host
+
+                        let run args =
+                            task {
+                                let! code, body, errors = command data root args
+                                Expect.equal code 0 errors
+                                return body.TrimEnd()
+                            }
+
+                        let! key = run [ "new-command" ]
+                        let args = [ "-p"; "--command-id"; key; "only once" ]
+                        use store = agentStore data
+                        let commandId = key.Split('/') |> Array.last
+
+                        let lookup () =
+                            store.LookupRun(RunKey.Command commandId)
+                        // Stall the accepting transaction after the host reads the prompt. The receipt cannot exist yet.
+                        let database = Path.Combine(store.Directory, "galatea.sqlite")
+
+                        use writer =
+                            new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={database};Pooling=False")
+
+                        writer.Open()
+                        use gate = writer.BeginTransaction()
+                        use submitter = start data root args
+                        use _ensureExit = killProcessOnExit submitter
+                        submitter.StandardInput.Close()
+                        let staging = Path.Combine(store.Directory, "sessions", ".staging")
+
+                        do!
+                            Fixtures.eventually 5. "host is staging the submitted root" (fun () ->
+                                Directory.Exists staging && Directory.GetDirectories(staging).Length > 0)
+
+                        Expect.isNone (lookup ()) "no committed input before the client dies"
+                        submitter.Kill(true)
+                        do! submitter.WaitForExitAsync()
+                        gate.Rollback()
+
+                        do!
+                            Fixtures.eventually 10. "disconnected submission commits once" (fun () ->
+                                match lookup () with
+                                | Some { status = RunStatus.Answered _ } -> true
+                                | _ -> false)
+
+                        let! first = run [ "result"; key ]
+                        Expect.equal first "Mock reply: only once" "final answer after losing the admission reply"
+                        let! replay = run args
+                        Expect.equal replay first "the replay receives no new turn events"
+                        let! code, _, _ = command data root [ "-p"; "--command-id"; key; "changed" ]
+                        Expect.notEqual code 0 "intent mismatch"
+                        let! later = run [ "-p"; "--continue"; "later" ]
+                        Expect.equal later "Mock reply: later" "follow-up in the same session"
+
+                        host.Kill(true)
+                        do! host.WaitForExitAsync()
+                        use restarted = start data root [ "host" ]
+                        use _stop = stopHostOnExit restarted
+                        do! waitForHost restarted
+                        let! answer = run [ "result"; key ]
+                        Expect.equal answer first "the original answer survives both the later turn and restart"
+                        Expect.equal provider.RequestCount 2 "neither replay nor lookup dispatches work"
+                    })
+
+            testCaseTask "a host crash interrupts active work and holds the next input until explicit resume"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        use provider = new MockProviderServer()
+                        provider.Configure data
+                        use host = start data root [ "host" ]
+
+                        use _cleanup =
+                            onExit (fun () ->
+                                provider.Release()
+                                stopHost host)
+
+                        do! waitForHost host
+                        use store = agentStore data
+                        let scoped id = store.StoreId + "/" + id
+                        let selector = "recover"
+                        let session = SessionTarget.ofSelector selector
+
+                        let! queued =
+                            task {
+                                use submitting = new Client(data, root)
+
+                                let setup =
+                                    { SessionSetup.empty with
+                                        workdir = Some(AbsolutePath.create root)
+                                    }
+                                // Drop the admission reply and all completion events at this client.
+                                submitting.Send(
+                                    Request.Message
+                                        {
+                                            id = "socket-1"
+                                            command =
+                                                Some
+                                                    {
+                                                        storeId = store.StoreId
+                                                        commandId = "first"
+                                                    }
+                                            text = "hold-response"
+                                            attachments = []
+                                            non_interactive = false
+                                            context_only = false
+                                            json_schema = None
+                                            admission = MessageAdmission.Default
+                                            target = MessageTarget.Selector(selector, setup)
+                                        }
+                                )
+
+                                do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 5.)
+                                use other = new Client(data, root)
+                                return! other.Message "second" selector "waiting"
+                            }
+
+                        let second = text "input" queued |> nonNull
+                        host.Kill(true)
+                        do! host.WaitForExitAsync()
+                        provider.Release()
+
+                        for _ in 1..2 do
+                            use reopened = start data root [ "host" ]
+                            use _stop = stopHostOnExit reopened
+                            do! waitForHost reopened
+                            let! interrupted, body, reason = command data root [ "result"; scoped "first" ]
+                            Expect.notEqual interrupted 0 "active run interrupted"
+                            Expect.equal body "" "no partial answer"
+                            Expect.stringContains reason "interrupted" "durable interruption"
+                            let! held, _, message = command data root [ "result"; "--input"; scoped second ]
+                            Expect.notEqual held 0 "held run not complete"
+                            Expect.stringContains message "resume-run" "explicit resumption available"
+                            Expect.equal provider.RequestCount 1 "no automatic replay"
+
+                        use resumed = start data root [ "host" ]
+                        use _stop = stopHostOnExit resumed
+                        do! waitForHost resumed
+                        let! code, _, errors = command data root [ "resume-run"; scoped second ]
+                        Expect.equal code 0 errors
+
+                        do!
+                            Fixtures.eventually 10. "held input completed" (fun () ->
+                                match store.LookupRun(RunKey.Input second) with
+                                | Some {
+                                           status = RunStatus.Answered _
+                                           sessionId = target
+                                           attempts = 1L
+                                       } -> target = session
+                                | _ -> false)
+
+                        let! read, result, errors = command data root [ "result"; scoped "second" ]
+                        Expect.equal read 0 errors
+                        Expect.equal (result.TrimEnd()) "Mock reply: waiting" "second result"
+                        Expect.equal provider.RequestCount 2 "only the resumed run dispatched"
+                    })
+
             testCaseTask "print ends at its own receipt while another client queues work on the real Host"
             <| fun () ->
                 withHostDirectory (fun root data ->
@@ -2678,6 +3397,7 @@ let private printProcessTests =
                                     non_interactive = false
                                     context_only = false
                                     json_schema = None
+                                    command = None
                                     admission = MessageAdmission.Default
                                     target = MessageTarget.Session sessionId
                                 }
@@ -3189,6 +3909,7 @@ let private forcedRetirementTest =
                         sessionDirectory = root
                         worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
                         reviewedPath = None
+                        reviewedRevision = None
                         offeredTools = fun () -> []
                         commitObservation = fun commit -> commit ()
                         yieldTurn = ignore
@@ -3337,6 +4058,7 @@ let private reloadProcessTests =
                                             non_interactive = false
                                             context_only = true
                                             json_schema = None
+                                            command = None
                                             admission = MessageAdmission.Default
                                             target = MessageTarget.Selector(selector, setup)
                                         }

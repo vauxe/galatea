@@ -306,6 +306,13 @@ module internal ClientDrafts =
                     context_only = contextOnly
                     non_interactive = false
                     json_schema = None
+                    command =
+                        state.host
+                        |> Option.map (fun host ->
+                            {
+                                storeId = host.storeId
+                                commandId = id
+                            })
                 }
 
             let label =
@@ -452,6 +459,13 @@ module internal ClientDrafts =
         match state.pending.TryFind id with
         | Some pending when state.connected && pending.unconfirmed ->
             match pending.request with
+            | Request.Message { command = Some key } when
+                state.host |> Option.exists (fun host -> host.storeId <> key.storeId)
+                ->
+                validationFailed
+                    ClientOperation.Retry
+                    "This message belongs to a different store. Your draft was kept."
+                    state
             | Request.Message _
             | Request.Group(_, GroupRequest.Post _)
             | Request.AnswerPayload _ ->

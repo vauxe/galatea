@@ -1426,6 +1426,7 @@ let tests =
                                                 ServerFrame.Event(
                                                     HostEvent.Host
                                                         {
+                                                            storeId = "fixture"
                                                             instance = "fixture"
 
                                                         }

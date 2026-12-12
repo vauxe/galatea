@@ -223,9 +223,12 @@ let unifiedHostTests =
 
                 Expect.isNone record.facts "spawn has no task-specific facts"
 
+                let (TaskId input) = record.id
+
                 let receipt =
                     J.objectText
                         [
+                            "input_id", J.text input
                             "auto_close", J.boolean false
                             "base_commit", J.text "abc"
                             "session_id", J.text (sessionText child.id)

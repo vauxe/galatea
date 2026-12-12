@@ -76,7 +76,8 @@ module internal StoreFixture =
                         defaultArg autoClose false,
                         now,
                         fork,
-                        child
+                        child,
+                        TaskId(newId ())
                     )
             )
 

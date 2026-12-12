@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 5L
+    let schemaVersion = 10L
 
     let auxiliaryIndexes =
         """CREATE INDEX IF NOT EXISTS tasks_turn ON tasks(turn_id);
@@ -13,6 +13,16 @@ module internal StoreSchema =
 
     let schema =
         """
+        CREATE TABLE store_identity (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            id TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO store_identity VALUES (1, lower(hex(randomblob(16))));
+        CREATE TABLE retired_commands (
+            id TEXT PRIMARY KEY NOT NULL,
+            input_id TEXT UNIQUE,
+            attempts INTEGER NOT NULL
+        ) STRICT;
         CREATE TABLE sessions (
             id TEXT PRIMARY KEY NOT NULL,
             parent_id TEXT REFERENCES sessions(id),
@@ -36,6 +46,7 @@ module internal StoreSchema =
             last_activity_at INTEGER NOT NULL,
             first_user_id TEXT,
             activated_tools TEXT NOT NULL DEFAULT '[]',
+            needs_binding INTEGER NOT NULL DEFAULT 0 CHECK(needs_binding IN (0,1)),
             CHECK(NOT (worktree_id IS NOT NULL AND workspace_path IS NOT NULL)),
             CHECK((workspace_access IS NULL) = (worktree_id IS NULL AND workspace_path IS NULL)),
             CHECK(workspace_access IS NOT NULL OR extra_dirs = '[]')
@@ -66,8 +77,20 @@ module internal StoreSchema =
             last_background_id TEXT,
             background_task_id TEXT,
             last_todo_id TEXT DEFAULT NULL,
-            UNIQUE (session_id, client_id)
+            run_state TEXT CHECK(run_state IN ('queued','held','active','private','answered','failed','interrupted','cancelled')),
+            answer_id TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+            report_to TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            CHECK(run_state IS NULL OR (run_state='private' AND kind IN ('peer','task') AND queued=0) OR (kind='user' AND client_id IS NOT NULL
+                AND (run_state IN ('queued','held')) = queued)),
+            CHECK((run_state IS 'answered') = (answer_id IS NOT NULL))
         ) STRICT;
+        CREATE UNIQUE INDEX messages_command ON messages(client_id) WHERE client_id IS NOT NULL;
+        CREATE UNIQUE INDEX messages_answer ON messages(answer_id) WHERE answer_id IS NOT NULL;
+        CREATE INDEX messages_fork_answer ON messages(origin_id,seq) WHERE kind='assistant' AND origin_id IS NOT NULL;
+        CREATE UNIQUE INDEX messages_active_run ON messages(session_id) WHERE run_state IN ('active','private');
+        CREATE INDEX messages_reports ON messages(report_to,seq) WHERE report_to IS NOT NULL;
+        CREATE INDEX messages_queued_run ON messages(session_id,seq) WHERE run_state IN ('queued','held');
         CREATE INDEX messages_session ON messages(session_id, seq);
         CREATE INDEX messages_session_queued ON messages(session_id, seq) WHERE queued = 1;
         CREATE INDEX messages_queued_user ON messages(session_id, seq) WHERE queued = 1 AND kind = 'user';
@@ -85,10 +108,24 @@ module internal StoreSchema =
             output TEXT NOT NULL,
             facts TEXT,
             started_at INTEGER,
-            finished_at INTEGER
+            finished_at INTEGER,
+            opaque_write INTEGER NOT NULL DEFAULT 0 CHECK(opaque_write IN (0,1)),
+            report_reserved INTEGER NOT NULL DEFAULT 0 CHECK(report_reserved IN (0,1) AND report_reserved+done<=1)
         ) STRICT;
         CREATE INDEX tasks_session ON tasks(session_id);
         CREATE INDEX tasks_unfinished ON tasks(session_id) WHERE done = 0;
+        -- A claim must outlive deletion of its issuing Session and task.
+        CREATE TABLE edit_claims (
+            task_id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL,
+            path TEXT UNIQUE NOT NULL
+        ) STRICT;
+        CREATE TABLE worktree_apply (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            claim_id TEXT NOT NULL UNIQUE,
+            worktree_id TEXT NOT NULL REFERENCES worktrees(id),
+            target TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE worktrees (
             id TEXT PRIMARY KEY NOT NULL,
             owner_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
@@ -155,6 +192,7 @@ module internal StoreSchema =
             group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
             session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
             kind TEXT NOT NULL CHECK(kind IN ('parallel', 'continue')),
+            held INTEGER NOT NULL DEFAULT 0 CHECK(held IN (0,1)),
             trigger_seq INTEGER NOT NULL DEFAULT 0 CHECK(trigger_seq >= 0),
             attached_seq INTEGER CHECK(attached_seq >= 0),
             created_at INTEGER NOT NULL,

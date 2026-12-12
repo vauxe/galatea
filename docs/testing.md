@@ -22,7 +22,11 @@ Test projects live under `tests/` and are discovered from `galatea.slnx`. Termin
 
 ### Frozen compatibility fixtures
 
-Agent integration and e2e tests read a compressed SQLite v5 store (`tests/Galatea.Agent.Tests/Golden/v5.sqlite.gz`) and compare newly written JSON and Group receipts with its rows, verify that frozen v1, v2, v3, and v4 stores are rejected without modification, and cover dynamic `task_stop` schema availability and frozen prefix preservation.
+Agent integration and e2e tests read a compressed SQLite v10 store (`tests/Galatea.Agent.Tests/Golden/v10.sqlite.gz`) and compare newly written JSON and Group receipts with its rows, verify that frozen v1, v2, v3, v4, v5, v6, v7, v8, and v9 stores are rejected without modification, and cover dynamic `task_stop` schema availability and frozen prefix preservation.
+
+The host process tests exercise a read, approval, patch and shell assertion with two clients. A post-tool hook provides a deterministic crash point after file publication and before settlement. Tests also change the file during approval, repeat the answer, stop a live worker during post-tool feedback, refuse premature resumption and verify offline reconciliation against the inspected digest.
+
+The retained result process test reads a multi-page Unicode answer after source deletion, compaction and rewind. It kills both backup and restore during staging, retries each operation, checks the new store scope and verifies that only an explicit provider selection permits a new model call. A separate socket client stops reading until the host drops its connection while another client obtains a committed answer.
 
 Build tests enforce the [seven-project dependency graph](../ARCHITECTURE.md#responsibilities-and-dependencies), including the separation of Protocol from Common and the absence of a direct App dependency on Agent. They check that Core is NativeAOT-compatible, declares no explicit packages, and shares its sources only through project references. The Protocol assembly must declare zero native imports. App tests also inspect compiled assembly references.
 

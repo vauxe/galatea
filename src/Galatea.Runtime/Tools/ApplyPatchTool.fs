@@ -374,15 +374,38 @@ module internal ApplyPatchTool =
             if UnixFileStatus.statusAt current "" <> UnixFileStatus.statusAt parent "" then
                 raise (IOException "The parent directory changed during editing."))
 
-    let private edit context path display change ct parent name =
-        let read stream =
-            BoundedIO.readOpenFile FileTools.maximumTextBytes "text file" stream
+    let private read stream =
+        BoundedIO.readOpenFile FileTools.maximumTextBytes "text file" stream
 
+    let private digest (bytes: byte array) =
+        Security.Cryptography.SHA256.HashData bytes
+        |> Convert.ToHexStringLower
+        |> EditRevision.Sha256
+
+    let revision (path: string) : Result<EditRevision, string> =
+        match
+            BoundedIO.tryFile (fun () ->
+                SafeFs.withFileParent path (fun parent name ->
+                    use file = SafeFs.openAt parent name
+                    digest (read file)))
+        with
+        | Ok version -> Ok version
+        | Error failure when BoundedIO.isMissing failure -> Ok EditRevision.Missing
+        | Error failure -> Error failure.Message
+
+    let private edit (context: ToolContext) path display change ct parent name =
         result {
             do! check (SafeFs.regularFileAt parent name) $"File not found: {display}"
             use input = SafeFs.openAt parent name
             let status = UnixFileStatus.statusHandle input.SafeFileHandle
             let original = read input
+
+            do!
+                check
+                    (context.reviewedRevision
+                     |> Option.forall (fun expected -> digest original = expected))
+                    "The file changed after review. Read it again."
+
             let source = Utf8.decode original
 
             let verify () =
@@ -510,6 +533,11 @@ module internal ApplyPatchTool =
 
             let create content parent name =
                 result {
+                    do!
+                        check
+                            (context.reviewedRevision |> Option.forall ((=) EditRevision.Missing))
+                            "The file changed after review. Read it again."
+
                     do! check (not (SafeFs.regularFileAt parent name)) $"File already exists: {display}"
                     let reply = parts context $"Created {display}" (wholeFile display '+' content)
                     checkParent path parent ct
@@ -530,7 +558,7 @@ module internal ApplyPatchTool =
         {
             spec =
                 {
-                    name = "apply_patch"
+                    name = BuiltInTool.ApplyPatch
                     description =
                         "Change one UTF-8 file. Update with exact, unique context hunks in file order, create with content, or delete without patch or content."
                     schema =
@@ -539,7 +567,7 @@ module internal ApplyPatchTool =
             source = ToolSource.Local "Galatea"
             effect = ToolEffect.IsolatedWrite
             requiresWorkspace = true
-            inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
+            inlineWait = fun _ -> ToolInlineWait.Infinite
             target =
                 fun scope arguments ->
                     parse arguments

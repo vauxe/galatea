@@ -7,6 +7,7 @@ open System.Runtime.InteropServices
 open Microsoft.Data.Sqlite
 open Microsoft.Win32.SafeHandles
 open Galatea
+open Galatea.Agent.StoreWorktreeExtensions
 open Galatea.App.Backend
 open Galatea.App.Tools
 open Galatea.App.Transport
@@ -64,6 +65,49 @@ module internal Maintenance =
     let private hasStore directory =
         File.Exists(Path.Combine(directory, "galatea.sqlite"))
 
+    // Patches run in-process. Exclusive supervisor ownership proves the old writer is gone.
+    let private withStoppedStore directory action =
+        guardIO (fun () ->
+            result {
+                let source = Config.storeDirectory directory
+                do! check (hasStore source) "No Galatea store exists."
+                use! _claim = BackendDiscovery.claimSupervisor directory
+                use store = Galatea.Agent.Store.Open source
+                return! action store
+            })
+
+    let pendingApply directory =
+        withStoppedStore directory (fun store -> Ok(store.PendingApply()))
+
+    let reconcileApply directory claim =
+        withStoppedStore directory (fun store ->
+            check (store.FinishApply claim) "There is no outstanding checkout apply with this claim ID.")
+
+    let pendingEdits directory =
+        withStoppedStore directory (fun store -> Ok(store.PendingEdits()))
+
+    let reconcileEdit directory id expected =
+        withStoppedStore directory (fun store ->
+            result {
+                let! path =
+                    store.EditPath id |> ofOption "There is no outstanding edit with this ID."
+
+                let! actual = ApplyPatchTool.revision path
+
+                let matches =
+                    match actual with
+                    | Galatea.Agent.EditRevision.Missing -> expected = "missing"
+                    | Galatea.Agent.EditRevision.Sha256 sha ->
+                        String.Equals(sha, expected, StringComparison.OrdinalIgnoreCase)
+
+                do!
+                    check
+                        matches
+                        "The current file does not match the inspected SHA-256 or missing state. The edit remains outstanding."
+
+                do! check (store.ReconcileEdit(id, path)) "The outstanding edit changed."
+            })
+
     let private emptyDestination destination =
         check
             (if Directory.Exists destination then
@@ -84,9 +128,13 @@ module internal Maintenance =
         result {
             do! emptyDestination destination
 
+            Galatea.UnixFileStatus.syncDirectory staged
+
             if rename (staged, destination) <> 0 then
                 let failure = Win32Exception(Marshal.GetLastPInvokeError())
                 return! Error failure.Message
+
+            Galatea.UnixFileStatus.syncDirectory (Path.GetDirectoryName destination |> nonNull)
         }
 
     let internal copyStore copy source parent publish =
@@ -126,8 +174,11 @@ module internal Maintenance =
                 let parent = Path.GetDirectoryName destination |> nonNull
 
                 return!
-                    copyStore (Galatea.Agent.Backup.stage ignore) source parent (fun staged ->
-                        publishCopy staged destination)
+                    copyStore
+                        (Galatea.Agent.Backup.stage Galatea.Agent.StoreCopy.Snapshot)
+                        source
+                        parent
+                        (fun staged -> publishCopy staged destination)
             })
 
     let restore directory source =
@@ -151,10 +202,15 @@ module internal Maintenance =
                         Path.GetDirectoryName directory |> nonNull
 
                 return!
-                    copyStore (Galatea.Agent.Backup.stage Galatea.Agent.Store.Validate) source parent (fun staged ->
+                    copyStore (Galatea.Agent.Backup.stage Galatea.Agent.StoreCopy.Restore) source parent (fun staged ->
                         result {
                             use! _claim = BackendDiscovery.claimSupervisor directory
                             do! emptyDestination store
+
+                            do
+                                use restored = Galatea.Agent.Store.Open staged
+                                restored.PrepareRestore()
+
                             AgentDirectory.installDefaults directory
                             return! publishCopy staged store
                         })

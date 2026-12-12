@@ -2,7 +2,6 @@ namespace Galatea.App.Backend
 
 open Galatea.Core
 open System
-open System.Collections.Concurrent
 open System.ComponentModel
 open System.Diagnostics
 open System.Globalization
@@ -422,50 +421,43 @@ module internal WorktreeHost =
             | Error reason -> return Error reason
         }
 
-    let private applyPatch (targets: ConcurrentDictionary<string, byte>) (wt: WorktreeRef) target patch ct =
+    let private applyPatch (wt: WorktreeRef) target patch (ct: CancellationToken) =
         task {
-            if not (targets.TryAdd(target, 0uy)) then
-                return Error "Another worktree is being applied to the target repository."
-            else
-                try
-                    match! cleanTarget target ct with
-                    | Error reason -> return Error reason
-                    | Ok() ->
-                        match! filterOverrides target ct with
-                        | Error reason -> return Error reason
-                        | Ok overrides ->
-                            let apply options cancellation =
-                                git
-                                    target
-                                    (overrides
-                                     @ [
-                                         "-c"
-                                         "core.autocrlf=false"
-                                         "-c"
-                                         "apply.ignoreWhitespace=no"
-                                         "apply"
-                                         "--whitespace=nowarn"
-                                     ]
-                                     @ options
-                                     @ [ patch ])
-                                    cancellation
+            match! cleanTarget target ct with
+            | Error reason -> return Error reason
+            | Ok() ->
+                match! filterOverrides target ct with
+                | Error reason -> return Error reason
+                | Ok overrides ->
+                    let apply options cancellation =
+                        git
+                            target
+                            (overrides
+                             @ [
+                                 "-c"
+                                 "core.autocrlf=false"
+                                 "-c"
+                                 "apply.ignoreWhitespace=no"
+                                 "apply"
+                                 "--whitespace=nowarn"
+                             ]
+                             @ options
+                             @ [ patch ])
+                            cancellation
 
-                            match! apply [ "--check" ] ct with
-                            | Error diagnostic ->
-                                match! checkoutHead target ct with
-                                | Ok head when head <> wt.baseCommit ->
-                                    return
-                                        Error
-                                            $"Worktree base %s{wt.baseCommit} differs from target HEAD %s{head}. %s{diagnostic} Merge manually from %s{wt.path}."
-                                | _ -> return Error diagnostic
-                            | Ok _ ->
-                                ct.ThrowIfCancellationRequested()
-                                return! apply [] CancellationToken.None
-                finally
-                    targets.TryRemove target |> ignore
+                    match! apply [ "--check" ] ct with
+                    | Error diagnostic -> return Error diagnostic
+                    | Ok _ ->
+                        match! checkoutHead target ct with
+                        | Error reason -> return Error reason
+                        | Ok head when head <> wt.baseCommit ->
+                            return Error $"Target HEAD changed to %s{head} while checking the patch."
+                        | Ok _ ->
+                            ct.ThrowIfCancellationRequested()
+                            return! apply [] CancellationToken.None
         }
 
-    let private applyChanges targets (wt: WorktreeRef) path target ct =
+    let private applyChanges (wt: WorktreeRef) path target ct =
         task {
             let temp = Directory.CreateTempSubdirectory("galatea-apply-")
             let index = Path.Combine(temp.FullName, "index")
@@ -550,13 +542,13 @@ module internal WorktreeHost =
                         match! staged None (diff [ "--stat" ]) with
                         | Error reason -> return Error reason
                         | Ok stat ->
-                            let! applied = applyPatch targets wt target patch ct
+                            let! applied = applyPatch wt target patch ct
                             return applied |> Result.map (fun _ -> stat)
             finally
                 temp.Delete true
         }
 
-    let private applyWorktree targets data (wt: WorktreeRef) (targetDir: string) (ct: CancellationToken) =
+    let createApply data (wt: WorktreeRef) (targetDir: string) (ct: CancellationToken) =
         task {
             let paths =
                 result {
@@ -605,18 +597,14 @@ module internal WorktreeHost =
                             match! cleanTarget target ct with
                             | Error reason -> return Error reason
                             | Ok() ->
-                                try
-                                    return! applyChanges targets wt path target ct
-                                with
-                                | :? IOException
-                                | :? UnauthorizedAccessException as error -> return Error error.Message
+                                match! checkoutHead target ct with
+                                | Error reason -> return Error reason
+                                | Ok head when head <> wt.baseCommit ->
+                                    return
+                                        Error
+                                            $"Worktree base %s{wt.baseCommit} differs from target HEAD %s{head}. Merge manually from %s{wt.path}."
+                                | Ok _ -> return! applyChanges wt path target ct
         }
-
-    let createApply data =
-        let targets =
-            ConcurrentDictionary<string, byte>(StringComparer.FromComparison Galatea.HostPaths.comparison)
-
-        applyWorktree targets data
 
     let sealWorktree data (wt: WorktreeRef) ct =
         task {

@@ -4,6 +4,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Expecto
 open Galatea.Protocol
+open Galatea.Core
 open System
 open System.Collections.Generic
 open System.IO
@@ -56,9 +57,32 @@ let private roundTrips =
 
     [
         ServerFrame.Reply("quit", HostReply.Quitting)
+        for status in
+            [
+                RunStatus.Queued
+                RunStatus.Active
+                RunStatus.Held
+                RunStatus.Interrupted
+                RunStatus.Cancelled
+                RunStatus.Failed
+                RunStatus.Answered "answer"
+            ] do
+            ServerFrame.Reply(
+                "run",
+                HostReply.Run
+                    {
+                        storeId = "s"
+                        commandId = "c"
+                        inputId = "i"
+                        sessionId = "main"
+                        attempts = 1L
+                        status = status
+                    }
+            )
         ServerFrame.Event(
             HostEvent.Host
                 {
+                    storeId = "fixture"
                     instance = "host"
 
                 }

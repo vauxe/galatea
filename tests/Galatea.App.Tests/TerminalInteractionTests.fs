@@ -317,6 +317,7 @@ let private editorSuspendTest =
                                         ServerFrame.Event(
                                             HostEvent.Host
                                                 {
+                                                    storeId = "fixture"
                                                     instance = initial.instance
 
                                                 }
@@ -464,6 +465,7 @@ let private editorSocketBurstTest =
                     ServerFrame.Event(
                         HostEvent.Host
                             {
+                                storeId = "fixture"
                                 instance = session.instance
 
                             }
@@ -2390,7 +2392,13 @@ let tests =
                                         task {
                                             do!
                                                 peer.Notify(
-                                                    ServerFrame.Event(HostEvent.Host { instance = "test-host" }),
+                                                    ServerFrame.Event(
+                                                        HostEvent.Host
+                                                            {
+                                                                instance = "test-host"
+                                                                storeId = "fixture"
+                                                            }
+                                                    ),
                                                     cancellation.Token
                                                 )
 

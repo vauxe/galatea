@@ -349,6 +349,7 @@ type private PtyBackend(directory: string) =
                         ServerFrame.Event(
                             HostEvent.Host
                                 {
+                                    storeId = "fixture"
                                     instance = "00112233445566778899aabbccddeeff"
 
                                 }
@@ -1837,6 +1838,16 @@ let private runKeyboardWorkflow remoteClipboard () =
             let configTop () =
                 screen.Rows |> Array.findIndex (fun row -> row.Contains "◇ Config")
 
+            // A filtered heading still shows / filter. Only an empty query shows the item total.
+            let unfilteredConfig () =
+                (screen.Rows
+                 |> Array.exists (fun row ->
+                     row.Contains "◇ Config"
+                     && row.Contains " items"
+                     && row.Contains "/ filter"
+                     && not (row.Contains "⌕")))
+                && not (screen.Contains "[Esc Clear filter]")
+
             let top = configTop ()
             write "/Backdrop"
             until (fun () -> screen.Contains "⌕ Backdrop" && screen.Contains "‹ 60% ›") "Client setting filter"
@@ -1847,11 +1858,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             until (fun () -> screen.Contains "‹ 37% ›") "exact dim applied from numeric keystrokes"
             write "\u001b"
 
-            until
-                (fun () ->
-                    screen.Rows[configTop ()].Contains "/ filter"
-                    && not (screen.Contains "[Esc Clear filter]"))
-                "clear backdrop filter"
+            until unfilteredConfig "clear backdrop filter"
 
             write "/Providers"
             until (fun () -> screen.Contains "⌕ Providers" && screen.Contains "configured") "providers filter"
@@ -1868,11 +1875,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             until (fun () -> screen.Rows[configTop ()].Contains "⌕ Providers") "collection returns to Config"
             write "\u001b"
 
-            until
-                (fun () ->
-                    screen.Rows[configTop ()].Contains "/ filter"
-                    && not (screen.Contains "[Esc Clear filter]"))
-                "clear provider filter"
+            until unfilteredConfig "clear provider filter"
 
             write "/1234"
             until (fun () -> screen.Contains "⌕ 1234 (0/") "filter accepts digits"
@@ -1880,11 +1883,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             until (fun () -> screen.Contains "No matching items.") "digits leave the empty list in place"
             clickTextButton 0 "Esc Clear filter"
 
-            until
-                (fun () ->
-                    screen.Rows[configTop ()].Contains "/ filter"
-                    && not (screen.Contains "[Esc Clear filter]"))
-                "Escape button restores list"
+            until unfilteredConfig "Escape button restores list"
 
             write "/model"
 
@@ -1912,11 +1911,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             write "\u001b"
 
-            until
-                (fun () ->
-                    screen.Rows[configTop ()].Contains "/ filter"
-                    && not (screen.Contains "[Esc Clear filter]"))
-                "clear model filter"
+            until unfilteredConfig "clear model filter"
 
             write "/Token budget"
             until (fun () -> screen.Rows[configTop ()].Contains "⌕ Token budget") "budget filter"
@@ -1932,7 +1927,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 (fun () -> (backend.Subscriptions.ToArray() |> Array.tryLast) = Some(Some workflowSession))
                 "child budget visits root Config"
 
-            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "root Config list"
+            until unfilteredConfig "root Config list"
             write "/Token budget"
             until (fun () -> screen.Rows[configTop ()].Contains "⌕ Token budget") "root budget filter"
             write "\u001b[B\r"
@@ -1945,9 +1940,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             write "\u001b"
 
-            until
-                (fun () -> screen.Contains "◇ Config" && not (screen.Contains "[Esc Clear filter]"))
-                "clear retained filter"
+            until unfilteredConfig "clear retained filter"
 
             write "\u001b"
 
@@ -1959,9 +1952,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             write "\u001b"
 
-            until
-                (fun () -> screen.Contains "◇ Config" && not (screen.Contains "[Esc Clear filter]"))
-                "clear child filter"
+            until unfilteredConfig "clear child filter"
 
             write "\u001b"
             until (fun () -> not (screen.Contains "◇ Config")) "Config closes"

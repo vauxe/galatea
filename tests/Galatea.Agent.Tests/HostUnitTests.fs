@@ -114,21 +114,19 @@ let tests =
                         new HostTaskRunner(f.store, f.config, CancellationToken.None, runtime.Owner)
 
                     let failure = IOException "injected settlement failure"
-                    let mutable reported = false
 
                     let completion, worker =
                         runner.Start(
                             row,
                             CancellationToken.None,
-                            (fun _ -> true),
+                            (fun _ -> Ok()),
                             (fun _ _ -> Task.FromResult(ToolResult.ofOutcome (Outcome.Returned []))),
                             (fun _ -> raise failure),
                             (fun outcome release ->
                                 release ()
-                                Expect.isNone outcome "uncommitted outcome withheld"
-                                None),
-                            (fun _ -> reported <- true)
+                                Expect.isNone outcome "uncommitted outcome withheld")
                         )
+                        |> Result.defaultWith (fun e -> failtestf "unexpected rejection %O" e)
 
                     runtime.Track(session.id, worker)
                     let! owner, error = diagnosed.Task.WaitAsync within
@@ -148,7 +146,6 @@ let tests =
 
                     Expect.equal runner.Counts (0, 0) "leaf slot released"
                     Expect.isFalse (runner.IsActive row.id) "token removed"
-                    Expect.isFalse reported "no success notification"
 
                     Expect.equal
                         (f.store.Task row.id).Value.state
@@ -193,16 +190,14 @@ let tests =
                             runner.Start(
                                 record,
                                 CancellationToken.None,
-                                (fun _ -> true),
+                                (fun _ -> Ok()),
                                 run,
                                 (fun result ->
                                     f.store.SetTaskState(record.id, TaskState.Done result.outcome, time) |> ignore
-                                    true),
-                                (fun _ release ->
-                                    release ()
                                     None),
-                                ignore
+                                (fun _ release -> release ())
                             )
+                            |> Result.defaultWith (fun e -> failtestf "unexpected rejection %O" e)
 
                         record.id, worker
 

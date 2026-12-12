@@ -237,10 +237,23 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
     member _.Apply(id, targetDir, reclaim, ct, ?onReclaimed) =
         let run () =
             task {
-                match store.WorktreeForApply(id, reclaim) with
+                match store.BeginApply(id, targetDir, reclaim) with
                 | Error reason -> return Error reason
-                | Ok row ->
-                    match! config.worktrees.apply row.reference targetDir ct with
+                | Ok(row, claim) ->
+                    // A crash or an unexpected adapter exception leaves the writer fenced for inspection.
+                    let! result =
+                        task {
+                            try
+                                return! config.worktrees.apply row.reference targetDir ct
+                            with :? OperationCanceledException when ct.IsCancellationRequested ->
+                                // The Git adapter accepts cancellation only before its mutating command.
+                                return Error "Worktree apply was cancelled."
+                        }
+
+                    if not (store.FinishApply claim) then
+                        invalidOp "Lost the checkout apply claim."
+
+                    match result with
                     | Error reason -> return Error reason
                     | Ok stat when not reclaim -> return Ok(refreshed id, stat)
                     | Ok stat ->

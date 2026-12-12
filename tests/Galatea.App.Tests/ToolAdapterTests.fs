@@ -190,6 +190,7 @@ let private harness (root: string) =
             sessionDirectory = sessionDirectory
             worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
             reviewedPath = None
+            reviewedRevision = None
             offeredTools = fun () -> []
             commitObservation = fun commit -> commit ()
             yieldTurn = ignore
@@ -2168,6 +2169,26 @@ let private patchFileTests =
                     Expect.equal (FileInfo path).Length (int64 bytes.Length) "retained"
             }
 
+        fileCase "apply_patch rechecks reviewed bytes at the worker after grant"
+        <| fun h ->
+            task {
+                let file = Path.Combine(h.directory, "note")
+                Expect.equal (ApplyPatchTool.revision file) (Ok EditRevision.Missing) "creation precondition"
+                File.WriteAllText(file, "old\n")
+                let revision = ApplyPatchTool.revision file |> Result.defaultWith failtest
+                File.AppendAllText(file, "external\n")
+
+                let context =
+                    { h.context with
+                        reviewedPath = Some file
+                        reviewedRevision = Some revision
+                    }
+
+                let! result = invoke context """{"path":"note","patch":"@@\n-old\n+new"}"""
+                Expect.stringContains (failedText result) "changed" "the old hunk would still match"
+                Expect.equal (File.ReadAllText file) "old\nexternal\n" "external change preserved"
+            }
+
         fileCase "apply_patch rechecks the opened file after saving a preview"
         <| fun h ->
             task {
@@ -3591,7 +3612,7 @@ git status --porcelain"""
                     runner.Start(
                         row,
                         watchdog.Token,
-                        (fun _ -> true),
+                        (fun _ -> Ok()),
                         (fun _ token ->
                             adapter.run
                                 { h.context with
@@ -3604,12 +3625,10 @@ git status --porcelain"""
                                 token),
                         (fun result ->
                             settled <- Some result.outcome
-                            true),
-                        (fun _ release ->
-                            release ()
                             None),
-                        ignore
+                        (fun _ release -> release ())
                     )
+                    |> Result.defaultWith (fun e -> failtestf "unexpected rejection %O" e)
 
                 do! Task.WhenAll(completion, worker).WaitAsync(watchdog.Token)
                 Expect.equal settled (Some(Outcome.Unknown failure.Message)) "original failure reaches the host"

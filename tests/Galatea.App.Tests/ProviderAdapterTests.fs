@@ -2495,6 +2495,7 @@ let private httpTests =
                                                 non_interactive = false
                                                 context_only = true
                                                 json_schema = None
+                                                command = None
                                                 attachments = []
                                             }
 

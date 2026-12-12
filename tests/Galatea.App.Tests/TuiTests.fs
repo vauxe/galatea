@@ -454,7 +454,12 @@ let tests =
                         Expect.isEmpty late "stale receipt has no effect"
                     testCase "disconnect restores once and retry uses the original request identity"
                     <| fun _ ->
-                        let initial = ClientState.create "/tmp" "main"
+                        let hello = { instance = "one"; storeId = "store" }
+
+                        let initial =
+                            { ClientState.create "/tmp" "main" with
+                                host = Some hello
+                            }
 
                         let pending, _ =
                             ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
@@ -482,6 +487,25 @@ let tests =
                         Expect.isEmpty effects "reconnect never resends an unconfirmed message"
                         let _, retry = act (ClientAction.RetryPending "one") reconnected
                         Expect.equal (sentMessage retry).id "one" "explicit retry reuses deduplication identity"
+
+                        Expect.equal
+                            (sentMessage retry).command
+                            (Some { storeId = "store"; commandId = "one" })
+                            "original store"
+
+                        let restored =
+                            { reconnected with
+                                host =
+                                    Some
+                                        {
+                                            instance = "new"
+                                            storeId = "restored"
+                                        }
+                            }
+
+                        let retained, effects = act (ClientAction.RetryPending "one") restored
+                        Expect.isEmpty effects "no replay on a restored store"
+                        Expect.isTrue (retained.pending.ContainsKey "one") "original admission remains unknown"
                     testCase "message sends during active execution without interrupting it"
                     <| fun _ ->
                         let running =
@@ -2329,6 +2353,7 @@ let tests =
                                                                         non_interactive = false
                                                                         context_only = false
                                                                         json_schema = None
+                                                                        command = None
                                                                     }
 
                                                             let! awaited15 = client.Send(request, timeout.Token)

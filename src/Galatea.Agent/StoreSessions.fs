@@ -116,8 +116,32 @@ module internal StoreSessions =
         query transaction $"SELECT %s{sessionColumns} FROM sessions WHERE id = @id;" [ "@id", box id ] readSession
         |> List.tryHead
 
-    let closeSession tx (SessionId id) now =
-        execute tx "UPDATE sessions SET closed = 1 WHERE id = @id;" [ "@id", box id ]
+    let closeSession tx (SessionId id as session) now retainReport =
+        StoreRuns.finishPrivate tx session
+        // Auto-close retains the final receipt until its checkout has finished sealing.
+        execute
+            tx
+            """UPDATE messages SET report_to=NULL WHERE report_to=@id OR
+                      (session_id=@id AND report_to IS NOT NULL AND (queued=1 OR @retain=0))"""
+            [ "@id", box id; "@retain", box retainReport ]
+        |> ignore
+
+        execute
+            tx
+            """UPDATE messages SET queued=0,run_state=CASE WHEN run_state='active' THEN 'interrupted' ELSE 'cancelled' END
+               WHERE session_id=@id AND run_state IN ('active','queued','held')"""
+            [ "@id", box id ]
+        |> ignore
+
+        execute tx "UPDATE messages SET queued=0 WHERE session_id=@id AND queued=1" [ "@id", box id ]
+        |> ignore
+
+        execute
+            tx
+            """UPDATE sessions SET closed=1,
+                      parent_reported_id=CASE WHEN parent_id IS NOT NULL AND @retain=0 THEN head_id ELSE parent_reported_id END
+                      WHERE id=@id"""
+            [ "@id", box id; "@retain", box retainReport ]
         |> ignore
 
         execute

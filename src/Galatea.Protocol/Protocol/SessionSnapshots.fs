@@ -4,7 +4,7 @@ open Galatea.Core
 open System
 open Galatea.App.Common
 
-type HostSnapshot = { instance: string }
+type HostSnapshot = { instance: string; storeId: string }
 
 type BindingSnapshot =
     {

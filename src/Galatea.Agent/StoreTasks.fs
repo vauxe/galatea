@@ -5,7 +5,15 @@ open System.IO
 open Microsoft.Data.Sqlite
 open StoreSql
 
+[<RequireQualifiedAccess>]
+type internal WriteTarget =
+    | None
+    | Edit of path: string
+    | Opaque
+
 module internal StoreTasks =
+    let maxEditClaims = 64
+
     let private readTaskWith readState (reader: SqliteDataReader) =
         {
             id = TaskId(reader.GetString 0)
@@ -43,6 +51,7 @@ module internal StoreTasks =
         execute
             transaction
             """UPDATE tasks SET state = @state, done = @done, facts = @facts,
+                   report_reserved = CASE WHEN @done=1 THEN 0 ELSE report_reserved END,
                    started_at = CASE WHEN @running = 1 AND started_at IS NULL THEN @now ELSE started_at END,
                    finished_at = CASE WHEN @done = 1 THEN @now ELSE finished_at END
                WHERE id = @id;"""
@@ -62,7 +71,19 @@ module internal StoreTasks =
             ]
         |> ignore
 
-        if doneValue = 0L then
+        match state with
+        | TaskState.Done(Outcome.Unknown _) ->
+            // Keep the claim until an operator has observed the file with the host stopped.
+            execute
+                transaction
+                """UPDATE messages SET run_state='held' WHERE queued=1 AND run_state='queued'
+                   AND session_id=(SELECT session_id FROM edit_claims WHERE task_id=@id)"""
+                [ "@id", box id ]
+            |> ignore
+        | TaskState.Done _ ->
+            execute transaction "DELETE FROM edit_claims WHERE task_id=@id" [ "@id", box id ]
+            |> ignore
+        | TaskState.Active _ ->
             execute
                 transaction
                 "UPDATE sessions SET needs_recovery = 1 WHERE needs_recovery = 0 AND id = (SELECT session_id FROM tasks WHERE id = @id);"
@@ -71,6 +92,58 @@ module internal StoreTasks =
 
     let setTaskState transaction id state now =
         setTaskStateWithFacts transaction id state now None
+
+    let hasEditClaim tx =
+        hasRow tx "SELECT 1 FROM edit_claims LIMIT 1" []
+
+    let hasOpaqueWriter tx =
+        hasRow tx "SELECT 1 FROM tasks WHERE done=0 AND opaque_write=1 LIMIT 1" []
+
+    let grant tx (TaskId id as task) target now =
+        let claim () =
+            match target with
+            | WriteTarget.None -> Ok()
+            | WriteTarget.Opaque
+            | WriteTarget.Edit _ when hasRow tx "SELECT 1 FROM worktree_apply" [] ->
+                Error(Outcome.Denied "A checkout apply is outstanding. Wait for it or inspect galatea pending-apply.")
+            | WriteTarget.Opaque ->
+                if hasEditClaim tx then
+                    Error(Outcome.Denied "A file edit is outstanding. Finish or reconcile it before another write.")
+                else
+                    execute tx "UPDATE tasks SET opaque_write=1 WHERE id=@task" [ "@task", box id ]
+                    |> ignore
+
+                    Ok()
+            | WriteTarget.Edit _ when hasOpaqueWriter tx ->
+                Error(Outcome.Denied "A running tool may write this file. Wait for it to finish before editing.")
+            | WriteTarget.Edit path ->
+                let existing =
+                    query tx "SELECT path FROM edit_claims LIMIT @max" [ "@max", box maxEditClaims ] (fun row ->
+                        row.GetString 0)
+
+                if existing.Length >= maxEditClaims then
+                    Error(Outcome.Denied "Too many outstanding edits. Check galatea pending-edits.")
+                elif
+                    existing
+                    |> List.exists (fun other ->
+                        Galatea.HostPaths.protects other path || Galatea.HostPaths.protects path other)
+                then
+                    Error(Outcome.Denied "This file has an outstanding edit. Check galatea pending-edits.")
+                else
+                    execute
+                        tx
+                        """INSERT INTO edit_claims(task_id,session_id,path)
+                           SELECT id,session_id,@path FROM tasks WHERE id=@id"""
+                        [ "@id", box id; "@path", box path ]
+                    |> ignore
+
+                    Ok()
+
+        match taskStateIn tx task with
+        | Some(TaskState.Active(ActiveTaskState.Pending | ActiveTaskState.Approved)) ->
+            claim ()
+            |> Result.map (fun () -> setTaskState tx task (TaskState.Active ActiveTaskState.Running) now)
+        | _ -> Error Outcome.Cancelled
 
     let tasksIn transaction (SessionId id) =
         query
@@ -151,7 +224,7 @@ module internal StoreTasks =
             |> List.groupBy _.session
             |> Map.ofList
 
-    let createTask transaction session (MessageId turnId as turn) (call: ToolCall) state =
+    let createTask transaction session (MessageId turnId as turn) (call: ToolCall) state reserve =
         let id = newId ()
         let output = FileRef(Path.Combine("tasks", id + ".out"))
         let (SessionId sessionText) = session
@@ -160,7 +233,7 @@ module internal StoreTasks =
 
         execute
             transaction
-            "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output);"
+            "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, report_reserved) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output, @reserve);"
             [
                 "@id", box id
                 "@session", box sessionText
@@ -171,6 +244,7 @@ module internal StoreTasks =
                 "@state", box (StoreJson.encodeTaskState state)
                 "@done", box doneValue
                 "@output", box outputText
+                "@reserve", box reserve
             ]
         |> ignore
 

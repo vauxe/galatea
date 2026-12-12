@@ -86,6 +86,13 @@ type MessageAdmission =
     | Default
     | RequireIdle of IdleOverrides option
 
+type CommandIdentity = { storeId: string; commandId: string }
+
+[<RequireQualifiedAccess>]
+type RunRequest =
+    | Lookup of key: RunKey
+    | Resume of storeId: string * inputId: string
+
 type Message =
     {
         id: string
@@ -96,6 +103,7 @@ type Message =
         admission: MessageAdmission
         target: MessageTarget
         json_schema: string option
+        command: CommandIdentity option
     }
 
 module Message =
@@ -126,6 +134,7 @@ type Request =
     | Answer of id: string * session: string * question: string * text: string
     | QuitAgent of id: string
     | Message of Message
+    | Run of id: string * request: RunRequest
     | GetSession of id: string * target: string
     | ContinueSession of id: string * workdir: AbsolutePath
     | Sessions of id: string * query: SessionsQuery
@@ -158,6 +167,7 @@ module Request =
     let id =
         function
         | Request.Message message -> message.id
+        | Request.Run(id, _)
         | Request.Answer(id, _, _, _)
         | Request.GetSession(id, _)
         | Request.ContinueSession(id, _)
@@ -243,6 +253,7 @@ type AdmissionKind =
 
 [<RequireQualifiedAccess>]
 type HostReply =
+    | Run of RunSnapshot
     | History of session: string * items: HistoryReply
     | Settings of items: SettingsSnapshot
     | AvailableModels of items: AvailableModelsReply
@@ -329,6 +340,11 @@ module Response =
         | Some id when id = Request.id request && consistent notification ->
             match request, notification with
             | _, ServerFrame.Problem _ -> true
+            | Request.Run(_, request), ServerFrame.Reply(_, HostReply.Run run) ->
+                match request with
+                | RunRequest.Lookup(RunKey.Command command) -> command = run.commandId
+                | RunRequest.Lookup(RunKey.Input input) -> input = run.inputId
+                | RunRequest.Resume(store, input) -> input = run.inputId && store = run.storeId
             | Request.Message message, ServerFrame.Reply(_, HostReply.Accepted(AdmissionKind.Message, target, _, _)) ->
                 match message.target with
                 | MessageTarget.Session id -> id = target

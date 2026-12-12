@@ -12,7 +12,9 @@ module StoreWorktreeExtensions =
         "Cannot reclaim a worktree while an open Session mounts it."
 
     let private checkReclaimAccess tx excluded borrowerError (row: WorktreeRecord) =
-        if
+        if hasRow tx "SELECT 1 FROM worktree_apply WHERE worktree_id=@id" [ "@id", box row.id ] then
+            Error "An apply is outstanding for this worktree. Inspect galatea pending-apply."
+        elif
             row.ownerSession
             |> Option.bind (sessionIn tx)
             |> Option.exists (fun owner -> not owner.closed)
@@ -98,14 +100,41 @@ module StoreWorktreeExtensions =
                     |> Result.map (fun () -> true)
                 | _ -> Ok false)
 
-        member internal store.WorktreeForApply(id, reclaim) =
+        member internal store.PendingApply() =
             store.ReadTransaction(fun tx ->
+                query tx "SELECT claim_id,worktree_id,target FROM worktree_apply" [] (fun row ->
+                    row.GetString 0, row.GetString 1, row.GetString 2)
+                |> List.tryHead)
+
+        member internal store.FinishApply(claim) =
+            store.Write(fun tx -> execute tx "DELETE FROM worktree_apply WHERE claim_id=@id" [ "@id", box claim ] = 1)
+
+        member internal store.BeginApply(id, target, reclaim) =
+            store.WriteTransaction(fun tx ->
                 match StoreWorktrees.get tx id with
                 | Some row when row.state = WorktreeState.Sealed ->
-                    if reclaim then
-                        checkReclaimAccess tx Set.empty borrowerError row
-                    else
-                        Ok row
+                    let eligible =
+                        if reclaim then
+                            checkReclaimAccess tx Set.empty borrowerError row
+                        else
+                            Ok row
+
+                    eligible
+                    |> Result.bind (fun row ->
+                        if hasRow tx "SELECT 1 FROM worktree_apply" [] then
+                            Error "A checkout apply is outstanding. Wait for it or inspect galatea pending-apply."
+                        elif StoreTasks.hasEditClaim tx || StoreTasks.hasOpaqueWriter tx then
+                            Error "Cannot apply while a write is outstanding."
+                        else
+                            let claim = newId ()
+
+                            execute
+                                tx
+                                "INSERT INTO worktree_apply(singleton,claim_id,worktree_id,target) VALUES(1,@claim,@id,@target)"
+                                [ "@id", box id; "@claim", box claim; "@target", box target ]
+                            |> ignore
+
+                            Ok(row, claim))
                 | _ -> Error "A sealed managed worktree is required.")
 
         member internal store.BeginWorktreeReclaim(id, now, excludeSessions, borrowerError) =

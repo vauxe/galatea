@@ -426,6 +426,12 @@ let lifecycleRegressions =
                 f.host.Respond(question.id, "yes") |> Result.defaultWith failtest
                 do! stopEntered.Task.WaitAsync within
                 Expect.isFalse (f.events |> Seq.contains doneEvent) "Stop hook retains the receipt"
+                let (MessageId inputId) = admitted.message.id
+
+                let lookup () =
+                    f.store.LookupRun(RunKey.Input inputId) |> Option.get
+
+                Expect.equal (lookup ()).status RunStatus.Active "the hook can still reject this answer"
                 send f session.id "queued during hook"
                 releaseStop.SetResult()
                 do! settle f
@@ -457,6 +463,19 @@ let lifecycleRegressions =
 
                 Expect.isLessThan doneIndex (appendIndex later) "completion before the next input"
                 Expect.hasLength (List.filter ((=) doneEvent) events) 1 "the receipt finishes once"
+                let run = lookup ()
+                Expect.equal run.attempts 4L "two tool steps, a rejected answer and a final answer"
+
+                match run.status with
+                | RunStatus.Answered answer ->
+                    let stored, _ = f.store.ReadRecord(session.id, MessageId answer) |> Option.get
+
+                    Expect.equal
+                        stored.message.body
+                        (MessageBody.Assistant(turn "answer" []))
+                        "only the approved answer"
+                | status -> failtestf "expected answer, got %O" status
+
                 let retry = sendWhenIdle f session.id "isolated prompt"
 
                 Expect.equal

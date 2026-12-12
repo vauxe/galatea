@@ -305,7 +305,27 @@ Context context | breakdown contextBreakdownSnapshot
 Conversation conversation | page conversationPage
 RecordText record_text | slice recordTextSlice
 #record hostSnapshot : HostSnapshot
-instance J.string
+instance J.string; store_id=storeId identity
+
+#record commandIdentity : CommandIdentity
+store_id=storeId identity; command_id=commandId identity
+#union runKey : RunKey kind
+Command command | command_id identity
+Input input | input_id identity
+#union runRequest : RunRequest kind
+Lookup lookup | key runKey
+Resume resume | store_id identity; input_id identity
+#union runStatus : RunStatus kind
+Queued queued
+Held held
+Active active
+Answered answered | answer_id identity
+Failed failed
+Interrupted interrupted
+Cancelled cancelled
+#record runSnapshot : RunSnapshot
+store_id=storeId identity; command_id=commandId identity; input_id=inputId identity; session_id=sessionId identity
+status runStatus; attempts nonnegative
 
 #record bindingSnapshot : BindingSnapshot
 ?provider J.string; model J.string; ?reasoning_effort J.string; tools (J.list J.string)
@@ -577,9 +597,9 @@ Session session | id identity
 #tuple messageArgs : _
 text (J.utf8String (int ClientLimits.maxMessageUtf8Bytes)); attachments (J.list J.string); context_only J.bool
 ?require_idle!false J.bool; ?idle_overrides idleOverrides; target messageTarget; ?json_schema J.string
-?non_interactive!false J.bool
+?non_interactive!false J.bool; ?command commandIdentity
 |> J.tryMap
-    (fun (text, paths, contextOnly, idle, overrides, target, schema, nonInteractive) ->
+    (fun (text, paths, contextOnly, idle, overrides, target, schema, nonInteractive, command) ->
         if not idle && overrides.IsSome then
             Error "idle_overrides requires require_idle to be true."
         else
@@ -589,14 +609,14 @@ text (J.utf8String (int ClientLimits.maxMessageUtf8Bytes)); attachments (J.list 
                 else
                     MessageAdmission.Default
 
-            Ok(struct (text, paths, contextOnly, admission, target, schema, nonInteractive)))
-    (fun struct (text, paths, contextOnly, admission, target, schema, nonInteractive) ->
+            Ok(struct (text, paths, contextOnly, admission, target, schema, nonInteractive, command)))
+    (fun struct (text, paths, contextOnly, admission, target, schema, nonInteractive, command) ->
         let idle, overrides =
             match admission with
             | MessageAdmission.Default -> false, None
             | MessageAdmission.RequireIdle overrides -> true, overrides
 
-        text, paths, contextOnly, idle, overrides, target, schema, nonInteractive)
+        text, paths, contextOnly, idle, overrides, target, schema, nonInteractive, command)
 #record renameRequest : RenameRequest
 session_id identity; title J.string
 

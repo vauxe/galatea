@@ -599,7 +599,7 @@ module internal AgentRequests =
 
         let client =
             {
-                id = request.id
+                id = request.command |> Option.map _.commandId |> Option.defaultValue request.id
                 digest = requestDigest request
                 nonInteractive = request.non_interactive
             }
@@ -939,7 +939,35 @@ module internal AgentRequests =
                 })
 
         match request with
-        | Request.Message request -> runAsync (fun () -> message service request cancellation)
+        | Request.Message request ->
+            match request.command with
+            | Some key when key.storeId <> service.Store.StoreId ->
+                Task.FromResult(Error "The command belongs to a different store.")
+            | _ -> runAsync (fun () -> message service request cancellation)
+        | Request.Run(id, operation) ->
+            runSync (fun () ->
+                result {
+                    let! key =
+                        match operation with
+                        | RunRequest.Lookup key -> Ok key
+                        | RunRequest.Resume(storeId, input) ->
+                            if storeId <> service.Store.StoreId then
+                                Error "The run belongs to a different store."
+                            else
+                                service.Host.ResumeRun(MessageId input)
+                                |> Result.map (fun () -> RunKey.Input input)
+
+                    match service.Store.LookupRun key with
+                    | Some run -> return ServerFrame.Reply(id, HostReply.Run run)
+                    | None ->
+                        return
+                            ServerFrame.Problem
+                                {
+                                    owner = ProblemOwner.Request id
+                                    code = ProblemCode.NotFound
+                                    text = "No committed submission found."
+                                }
+                })
         | Request.Answer(id, session, question, reply) -> runSync (fun () -> answer service id session question reply)
         | Request.Control(id, request) -> runAsync (fun () -> control service id request cancellation)
         | Request.Rename(id, request) ->
@@ -1073,7 +1101,7 @@ module internal AgentRequests =
                 HostEvent.Host
                     {
                         instance = service.Context.instance
-
+                        storeId = service.Store.StoreId
                     }
             )
             for index, notice in List.indexed service.Notices do

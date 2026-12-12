@@ -310,9 +310,26 @@ module internal HookRunner =
                 let! outcome = adapter.run context arguments cancellation
 
                 let! post =
-                    run (HookEvent.PostToolUse(context.session, context.directory, name, arguments, outcome.outcome))
+                    task {
+                        try
+                            let! feedback =
+                                run (
+                                    HookEvent.PostToolUse(
+                                        context.session,
+                                        context.directory,
+                                        name,
+                                        arguments,
+                                        outcome.outcome
+                                    )
+                                )
 
-                cancellation.ThrowIfCancellationRequested()
+                            cancellation.ThrowIfCancellationRequested()
+                            return feedback
+                        with :? OperationCanceledException when
+                            cancellation.IsCancellationRequested && name = BuiltInTool.ApplyPatch ->
+                            // The patch adapter already returned. Cancelling feedback cannot undo its result.
+                            return HookOutcome.Continue None
+                    }
 
                 let text =
                     match post with

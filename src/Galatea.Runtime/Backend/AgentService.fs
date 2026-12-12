@@ -331,6 +331,7 @@ type internal AgentService
             onSessionEnded = SessionTemp.remove directory
             onSessionCompacted = SessionTemp.clearCache directory
             stop = services.stop
+            editRevision = ApplyPatchTool.revision
             permissionScope =
                 fun session scope ct ->
                     task {

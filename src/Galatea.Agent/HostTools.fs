@@ -72,13 +72,14 @@ module internal HostTools =
             {
                 name = BuiltInTool.AgentSpawn
                 description =
-                    "Start a child Session. Choose fresh or forked history and a read-only directory, managed worktree, or no workspace. Returns session_id immediately, with worktree_id and base_commit for a worktree. Set wait to yield for the reply. Private children close after answering by default unless they own a writable worktree. Set auto_close to override."
+                    "Start a child Session. Choose fresh or forked history and a read-only directory, managed worktree, or no workspace. Returns session_id and input_id immediately, with worktree_id and base_commit for a worktree. Set wait to yield for the reply. Private children close after answering by default unless they own a writable worktree. Set auto_close to override."
                 schema =
                     """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":["string","null"]},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}"""
             }
             {
                 name = BuiltInTool.AgentSend
-                description = "Send a follow-up to an open private child. Set wait to yield for the reply."
+                description =
+                    "Send a follow-up to an open private child and receive input_id. Set wait to yield for the reply."
                 schema =
                     """{"type":"object","properties":{"wait":{"type":"boolean"},"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"]}"""
             }
@@ -111,15 +112,16 @@ module internal HostTools =
             {
                 name = BuiltInTool.GroupPost
                 description =
-                    "Post a timeline message and optionally wake the named members. Set wait to yield after the batch, including when posting a note."
+                    "Only during a Group turn, post a timeline message and optionally wake the named members. Posts commit with batch results. Set wait on the last ordered call to yield."
                 schema =
                     """{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string"},"wake":{"type":"array","items":{"type":"string"}},"wait":{"type":"boolean"}},"required":["message"]}"""
             }
             {
                 name = BuiltInTool.GroupRead
-                description = "Read Group history without moving your unread cursor."
+                description =
+                    "Read committed Group history without moving your unread cursor. Pass next_after as after to continue."
                 schema =
-                    """{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"seqs":{"type":"array","items":{"type":"integer","minimum":0}}},"required":[]}"""
+                    """{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":64,"default":32},"seqs":{"type":"array","maxItems":64,"items":{"type":"integer","minimum":1}}},"required":[]}"""
             }
             ToolSearch.spec
             SessionQuery.spec
@@ -316,7 +318,7 @@ module internal HostTools =
         sessionDirectory
         write
         commitObservation
-        reviewedPath
+        (reviewed: ReviewedTarget)
         yieldTurn
         =
         let (TaskId taskId) = record.id
@@ -334,7 +336,14 @@ module internal HostTools =
             offeredTools = offeredTools
             directory = current.settings.directory
             sessionDirectory = sessionDirectory
-            reviewedPath = reviewedPath
+            reviewedPath =
+                match reviewed.Target with
+                | Target.Path path -> Some path
+                | _ -> None
+            reviewedRevision =
+                match reviewed with
+                | ReviewedTarget.Edit(_, revision, _, _) -> Some revision
+                | ReviewedTarget.Other _ -> None
             worktreeReads =
                 fun cancellation ->
                     task {
@@ -382,6 +391,7 @@ module internal HostTools =
         (classifier: Classifier option)
         (acquire: CancellationToken -> Task<Result<IDisposable, string>>)
         (track: Task -> unit)
+        nonInteractive
         (current: Session)
         (call: ToolCall)
         adapters
@@ -437,20 +447,23 @@ module internal HostTools =
                             target = target
                         })
 
+            let deny reason =
+                Decision.Deny reason, ReviewedTarget.Other Target.Nothing
+
             match subject with
-            | Error message -> return Decision.Deny message, Target.Nothing
+            | Error message -> return deny message
             | Ok _ when current.parent.IsSome && BuiltInTool.delegation.Contains call.name ->
-                return Decision.Deny "Only a Root Session can delegate to children.", Target.Nothing
+                return deny "Only a Root Session can delegate to children."
             | Ok _ when
                 BuiltInTool.isGroup call.name
                 && not (available (store.GroupMember current.id) call.name)
                 ->
-                return Decision.Deny "This Group tool is unavailable to the Session.", Target.Nothing
+                return deny "This Group tool is unavailable to the Session."
             | Ok _ when
                 call.name = BuiltInTool.ToolSearch
                 && (ToolSearch.deferred config.deferredMcpThreshold adapters current.settings).IsNone
                 ->
-                return Decision.Deny ToolSearch.unavailable, Target.Nothing
+                return deny ToolSearch.unavailable
             | Ok _ when
                 not (
                     call.name = BuiltInTool.ToolSearch
@@ -458,22 +471,20 @@ module internal HostTools =
                     || current.settings.tools.Contains call.name
                 )
                 ->
-                return Decision.Deny "This tool is not selected for the Session.", Target.Nothing
+                return deny "This tool is not selected for the Session."
             | Ok {
                      target = Target.Scope CommandScope.Unsandboxed
-                 } when current.parent.IsSome ->
-                return Decision.Deny "Child sessions cannot use unsandboxed shell.", Target.Nothing
+                 } when current.parent.IsSome -> return deny "Child sessions cannot use unsandboxed shell."
             | Ok {
                      target = Target.Scope CommandScope.NetworkSandbox
-                 } when current.parent.IsSome ->
-                return Decision.Deny "Child sessions cannot use network-enabled shell.", Target.Nothing
+                 } when current.parent.IsSome -> return deny "Child sessions cannot use network-enabled shell."
             | Ok {
                      target = Target.Path _ | Target.Scope _
-                 } when current.settings.workspace = Workspace.None ->
-                return Decision.Deny "This Session has no workspace.", Target.Nothing
-            | Ok subject when hostScopeDisabled config subject.target ->
-                return Decision.Deny hostScopeDisabledReason, subject.target
+                 } when current.settings.workspace = Workspace.None -> return deny "This Session has no workspace."
+            | Ok subject when hostScopeDisabled config subject.target -> return deny hostScopeDisabledReason
             | Ok subject ->
+
+                let rules = lazy (config.rules ())
 
                 let! decision =
                     task {
@@ -534,7 +545,7 @@ module internal HostTools =
                                         Permissions.decide
                                             current.settings.mode
                                             current.settings.escalation
-                                            (config.rules ())
+                                            rules.Value
                                             scope
                                             subject,
                                         scope.extraDirs
@@ -603,7 +614,14 @@ module internal HostTools =
                         | Error reason, _ -> return Decision.Deny reason
                     }
 
-                return decision, subject.target
+                match call.name, subject.target, decision with
+                | _ when nonInteractive && (decision = Decision.Ask || call.name = BuiltInTool.AskUser) ->
+                    return deny $"Non-interactive turns cannot prompt for {call.name}."
+                | BuiltInTool.ApplyPatch, Target.Path path, (Decision.Ask | Decision.Allow) ->
+                    match config.editRevision path with
+                    | Error reason -> return deny reason
+                    | Ok revision -> return decision, ReviewedTarget.Edit(path, revision, current.settings, rules.Value)
+                | _ -> return decision, ReviewedTarget.Other subject.target
         }
 
     /// Waits for completion, the inline deadline, or an interrupt, then answers the call exactly once.
