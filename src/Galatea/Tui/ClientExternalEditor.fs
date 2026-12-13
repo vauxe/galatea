@@ -39,7 +39,7 @@ module internal ClientExternalEditor =
 
     let private executableAvailable (name: string) =
         if name.Contains(Path.DirectorySeparatorChar) then
-            App.Common.HostFilePath.linuxExecutable name
+            HostFilePath.linuxExecutable name
         else
             let path =
                 Environment.GetEnvironmentVariable "PATH"
@@ -47,7 +47,7 @@ module internal ClientExternalEditor =
                 |> Option.defaultValue ""
 
             path.Split Path.PathSeparator
-            |> Array.exists (fun directory -> App.Common.HostFilePath.linuxExecutable (Path.Combine(directory, name)))
+            |> Array.exists (fun directory -> HostFilePath.linuxExecutable (Path.Combine(directory, name)))
 
     let canLaunch (editor: string) =
         if bareCommand editor then
@@ -64,7 +64,7 @@ module internal ClientExternalEditor =
                 && first[0] <> "command"
                 && editor.IndexOfAny([| '!'; '|'; '&'; ';'; '<'; '>'; '('; ')'; '\r'; '\n' |]) = -1
 
-            App.Common.HostFilePath.linuxExecutable "/bin/sh"
+            HostFilePath.linuxExecutable "/bin/sh"
             && (not simple || executableAvailable first[0])
 
     let available () = configuredEditor () |> canLaunch

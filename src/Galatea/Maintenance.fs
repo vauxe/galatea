@@ -5,10 +5,12 @@ open System.IO
 open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Threading
+open System.Threading.Tasks
 open Galatea.Cli
 open Galatea.Engine
+open Galatea.ResultWorkflow
 
-let private uid () = App.Common.HostFilePath.geteuid ()
+let private uid () = HostFilePath.geteuid ()
 
 let private owned path mode =
     UnixFileStatus.pathStatus path
@@ -81,6 +83,107 @@ let auth home action file ct =
         | Error message -> return fail message
     }
 
+let setupWith
+    (home: string)
+    (ask: string -> string -> CancellationToken -> Task<string>)
+    (ct: CancellationToken)
+    : Task<Result<string, string>> =
+    let save (source: ProviderConfig) model mode =
+        result {
+            let! autonomy = parseAutonomy mode |> ofOption "Unknown autonomy."
+            let! defaults = Config.parseConfig "{}"B
+
+            let binding =
+                {
+                    name = model
+                    provider = source.name
+                    model = model
+                }
+
+            let config =
+                { defaults with
+                    providers = [ source ]
+                    models = [ binding ]
+                    defaultModel = Some model
+                    autonomy = autonomy
+                }
+
+            let bytes = Config.serializeConfig config
+            do! check (bytes.Length <= 1048576) "Configuration exceeds 1 MiB."
+            let! parsed = Config.parseConfig bytes
+            do! check (parsed = config) "Configuration did not round-trip."
+            Config.saveConfigAtomic home config
+
+            return
+                match source.apiKeyEnv with
+                | Some name -> $"Set {name} to start."
+                | None when source.kind = ProviderKind.ChatGpt -> "Run galatea auth login to start."
+                | None -> "Run galatea to start."
+        }
+
+    task {
+        let! provider =
+            ask "Provider (openai, anthropic, gemini, chatgpt, openai-compat)" "openai" ct
+
+        let configure kind defaultModel defaultKey baseUrl =
+            task {
+                let! model = ask "Model ID" defaultModel ct
+
+                if String.IsNullOrWhiteSpace model then
+                    return Error "Expected a model ID."
+                else
+                    let! key =
+                        if kind = ProviderKind.ChatGpt then
+                            Task.FromResult ""
+                        else
+                            ask "API key environment variable name (leave the secret in your environment)" defaultKey ct
+
+                    let blank = String.IsNullOrWhiteSpace key
+
+                    let valid =
+                        if blank then
+                            kind = ProviderKind.ChatGpt || kind = ProviderKind.OpenAICompat
+                        else
+                            String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_') key
+
+                    if not valid then
+                        return Error "Expected an environment variable name."
+                    else
+                        let! mode = ask "Autonomy (auto, ask, full)" "auto" ct
+
+                        let source =
+                            {
+                                name = provider
+                                kind = kind
+                                baseUrl = baseUrl
+                                apiKeyEnv = if blank then None else Some key
+                                apiKey = None
+                                keyFile = None
+                                authFile = None
+                            }
+
+                        return save source model mode
+            }
+
+        match provider with
+        | "openai" -> return! configure ProviderKind.OpenAI "gpt-5" "OPENAI_API_KEY" None
+        | "anthropic" -> return! configure ProviderKind.Anthropic "claude-sonnet-4-5" "ANTHROPIC_API_KEY" None
+        | "gemini" -> return! configure ProviderKind.Gemini "gemini-2.5-pro" "GEMINI_API_KEY" None
+        | "chatgpt" -> return! configure ProviderKind.ChatGpt "gpt-5" "" None
+        | "openai-compat" ->
+            let! url = ask "Base URL" "http://127.0.0.1:11434/v1" ct
+
+            match Uri.TryCreate(url, UriKind.Absolute) with
+            | true, NonNull uri when
+                (uri.Scheme = "http" || uri.Scheme = "https")
+                && uri.Host <> ""
+                && uri.UserInfo = ""
+                ->
+                return! configure ProviderKind.OpenAICompat "llama3.2" "" (Some url)
+            | _ -> return Error "Expected an absolute HTTP or HTTPS base URL without embedded credentials."
+        | _ -> return Error "Unknown provider."
+    }
+
 let setup home (ct: CancellationToken) =
     task {
         Config.ensurePrivateDir home
@@ -96,13 +199,16 @@ let setup home (ct: CancellationToken) =
                     Console.WriteLine($"Using existing {path}")
                     return 0
         else
-            let ask (label: string) fallback =
+            let ask (label: string) fallback (ct: CancellationToken) =
                 task {
                     if Console.IsInputRedirected then
                         return fallback
                     else
                         Console.Error.Write($"{label} [{fallback}] ")
                         let! text = Console.In.ReadLineAsync ct
+
+                        if isNull text then
+                            raise (EndOfStreamException "Setup cancelled.")
 
                         return
                             if String.IsNullOrWhiteSpace text then
@@ -111,50 +217,12 @@ let setup home (ct: CancellationToken) =
                                 (nonNull text).Trim()
                 }
 
-            let! provider = ask "Provider (openai or chatgpt)" "openai"
-            let! model = ask "Model" "gpt-5"
-            let config = Config.parseConfig "{}"B |> Result.defaultWith invalidOp
-
-            let source =
-                {
-                    name = provider
-                    kind =
-                        match provider with
-                        | "openai" -> ProviderKind.OpenAI
-                        | "chatgpt" -> ProviderKind.ChatGpt
-                        | _ -> invalidArg "provider" "Unknown provider."
-                    apiKeyEnv = if provider = "openai" then Some "OPENAI_API_KEY" else None
-                    apiKey = None
-                    keyFile = None
-                    authFile = None
-                    baseUrl = None
-                }
-
-            Config.saveConfigAtomic
-                home
-                { config with
-                    providers = [ source ]
-                    models =
-                        [
-                            {
-                                name = model
-                                provider = provider
-                                model = model
-                            }
-                        ]
-                    defaultModel = Some model
-                }
-
-            Console.WriteLine($"Created {path}")
-
-            Console.WriteLine(
-                if provider = "openai" then
-                    "Set OPENAI_API_KEY to start."
-                else
-                    "Run galatea auth login to start."
-            )
-
-            return 0
+            match! setupWith home ask ct with
+            | Error why -> return fail why
+            | Ok next ->
+                Console.WriteLine($"Created {path}")
+                Console.WriteLine next
+                return 0
     }
 
 let private git cwd args ct =

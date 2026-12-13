@@ -1,4 +1,4 @@
-namespace Galatea.App.Common
+namespace Galatea
 
 open System
 open System.IO
@@ -46,4 +46,3 @@ module internal HostFilePath =
             | parent -> containsLink parent)
 
     let resolveRealPath = Galatea.HostPaths.resolveRealPath
-    let internal hasDatabase = Galatea.HostPaths.hasDatabase

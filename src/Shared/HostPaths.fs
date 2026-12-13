@@ -109,17 +109,3 @@ module internal HostPaths =
 
     // Missing components have no identity to prove a different spelling is safe to edit.
     let protects directory path = containsPath true directory path
-
-    let hasDatabase directory =
-        if File.Exists(Path.Combine(directory, "galatea.sqlite")) then
-            true
-        elif
-            [ "agent.sqlite"; "channels.sqlite" ]
-            |> List.exists (fun name -> File.Exists(Path.Combine(directory, name)))
-        then
-            raise (
-                InvalidDataException
-                    "Incompatible legacy store. Back up or migrate the old data directory, or use a fresh data directory."
-            )
-        else
-            false

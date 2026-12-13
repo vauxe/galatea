@@ -188,49 +188,12 @@ module internal SlashCommands =
             if UnixFileStatus.pathStatus (configPath env.home) |> Option.isSome then
                 return Error "config.json exists. Use /config to edit it."
             else
-                let ask label fallback = env.ask label fallback ct
-                let! provider = ask "Provider (openai, anthropic, gemini, chatgpt)" "openai"
-                let! model = ask "Model ID" "gpt-5"
+                let! result = Maintenance.setupWith env.home env.ask ct
 
-                let! key =
-                    if provider = "chatgpt" then
-                        Task.FromResult ""
-                    else
-                        ask
-                            "API key environment variable name (leave the secret in your environment)"
-                            (provider.ToUpperInvariant() + "_API_KEY")
-
-                let! mode = ask "Autonomy (auto, ask, full)" "auto"
-
-                if
-                    key <> ""
-                    && not (String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_') key)
-                then
-                    return Error "Expected an environment variable name."
-                else
-                    let text =
-                        StrictJson.write (fun w ->
-                            w.WriteStartArray "providers"
-                            w.WriteStartObject()
-                            w.WriteString("name", provider)
-                            w.WriteString("kind", provider)
-
-                            if key <> "" then
-                                w.WriteString("apiKeyEnv", key)
-
-                            w.WriteEndObject()
-                            w.WriteEndArray()
-                            w.WriteStartArray "models"
-                            w.WriteStartObject()
-                            w.WriteString("name", model)
-                            w.WriteString("model", model)
-                            w.WriteString("provider", provider)
-                            w.WriteEndObject()
-                            w.WriteEndArray()
-                            w.WriteString("defaultModel", model)
-                            w.WriteString("autonomy", mode))
-
-                    return saveConfig env.home text
+                return
+                    Result.map
+                        (fun next -> CommandEffect.Info $"Saved config.json. {next} Restart the engine to load it.")
+                        result
         }
 
     let private paste (client: EngineClient) (s: TuiState) cwd path ct =

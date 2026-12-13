@@ -164,7 +164,8 @@ let private enumerateMarkdown (repo: string) =
 
     let rec walk (directory: string) =
         for file in Directory.EnumerateFiles(directory, "*.md") do
-            results.Add(Path.GetRelativePath(repo, file).Replace('\\', '/'))
+            if directory <> repo || not (file.EndsWith(".zh-CN.md", StringComparison.Ordinal)) then
+                results.Add(Path.GetRelativePath(repo, file).Replace('\\', '/'))
 
         for sub in Directory.EnumerateDirectories directory do
             let name = Path.GetFileName sub

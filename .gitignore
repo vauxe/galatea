@@ -1,11 +1,8 @@
-# Credentials, local env, and generated SQLite stores
+# Credentials and local env
 .env
 .env.*
 !.env.example
 *.secrets.json
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
 
 # .NET build, test, and coverage output
 [Bb]in/

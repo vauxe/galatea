@@ -5,7 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Threading.Tasks
 open System.Runtime.InteropServices
-open Galatea.App.Common
+open Galatea
 
 [<NoEquality; NoComparison>]
 type Running =

@@ -133,6 +133,13 @@ let private duration (text: string) =
     else
         Error "Expected a positive duration, e.g. 500ms, 30s, 5m or 1h."
 
+let internal parseAutonomy (value: string) : Autonomy option =
+    match value with
+    | "ask" -> Some Autonomy.Ask
+    | "auto" -> Some Autonomy.Auto
+    | "full" -> Some Autonomy.Full
+    | _ -> None
+
 let private remoteUrl (url: string) =
     match Uri.TryCreate(url, UriKind.Absolute) with
     | true, NonNull u when
@@ -261,11 +268,7 @@ let parse (args: string array) : Result<Command, string> =
         result {
             let! autonomy =
                 get "--autonomy"
-                |> traverseOption (function
-                    | "ask" -> Ok Autonomy.Ask
-                    | "auto" -> Ok Autonomy.Auto
-                    | "full" -> Ok Autonomy.Full
-                    | _ -> Error "Expected --autonomy auto|full|ask.")
+                |> traverseOption (parseAutonomy >> ofOption "Expected --autonomy auto|full|ask.")
 
             let remote = has "--remote"
             let cwd = defaultArg (get "--cwd") "."
@@ -803,21 +806,11 @@ let private runConnected (client: EngineClient) format (request: HeadlessRequest
         if state.status <> SessionStatus.Idle then
             return Error "SessionBusy"
         else
-            let command =
-                if
-                    request.jsonSchema.IsSome
-                    || not request.fallbackModels.IsEmpty
-                    || request.maxTokens.IsSome
-                then
-                    SessionCommand.Print request
-                else
-                    SessionCommand.UserInput(request.prompt, request.media)
-
             // Wait for the admission decision even if the caller cancels in flight.
             // Only the client whose input was accepted may cancel the active turn.
             ct.ThrowIfCancellationRequested()
             use admission = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-            let! reply = client.sendCommand id command admission.Token
+            let! reply = client.sendCommand id (SessionCommand.Print request) admission.Token
 
             match reply with
             | CommandReply.Refused why -> return Error why

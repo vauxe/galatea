@@ -137,6 +137,20 @@ let private dispatch env client state line =
         return ok result
     }
 
+let private setupAnswers (env: LocalActions) (answers: string list) =
+    let remaining = Queue<string>(answers)
+
+    let ask _ fallback _ =
+        let value =
+            if remaining.Count = 0 then
+                fallback
+            else
+                remaining.Dequeue()
+
+        Task.FromResult value
+
+    { env with ask = ask }
+
 let private commands =
     testList
         "unit.commands"
@@ -635,10 +649,103 @@ let private commands =
                         (Some "OPENAI_API_KEY", Some "gpt-5", Autonomy.Auto)
                         "answers"
 
-                    Expect.equal (mode (tmp.Path "home/config.json")) 0o600 "private"
+                    Expect.equal (mode env.home, mode (tmp.Path "home/config.json")) (0o700, 0o600) "private"
                     let! again = SlashCommands.dispatch env client s "/setup" ct
-                    Expect.isError again "protected"
+                    Expect.equal again (Error "config.json exists. Use /config to edit it.") "protected"
+                    Expect.equal (Config.loadConfig env.home |> ok) config "unchanged"
                 }
+            for name, kind, model, key in
+                [
+                    "anthropic", ProviderKind.Anthropic, "claude-sonnet-4-5", Some "ANTHROPIC_API_KEY"
+                    "gemini", ProviderKind.Gemini, "gemini-2.5-pro", Some "GEMINI_API_KEY"
+                    "chatgpt", ProviderKind.ChatGpt, "gpt-5", None
+                    "openai-compat", ProviderKind.OpenAICompat, "llama3.2", None
+                ] do
+                testCaseTask $"setup uses {name} defaults"
+                <| fun () ->
+                    task {
+                        use tmp = new TempDir()
+                        let env, client, s, _, _ = fake tmp
+                        let! effect = dispatch (setupAnswers env [ name ]) client s "/setup"
+                        let config = Config.loadConfig env.home |> ok
+                        let source = List.exactlyOne config.providers
+                        let binding = List.exactlyOne config.models
+                        Expect.equal (source.name, source.kind, source.apiKeyEnv) (name, kind, key) "provider"
+
+                        Expect.equal
+                            (binding.provider, binding.model, config.defaultModel)
+                            (name, model, Some model)
+                            "model"
+
+                        let url =
+                            if kind = ProviderKind.OpenAICompat then
+                                Some "http://127.0.0.1:11434/v1"
+                            else
+                                None
+
+                        Expect.equal source.baseUrl url "base URL"
+
+                        if kind = ProviderKind.ChatGpt then
+                            Expect.equal
+                                effect
+                                (CommandEffect.Info
+                                    "Saved config.json. Run galatea auth login to start. Restart the engine to load it.")
+                                "login"
+                    }
+            testCaseTask "setup skips the ChatGPT key prompt"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, _, _ = fake tmp
+                    let chat = setupAnswers env [ "chatgpt"; "custom"; "ask" ]
+                    let! _ = dispatch chat client s "/setup"
+                    let config = Config.loadConfig chat.home |> ok
+                    Expect.equal (config.providers.Head.apiKeyEnv, config.autonomy) (None, Autonomy.Ask) "no key prompt"
+                }
+            testCaseTask "setup accepts a named key for a compatible endpoint"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, _, _ = fake tmp
+                    let url = "https://models.example/v1"
+
+                    let custom =
+                        setupAnswers env [ "openai-compat"; url; "custom"; "LOCAL_KEY_2"; "full" ]
+
+                    let! effect = dispatch custom client s "/setup"
+                    let config = Config.loadConfig custom.home |> ok
+                    let source = List.exactlyOne config.providers
+                    Expect.equal (source.baseUrl, source.apiKeyEnv) (Some url, Some "LOCAL_KEY_2") "endpoint"
+                    Expect.equal (config.defaultModel, config.autonomy) (Some "custom", Autonomy.Full) "overrides"
+
+                    Expect.equal
+                        effect
+                        (CommandEffect.Info
+                            "Saved config.json. Set LOCAL_KEY_2 to start. Restart the engine to load it.")
+                        "next step"
+                }
+            for reason, answers in
+                [
+                    "unknown provider", [ "unknown" ]
+                    "empty model", [ "openai"; "  " ]
+                    "unknown autonomy", [ "chatgpt"; "model"; "unknown" ]
+                    "missing key", [ "anthropic"; "model"; "" ]
+                    "invalid key", [ "gemini"; "model"; "NOT-A-KEY" ]
+                    "non-ASCII key", [ "openai-compat"; "http://localhost"; "model"; "KÉY" ]
+                    "relative base URL", [ "openai-compat"; "/v1" ]
+                    "hostless base URL", [ "openai-compat"; "http:///v1" ]
+                    "credentialed base URL", [ "openai-compat"; "http://user:pass@localhost/v1" ]
+                    "non-HTTP base URL", [ "openai-compat"; "file:///tmp" ]
+                ] do
+                testCaseTask $"setup rejects {reason} without writing config"
+                <| fun () ->
+                    task {
+                        use tmp = new TempDir()
+                        let env, client, s, _, _ = fake tmp
+                        let! result = SlashCommands.dispatch (setupAnswers env answers) client s "/setup" ct
+                        Expect.isError result reason
+                        Expect.isFalse (File.Exists(tmp.Path "home/config.json")) "no partial config"
+                    }
             test "preferences round-trip, built-in and confined VS Code themes, no-follow" {
                 use tmp = new TempDir()
 

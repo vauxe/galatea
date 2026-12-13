@@ -543,6 +543,66 @@ let private printTests =
                     let! text = retry
                     Expect.equal text "retried" "immediate retry admitted"
                 }
+            testCaseTask "connected print sends max-time and the server settles even without a client cancel"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let server, config = provider tmp
+                    use _listener = server
+                    use engine = new SessionEngine(tmp.Root, config)
+                    use! _host = Host.StartAsync(tmp.Root, engine)
+                    let client = Client.connectUnix tmp.Root
+                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    let ct = timeout.Token
+
+                    let! session =
+                        client.createSession
+                            { ServerTests.create tmp.Root with
+                                model = None
+                            }
+                            ct
+
+                    let id = session.meta.id
+                    let mutable submitted = None
+
+                    let connected =
+                        { client with
+                            sendCommand =
+                                fun session command token ->
+                                    // Only the server's own deadline can stop the pending provider call.
+                                    if command.IsCancel then
+                                        Task.FromResult(CommandReply.Refused "Cancel not delivered.")
+                                    else
+                                        submitted <- Some command
+                                        client.sendCommand session command token
+                        }
+
+                    match parse [| "-p"; "--session"; id; "--max-time"; "1s"; "question" |] |> ok with
+                    | Print(_, options) ->
+                        let work = Cli.print options connected None ct
+                        let! req = accept server
+                        let! _ = readBody req
+                        let! steer = client.sendCommand id (SessionCommand.Steer "more") ct
+                        Expect.isTrue steer.IsRefused "headless turns reject guidance"
+                        let! code = work.WaitAsync(ct)
+                        Expect.equal code 4 "max-time expired"
+                        let! state = client.getHistory id 0L ct
+                        Expect.equal state.status SessionStatus.Idle "settled before exit"
+
+                        let expected =
+                            {
+                                sessionId = id
+                                prompt = "question"
+                                media = []
+                                maxTime = Some(TimeSpan.FromSeconds 1.)
+                                jsonSchema = None
+                                maxTokens = None
+                                fallbackModels = []
+                            }
+
+                        Expect.equal submitted (Some(SessionCommand.Print expected)) "server deadline"
+                    | _ -> failtest "expected print"
+                }
             testCaseTask "connected cancellation settles even when the cancel reply is lost"
             <| fun () ->
                 task {
@@ -560,12 +620,16 @@ let private printTests =
                             CancellationToken.None
 
                     let id = s.meta.id
+                    let mutable printed = false
 
                     let lostReply =
                         { client with
                             sendCommand =
                                 fun session command ct ->
                                     task {
+                                        if command.IsPrint then
+                                            printed <- true
+
                                         let! reply = client.sendCommand session command ct
 
                                         if command.IsCancel then
@@ -583,6 +647,7 @@ let private printTests =
                         let! _ = readBody req
                         cancel.Cancel()
                         let! code = work.WaitAsync(TimeSpan.FromSeconds 7.)
+                        Expect.isTrue printed "plain -p uses a headless turn"
                         Expect.equal code 4 "cancellation retained"
                         let! state = client.getHistory id 0L CancellationToken.None
                         Expect.equal state.status SessionStatus.Idle "settled before exit"
@@ -838,12 +903,14 @@ let private administration =
                 task {
                     use tmp = new TempDir()
                     let home = tmp.Path "home"
-                    let! _ = run home 0 [ "setup" ]
+                    let! created = run home 0 [ "setup" ]
+                    Expect.stringContains created "Set OPENAI_API_KEY to start." "redirected input used defaults"
                     Expect.equal (mode home, mode (Path.Combine(home, "config.json"))) (0o700, 0o600) "owner only"
                     let! auth = run home 0 [ "auth"; "status" ]
                     Expect.equal auth "Signed out" "empty auth store"
                     let original = Config.loadConfig home |> ok
-                    let! _ = run home 0 [ "setup" ]
+                    let! reused = run home 0 [ "setup" ]
+                    Expect.equal reused $"Using existing {home}/config.json" "existing config acknowledged"
                     Expect.equal (Config.loadConfig home |> ok) original "existing config retained"
                     Config.ensurePrivateDir (tmp.Path "home/sessions/.staging-abandoned")
                     Config.ensurePrivateDir (tmp.Path "home/sessions/.staging-active")

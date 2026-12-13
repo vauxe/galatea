@@ -84,8 +84,6 @@ jobs:
           cache: true
           cache-dependency-path: |
             **/packages.lock.json
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       # Unit tests already run in the matrix. Full covers integration and e2e.
       - name: Build and run full suites and single-worker terminal lifecycle tests
         run: dotnet run --project tools/Build -- --target full terminal-lifecycle
@@ -115,7 +113,7 @@ jobs:
       - name: Reproduce glyph assets
         run: |
           dotnet run --project tools/Build -- --target avatar-glyphs
-          git diff --exit-code -- src/Galatea.App/Avatar/Assets/shaders/glyphs.bin
+          git diff --exit-code -- src/Galatea/Avatar/Assets/shaders/glyphs.bin
       - name: Build pinned native renderer
         run: dotnet run --project tools/Build -- --target avatar-abi
 
@@ -133,7 +131,7 @@ jobs:
           cache: true
           cache-dependency-path: '**/packages*.lock.json'
       - name: Install native link and headless graphics dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev bubblewrap mesa-vulkan-drivers sqlite3 time
+        run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev mesa-vulkan-drivers
       - name: Publish and exercise the isolated executable
         shell: bash
         run: |

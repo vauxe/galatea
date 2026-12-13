@@ -90,7 +90,7 @@ let private targets =
             Name = "audit"
             Description = "Check solution and build project packages for vulnerabilities"
             Dependencies = [ "restore" ]
-            // The v2 solution no longer references the build runner via a test project.
+            // The solution no longer references the build runner via a test project.
             Action = fun () -> restore "tools/Build/Build.fsproj" true
         }
         {

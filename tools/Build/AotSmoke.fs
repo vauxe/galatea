@@ -4,10 +4,26 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Net
+open System.Security.Cryptography
 open System.Text
 open System.Threading
 open System.Threading.Tasks
 open AotProcess
+open Galatea
+
+let private socketPath home =
+    let realHome =
+        HostPaths.resolveRealPath home |> Result.defaultWith (IOException >> raise)
+
+    let direct = Path.Combine(realHome, "server.sock")
+
+    if Encoding.UTF8.GetByteCount direct <= 100 then
+        direct
+    else
+        // The isolated daemon has no XDG_RUNTIME_DIR.
+        let digest = SHA256.HashData(Encoding.UTF8.GetBytes realHome)
+        let name = $"galatea-{HostFilePath.geteuid ()}-{Convert.ToHexString(digest, 0, 6)}"
+        Path.Combine("/tmp", name, "server.sock")
 
 let private respond (listener: HttpListener) (prompt: string) (ct: CancellationToken) =
     task {
@@ -81,6 +97,8 @@ let run (token: CancellationToken) binary root =
             require (Guid.TryParseExact(id, "N") |> fst) $"Unexpected background session ID: {id}"
             let! status = cli [ "server"; "status" ]
             require (status.Contains "draining=False") status
+            let socket = socketPath home
+            require (UnixFileStatus.pathStatus socket |> Option.isSome) $"Missing daemon socket at {socket}."
 
             let timer = Stopwatch.StartNew()
             let mutable idle = false
@@ -99,7 +117,7 @@ let run (token: CancellationToken) binary root =
             let! clean = cli [ "clean" ]
             require (clean.Contains "Removed 0") clean
             let! _ = cli [ "server"; "stop"; "--if-idle" ]
-            require (not (File.Exists(Path.Combine(home, "server.sock")))) "Daemon left its socket behind."
+            require (UnixFileStatus.pathStatus socket |> Option.isNone) $"Daemon left its socket at {socket}."
 
             printfn
                 "NativeAOT smoke passed for doctor, print, background, status, agents, logs, clean and idle shutdown."
