@@ -112,6 +112,7 @@ let private snapshot stream =
         | ServerEvent.ApprovalResolved _
         | ServerEvent.StatusChanged _
         | ServerEvent.Completed _
+        | ServerEvent.BoardPosted _
         | ServerEvent.Error _ -> return failtest "Expected snapshot first."
     }
 
@@ -417,6 +418,70 @@ let private sessions =
     testList
         "e2e.server"
         [
+            hosted "board command and incremental entries over authenticated loopback HTTP and SSE" true
+            <| fun tmp _ host _ ->
+                task {
+                    let baseUri = Uri $"http://{host.TcpEndpoint.Value}"
+                    let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
+                    let client = Client.connectRemote baseUri token
+                    let! session = client.createSession (create (tmp.Dir "repo")) ct
+                    let id = session.meta.id
+                    use timeout = new CancellationTokenSource(limit)
+                    use stream = (client.subscribe id 0L timeout.Token).GetAsyncEnumerator()
+                    let! initial = snapshot stream
+                    let! first = client.sendCommand id (SessionCommand.BoardPost([ "all" ], "α\nβ")) ct
+
+                    let posted result =
+                        match result with
+                        | CommandReply.BoardPosted(entry, [], []) -> entry
+                        | CommandReply.BoardPosted _
+                        | CommandReply.Accepted
+                        | CommandReply.Answer _
+                        | CommandReply.Forked _
+                        | CommandReply.Refused _ -> failtestf "expected idle receipt, got %O" result
+
+                    let entry = posted first
+
+                    Expect.equal
+                        (entry.seq, entry.author, entry.mentions, entry.text)
+                        (1L, "user", [ "all" ], "α\nβ")
+                        "receipt"
+
+                    let! live = read stream
+                    Expect.equal live (ServerEvent.BoardPosted entry) "first SSE event"
+                    use http = new HttpClient(BaseAddress = baseUri)
+                    let url = $"/v1/sessions/{id}"
+                    use! denied = http.GetAsync(url + "/board")
+                    Expect.equal denied.StatusCode HttpStatusCode.Unauthorized "bearer required"
+                    http.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", token)
+
+                    use body =
+                        new StringContent("""{"kind":"board_post","text":"two","author":"root","mentions":[]}""")
+
+                    use! response = http.PostAsync(url + "/command", body)
+                    let! data = response.Content.ReadAsByteArrayAsync()
+                    let second = Api.decode Api.reply data |> posted
+                    Expect.equal (second.seq, second.author) (2L, "user") "client cannot assign author"
+                    let! next = read stream
+                    Expect.equal next (ServerEvent.BoardPosted second) "no status event between posts"
+                    let! page = client.getBoard id 1L ct
+                    Expect.equal page [ second ] "strict cursor"
+                    let! raw = http.GetStringAsync(url + "/board?afterSeq=0")
+                    Expect.stringStarts raw """{"entries":[""" "standard envelope"
+                    Expect.equal (Api.decode Api.board (bytes raw)) [ entry; second ] "all posts"
+
+                    for bad in [ "[]"; "{}"; """{"entries":{}}"""; """{"entries":[42]}""" ] do
+                        Expect.throwsT<Text.Json.JsonException>
+                            (fun () -> Api.decode Api.board (bytes bad) |> ignore)
+                            bad
+
+                    let! h = client.getHistory id 0L ct
+                    Expect.equal h initial "idle and no transcript entries"
+                    do! client.deleteSession id ct
+                    use! missing = http.GetAsync(url + "/board")
+                    Expect.equal missing.StatusCode HttpStatusCode.NotFound "deleted"
+                    Expect.isFalse (File.Exists(tmp.Path $"home/sessions/{id}/board.jsonl")) "tree cleanup"
+                }
             hosted "media route accepts a valid 1.5 MiB GIF above the JSON body limit" false
             <| fun tmp _ _ client ->
                 task {
@@ -498,6 +563,7 @@ let private sessions =
                         do! client.deleteSession f.meta.id ct
                     | CommandReply.Accepted
                     | CommandReply.Refused _
+                    | CommandReply.BoardPosted _
                     | CommandReply.Answer _ -> failtest "fork failed"
 
                     let! killed = client.sendCommand id (SessionCommand.KillProc "unknown") ct

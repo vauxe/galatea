@@ -17,6 +17,9 @@ type Bindings =
         depth: int
         review: ReviewContext
         rootEntries: unit -> Entry list
+        readBoard: int64 -> BoardEntry list
+        boardPeers: unit -> string list
+        postBoard: string list -> string -> Result<BoardEntry * string list * string list, string>
         tracker: ModifiedTracker
         processes: ProcessTable
         agents: AgentTree
@@ -74,6 +77,8 @@ let private review (b: Bindings) action ct =
         let ctx = b.review
 
         match b.meta.autonomy with
+        | (Autonomy.Full | Autonomy.Auto | Autonomy.Ask) when SafetyReview.targetsBoard ctx action ->
+            return ReviewVerdict.Deny "Use the board tool. The journal is engine-owned.", []
         | Autonomy.Full -> return ReviewVerdict.Allow, []
         | Autonomy.Auto
         | Autonomy.Ask ->
@@ -419,6 +424,54 @@ let private shell b (action: ReviewAction) root =
         }
     | _ -> invalid "Unknown shell operation."
 
+let private board b action root =
+    let execute =
+        match getString "op" root with
+        | "peers" -> fun () -> reply (json (fun w -> strings w "peers" (b.boardPeers ())))
+        | "read" ->
+            let after = tryGetInt64 "after_seq" root |> Option.defaultValue 0L
+
+            if after < 0L then
+                invalid "Expected a nonnegative after_seq."
+
+            fun () ->
+                let entries = b.readBoard after
+                // Keep a complete JSON page and cursor even when large posts would trigger a tool spill.
+                let rec page count =
+                    let batch = List.truncate count entries
+                    let last = batch |> List.tryLast |> Option.map _.seq |> Option.defaultValue after
+
+                    let bytes =
+                        writeBytes (fun w ->
+                            objects w "entries" batch BoardEntry.write
+                            number w "last_seq" last
+                            flag w "truncated" (batch.Length < entries.Length))
+
+                    if bytes.Length > Spill.inlineLimit && batch.Length > 1 then
+                        page (batch.Length / 2)
+                    else
+                        reply (Encoding.UTF8.GetString bytes)
+
+                page 64
+        | "post" ->
+            let text = getString "text" root
+            let mentions = listOrEmpty "mentions" asString root
+
+            fun () ->
+                b.postBoard mentions text
+                |> Result.map (fun (entry, notified, offline) ->
+                    json (fun w ->
+                        number w "seq" entry.seq
+                        strings w "notified" notified
+                        strings w "offline" offline))
+                |> result
+        | _ -> invalid "Unknown board operation."
+
+    {
+        action = action
+        execute = fun _ _ -> doneWith (execute ())
+    }
+
 let private agent b (action: ReviewAction) root =
     let op = getString "op" root
     let action = { action with toolName = "agent." + op }
@@ -612,6 +665,7 @@ let private schema ops fields =
                 + "]}"
             | "edits" ->
                 """{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}"""
+            | "mentions"
             | "names" -> """{"type":"array","items":{"type":"string"}}"""
             | "readonly"
             | "worktree"
@@ -619,6 +673,7 @@ let private schema ops fields =
             | "background"
             | "eof"
             | "cleanup_worktree" -> """{"type":"boolean"}"""
+            | "after_seq"
             | "start_line"
             | "end_line"
             | "wait_ms"
@@ -725,6 +780,7 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
                     "exec send wait kill"
                     "cmd cwd wait_ms pty background notify_after_ms stall_timeout_ms proc_id input eof")
                 (shell b)
+        tool "board" Serial (schema "read post peers" "after_seq text mentions") (board b)
         if b.depth < Agents.maxDepth then
             tool
                 "agent"

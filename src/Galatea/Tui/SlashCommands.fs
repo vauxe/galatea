@@ -41,7 +41,8 @@ module internal SlashCommands =
             "Settings",
             "/plan [on|off] /compact [focus] /model [name] /autonomy [auto|full|ask] /add-dir [--ro] path /config /setup"
             "Inspect", "/status /context /note /memory /diff /search query /procs [kill id]"
-            "Agents", "/agents [steer name message | kill name | stop id]"
+            "Agents", "/agents steer <name|all> <message> | kill name | stop id"
+            "Board", "/board [@all|@name ...] [text]"
             "Schedules",
             "/schedules [list | add --id id --once time prompt | add --id id --cron \"expr\" prompt | remove id | run id]"
             "Compose", "/btw question /review [focus] /editor /copy /paste [image] /<skill-name> [args]"
@@ -73,6 +74,23 @@ module internal SlashCommands =
             text, ""
         else
             text[.. i - 1], text[i + 1 ..].TrimStart()
+
+    let private boardPost (args: string) =
+        let names = ResizeArray<string>()
+        let mutable i = 0
+
+        while i < args.Length && args[i] = '@' do
+            let start = i + 1
+
+            while i < args.Length && not (Char.IsWhiteSpace args[i]) do
+                i <- i + 1
+
+            names.Add(args.Substring(start, i - start))
+
+            while i < args.Length && Char.IsWhiteSpace args[i] do
+                i <- i + 1
+
+        SessionCommand.BoardPost(List.ofSeq names, args.Substring i)
 
     let private parse (line: string) = split (line.Trim())
 
@@ -294,6 +312,7 @@ module internal SlashCommands =
                         + (match reply with
                            | CommandReply.Accepted -> " · shared"
                            | CommandReply.Refused e -> " · " + e
+                           | CommandReply.BoardPosted _
                            | CommandReply.Answer _
                            | CommandReply.Forked _ -> " · unexpected reply")
 
@@ -476,6 +495,20 @@ module internal SlashCommands =
                 | CommandReply.Accepted -> return Ok CommandEffect.Sent
                 | CommandReply.Refused e -> return Error e
                 | CommandReply.Forked summary -> return! switch summary
+                | CommandReply.BoardPosted(entry, notified, offline) ->
+                    let recipients =
+                        if notified.IsEmpty then
+                            "none"
+                        else
+                            String.concat ", " notified
+
+                    let missed =
+                        if offline.IsEmpty then
+                            ""
+                        else
+                            " · offline " + String.concat ", " offline
+
+                    return info $"Board #{entry.seq} · notified {recipients}{missed}"
                 | CommandReply.Answer answer ->
                     return Ok(CommandEffect.Panel(AssistantMessage, "Aside · " + args, answer))
             }
@@ -577,6 +610,19 @@ module internal SlashCommands =
             | ("/memory" | "/diff"), _ when env.remote ->
                 return Error $"{verb} is local-only and unavailable with --remote."
             | "/memory", "" -> return info (memory env.home m.cwd)
+            | "/board", "" ->
+                let! posts = client.getBoard m.id 0L ct
+
+                let body =
+                    match posts with
+                    | [] -> "No board posts."
+                    | entries ->
+                        entries
+                        |> List.map (fun e -> Cli.boardTitle e + "\n" + e.text)
+                        |> String.concat "\n\n"
+
+                return Ok(CommandEffect.Panel(TranscriptKind.Notice, "Board", body))
+            | "/board", _ -> return! run (boardPost args)
             | "/agents", _ ->
                 let op, tail = split args
                 let name, message = split tail
@@ -601,6 +647,8 @@ module internal SlashCommands =
                     match resolve tail roots with
                     | Ok root -> return! send root.meta.id SessionCommand.Cancel
                     | Error e -> return Error e
+                | "steer" when name = "all" && message <> "" ->
+                    return! run (SessionCommand.BoardPost([ "all" ], message))
                 | "steer"
                 | "kill" when (op = "steer") = (message <> "") ->
                     match List.filter (fun (c: ActiveChildSummary) -> c.name = name) h.activeChildren with
@@ -613,7 +661,7 @@ module internal SlashCommands =
                                  else
                                      SessionCommand.Steer message)
                     | _ -> return Error "Expected one active child with that name."
-                | _ -> return Error "Use /agents [steer name message | kill name | stop id]."
+                | _ -> return Error "Use /agents [steer <name|all> <message> | kill name | stop id]."
             | "/schedules", _ ->
                 match schedule env.remote s args with
                 | Error e -> return Error e

@@ -35,12 +35,23 @@ open System.Text.RegularExpressions
 open System.Threading.Channels
 open Galatea
 
+[<RequireQualifiedAccess>]
+type internal ChildCommand =
+    | Cancel
+    | Steer of string
+    | Board of string
+
 module Agents =
+    // Leave room for a full turn of board notifications even if ordinary steering is saturated.
+    let internal steerLimit = 64
     let maxDepth = 2
 
-    let internal valid (name: string) =
+    let private validSlug (name: string) =
         not (String.IsNullOrEmpty name)
         && Regex.IsMatch(name, @"\A[a-z0-9][a-z0-9_-]{0,31}\z", RegexOptions.NonBacktracking)
+
+    let internal valid name =
+        validSlug name && name <> "all" && name <> "root" && name <> "user"
 
     let internal directory cwd path =
         HostPaths.fullPathFrom cwd path
@@ -104,7 +115,7 @@ module Agents =
         task {
             match HostPaths.resolveRealPath home with
             | Error reason -> return Error reason
-            | Ok _ when not (valid slugName) -> return Error "Invalid agent name."
+            | Ok _ when not (validSlug slugName) -> return Error "Invalid agent name."
             | Ok home ->
                 let! resolved =
                     git
@@ -301,10 +312,27 @@ type private ChildControl =
         mutable closed: bool
     }
 
+    member child.TrySteer text =
+        child.steer.Reader.Count < Agents.steerLimit && child.steer.Writer.TryWrite text
+
     // Called under gate. A completed channel may still hold an entire unread buffer.
     member child.Close() =
         child.closed <- true
-        child.steer.Writer.TryComplete()
+        child.steer.Writer.TryComplete() |> ignore
+
+    // Bind to this run and serialize delivery with the final peek and close.
+    member child.Push command =
+        Sync.withLock child.gate (fun () ->
+            if child.closed || child.cts.IsCancellationRequested then
+                false
+            else
+                match command with
+                | ChildCommand.Board message -> child.steer.Writer.TryWrite message
+                | ChildCommand.Steer text -> child.TrySteer("[from user]: " + text)
+                | ChildCommand.Cancel ->
+                    child.Close()
+                    Sync.observeFault (child.cts.CancelAsync())
+                    true)
 
 [<NoEquality; NoComparison>]
 type private ChildRun =
@@ -317,6 +345,7 @@ type private ChildRun =
 
 [<Sealed; NoEquality; NoComparison>]
 type AgentTree
+    internal
     (
         home: string,
         hostEnv,
@@ -324,13 +353,19 @@ type AgentTree
         depth: int,
         catalog: CatalogEntry list,
         run: SessionMeta -> (unit -> string list) -> CancellationToken -> Task<Outcome>,
+        register: SessionMeta -> (ChildCommand -> bool) -> unit,
+        unregister: string -> unit,
         ct: CancellationToken
     ) =
     let knownChildren =
         Journal.listSessions home false
         |> Result.defaultWith (IOException >> raise)
         |> List.choose (fun m ->
-            if m.parentId = Some parent.id && m.role = SessionRole.Child then
+            if
+                m.parentId = Some parent.id
+                && m.role = SessionRole.Child
+                && Option.exists Agents.valid m.childName
+            then
                 m.childName |> Option.map (fun name -> name, (m.id, m.worktree))
             else
                 None)
@@ -353,7 +388,7 @@ type AgentTree
         }
 
     let launch name (meta: SessionMeta) message =
-        let steer = Channel.CreateBounded<string>(64)
+        let steer = Channel.CreateBounded<string>(Agents.steerLimit + Journal.maxBoardPosts)
         let cts = CancellationTokenSource.CreateLinkedTokenSource ct
 
         let child =
@@ -377,10 +412,10 @@ type AgentTree
 
         let work =
             task {
-                do! Task.Yield()
-
                 try
                     try
+                        register meta child.Push
+                        do! Task.Yield()
                         let mutable result = Outcome.Cancelled
                         let mutable again = true
 
@@ -397,10 +432,14 @@ type AgentTree
 
                             again <-
                                 Sync.withLock child.gate (fun () ->
-                                    if not cts.IsCancellationRequested && (steer.Reader.TryPeek() |> fst) then
+                                    if
+                                        response.IsFinished
+                                        && not cts.IsCancellationRequested
+                                        && (steer.Reader.TryPeek() |> fst)
+                                    then
                                         true
                                     else
-                                        child.Close() |> ignore
+                                        child.Close()
                                         false)
 
                         return result
@@ -410,8 +449,10 @@ type AgentTree
                     | ex -> return Outcome.Failed ex.Message
                 finally
                     Sync.withLock child.gate (fun () ->
-                        child.Close() |> ignore
+                        child.Close()
                         cts.Dispose())
+
+                    unregister meta.id
             }
 
         activeRuns[name] <-
@@ -422,12 +463,8 @@ type AgentTree
                 observed = false
             }
 
-    let cancelLocked (child: ChildControl) =
-        if child.Close() then
-            child.cts.Cancel()
-
-    let cancel (child: ChildControl) =
-        Sync.withLock child.gate (fun () -> cancelLocked child)
+    new(home, hostEnv, parent, depth, catalog, run, ct) =
+        new AgentTree(home, hostEnv, parent, depth, catalog, run, (fun _ _ -> ()), ignore, ct)
 
     member _.Spawn(req: SpawnRequest) =
         serialize (fun () ->
@@ -515,7 +552,7 @@ type AgentTree
                     let child = run.control
 
                     Sync.withLock child.gate (fun () ->
-                        delivered <- child.steer.Writer.TryWrite text
+                        delivered <- child.TrySteer text
                         full <- not delivered && not child.closed)
 
                     if not delivered && not full then
@@ -622,7 +659,7 @@ type AgentTree
             task {
                 match activeRuns.TryGetValue name with
                 | true, child ->
-                    cancel child.control
+                    child.control.Push ChildCommand.Cancel |> ignore
                     let! _ = child.task
                     ()
                 | _ -> ()
@@ -632,22 +669,6 @@ type AgentTree
                 | true, (_, None) -> return Ok()
                 | _ -> return Error "Unknown child."
             })
-
-    member internal _.TryControl(name, sessionId, guidance) =
-        match activeRuns.TryGetValue name with
-        | true, run when run.sessionId = sessionId ->
-            let child = run.control
-
-            Sync.withLock child.gate (fun () ->
-                if child.closed then
-                    false
-                else
-                    match guidance with
-                    | Some text -> child.steer.Writer.TryWrite("[from user]: " + text)
-                    | None ->
-                        cancelLocked child
-                        true)
-        | _ -> false
 
     member _.Active() =
         [
@@ -662,7 +683,7 @@ type AgentTree
                 closed <- true
 
                 for child in activeRuns.Values do
-                    cancel child.control
+                    child.control.Push ChildCommand.Cancel |> ignore
 
                 let! _ = activeRuns.Values |> Seq.map _.task |> Task.WhenAll
                 activeRuns.Clear()

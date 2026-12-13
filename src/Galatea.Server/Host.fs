@@ -232,6 +232,9 @@ module private Http =
                 ctx.Response.StatusCode <- 204
             })
 
+        get "sessions/{id}/board" (fun ctx ->
+            respond ctx Api.writeBoard (engine.GetBoard(id ctx, after ctx, ctx.RequestAborted)))
+
         get "sessions/{id}/history" (fun ctx ->
             respond ctx Api.writeHistory (engine.GetHistory(id ctx, after ctx, ctx.RequestAborted)))
 

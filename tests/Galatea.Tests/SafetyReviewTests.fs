@@ -182,6 +182,65 @@ let private integration =
     testList
         "integration.safety"
         [
+            test "board paths use the same argument and shell.send decomposition in full autonomy" {
+                use dir = new TempDir()
+                use gate = new SemaphoreSlim(1, 1)
+
+                let cfg =
+                    { config "http://localhost" with
+                        autonomy = Autonomy.Full
+                    }
+
+                use dispatcher = new ProviderDispatcher(dir.Root, cfg)
+                let ctx = context dir cfg dispatcher gate
+                let act = action ctx.workspaceRoot
+                let path = "$GALATEA_HOME/sessions/one/board.jsonl"
+
+                let blocked cmd =
+                    targetsBoard ctx { act with command = Some cmd }
+
+                for cmd in
+                    [
+                        $"dd of={path}"
+                        $"rm {path}*?"
+                        $"F={path}; echo fake >> \"$F\""
+                        $"cmd -f{path}"
+                        $"cmd arg:@{path},arg"
+                        "cat ~other/board.jsonl"
+                        String.replicate 1100 "x " + path
+                    ] do
+                    Expect.isTrue (blocked cmd) cmd
+
+                for cmd in
+                    [
+                        "cat ./board.jsonl"
+                        "cat ~other/unrelated ./board.jsonl"
+                        String.replicate 1100 "x " + "./board.jsonl"
+                    ] do
+                    Expect.isFalse (blocked cmd) cmd
+
+                for launch, recent, input in
+                    [
+                        $"tee {path}", "", "data"
+                        "sh", "dd of=$GALATEA_HOME/sessions/one/bo", "ard.jsonl"
+                    ] do
+                    let context =
+                        {
+                            launchCommand = launch
+                            recentStdin = recent
+                            recentOutput = ""
+                        }
+
+                    let send =
+                        { act with
+                            toolName = "shell.send"
+                            command = Some input
+                            shellSendContext = Some context
+                        }
+
+                    Expect.isTrue (targetsBoard ctx send) "process context"
+            }
+
             testCaseTask "canonical static escalation precedes shell and workspace shortcuts"
             <| fun () ->
                 task {

@@ -405,6 +405,11 @@ module internal Api =
                 |> Map.ofList
         }
 
+    let writeBoard w entries =
+        objects w "entries" entries BoardEntry.write
+
+    let board e = getList "entries" BoardEntry.read e
+
     let writeCommand w command =
         let value k name s =
             tag w k
@@ -425,6 +430,9 @@ module internal Api =
 
             req.maxTokens |> Option.iter (number w "maxTokens")
             strings w "fallbackModels" req.fallbackModels
+        | SessionCommand.BoardPost(mentions, text) ->
+            value "board_post" "text" text
+            strings w "mentions" mentions
         | SessionCommand.Steer t -> value "steer" "text" t
         | SessionCommand.Approve(id, d) ->
             value "approve" "approvalId" id
@@ -493,6 +501,7 @@ module internal Api =
                     maxTokens = limit
                     fallbackModels = listOrEmpty "fallbackModels" asString e
                 }
+        | "board_post" -> SessionCommand.BoardPost(listOrEmpty "mentions" asString e, t "text")
         | "steer" -> SessionCommand.Steer(t "text")
         | "approve" ->
             let d =
@@ -528,6 +537,11 @@ module internal Api =
         | CommandReply.Answer text ->
             tag w "answer"
             str w "text" text
+        | CommandReply.BoardPosted(entry, notified, offline) ->
+            tag w "board_posted"
+            nested w "entry" BoardEntry.write entry
+            strings w "notified" notified
+            strings w "offline" offline
         | CommandReply.Forked s ->
             tag w "forked"
             writeSummary w s
@@ -537,6 +551,12 @@ module internal Api =
         | "accepted" -> CommandReply.Accepted
         | "refused" -> CommandReply.Refused(getString "reason" e)
         | "answer" -> CommandReply.Answer(getString "text" e)
+        | "board_posted" ->
+            CommandReply.BoardPosted(
+                BoardEntry.read (property "entry" e),
+                getList "notified" asString e,
+                getList "offline" asString e
+            )
         | "forked" -> CommandReply.Forked(summary e)
         | _ -> invalid "Unknown command reply."
 
@@ -575,6 +595,7 @@ module internal Api =
                 match tool with
                 | ToolEvent.Started c -> nested w "started" writeCall c
                 | ToolEvent.Finished r -> nested w "finished" writeResult r
+        | ServerEvent.BoardPosted entry -> "board_posted", fun w -> BoardEntry.write w entry
         | ServerEvent.EntryCommitted r -> "entry_committed", fun w -> writeRecord w r
         | ServerEvent.ApprovalRequired a -> "approval_required", fun w -> writeApproval w a
         | ServerEvent.ApprovalResolved id -> "approval_resolved", fun w -> str w "approvalId" id
@@ -601,6 +622,7 @@ module internal Api =
                 | None -> ToolEvent.Finished(result (property "finished" e))
 
             ServerEvent.ToolEvent(getString "agentName" e, tool)
+        | "board_posted" -> ServerEvent.BoardPosted(BoardEntry.read e)
         | "entry_committed" -> ServerEvent.EntryCommitted(record e)
         | "approval_required" -> ServerEvent.ApprovalRequired(approval e)
         | "approval_resolved" -> ServerEvent.ApprovalResolved(getString "approvalId" e)

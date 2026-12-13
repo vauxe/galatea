@@ -222,21 +222,18 @@ module SafetyReview =
         Encoding.UTF8.GetString(bytes, start, bytes.Length - start)
 
     // Collapse quoting within a word, retaining escaped whitespace and literal punctuation.
-    let private shellWords (text: string) =
-        let words = ResizeArray<string>()
+    let private existsShellWord predicate (text: string) =
+        let mutable found = false
         let word = StringBuilder()
         let mutable quote = '\000'
         let mutable i = 0
 
         let finish () =
             if word.Length > 0 then
-                if words.Count >= 1024 then
-                    raise (InvalidDataException "Too many shell words.")
-
-                words.Add(word.ToString())
+                found <- predicate (word.ToString())
                 word.Clear() |> ignore
 
-        while i < text.Length do
+        while not found && i < text.Length do
             let c = text[i]
             i <- i + 1
 
@@ -262,7 +259,67 @@ module SafetyReview =
                 word.Append c |> ignore
 
         finish ()
-        words
+        found
+
+    let private pathCandidate check =
+        let mutable candidates = 0
+
+        let matches (value: string) =
+            candidates <- candidates + 1
+            let literal = value.TrimEnd('*', '?')
+            candidates > 2048 || check value || (literal <> value && check literal)
+
+        let candidate (part: string) =
+            matches part
+            || (part.Length > 2
+                && part[0] = '-'
+                && Char.IsAsciiLetter part[1]
+                && "/~.$".Contains part[2]
+                && matches part[2..])
+
+        fun (word: string) ->
+            let mutable found = candidate word
+            let mutable start = 0
+
+            for i in 0 .. word.Length - 1 do
+                if not found && "=:,@".Contains word[i] then
+                    found <-
+                        (i > start && candidate word[start .. i - 1])
+                        || (i + 1 < word.Length && candidate word[i + 1 ..])
+
+                    start <- i + 1
+
+            found
+
+    let private commandMatches predicate (action: ReviewAction) =
+        let cmd = defaultArg action.command ""
+
+        predicate cmd
+        || match action.shellSendContext with
+           | Some p -> predicate p.launchCommand || predicate (tail p.recentStdin + cmd)
+           | None -> false
+
+    // Refuse direct tool references even in full autonomy. Arbitrary shell programs
+    // running as the host user still require OS isolation to enforce filesystem access.
+    let internal targetsBoard (ctx: ReviewContext) (action: ReviewAction) =
+        let journal (candidate: string) =
+            String.Equals(Path.GetFileName candidate, Journal.boardFileName, HostPaths.comparison)
+            && HostPaths.protects
+                (Path.Combine(ctx.home, "sessions"))
+                (expand ctx.home ctx.sharedDir action.cwd candidate)
+
+        let word (value: string) =
+            value.Contains(Journal.boardFileName, HostPaths.comparison)
+            && pathCandidate journal value
+
+        Storage.protect (fun () ->
+            match action.toolName with
+            | "edit" -> List.exists journal action.targetPaths
+            | "shell"
+            | "shell.exec"
+            | "shell.send" -> commandMatches (existsShellWord word) action
+            | _ -> false)
+        |> Result.defaultValue true
 
     let private risky =
         Regex(
@@ -272,7 +329,7 @@ module SafetyReview =
 
     let private unsafeCommand resolve blocked (text: string) =
         let mutable removing = false
-        let mutable candidates = 0
+        let mutable words = 0
 
         let destructive (path: string) =
             let home = userHome ()
@@ -288,49 +345,23 @@ module SafetyReview =
             || (Path.GetFileName(path).IndexOfAny([| '*'; '?'; '[' |]) >= 0
                 && wipe (Path.GetDirectoryName path |> nonNull))
 
-        let check (value: string) =
-            candidates <- candidates + 1
-
-            if candidates > 2048 then
-                raise (InvalidDataException "Too many path candidates.")
-
-            let dangerousPath candidate =
+        let candidate =
+            pathCandidate (fun candidate ->
                 let path = resolve candidate
-                blocked path || (removing && destructive path)
-
-            let literal = value.TrimEnd('*', '?')
-
-            dangerousPath value || (literal <> value && dangerousPath literal)
-
-        let candidate (word: string) =
-            check word
-            || (word.Length > 2
-                && word[0] = '-'
-                && Char.IsAsciiLetter word[1]
-                && "/~.$".Contains word[2]
-                && check word[2..])
+                blocked path || (removing && destructive path))
 
         let unsafeWord (word: string) =
+            words <- words + 1
+
             if Path.GetFileName word = "rm" then
                 removing <- true
 
-            let mutable found = candidate word
-            let mutable start = 0
-
-            for i in 0 .. word.Length - 1 do
-                if not found && "=:,@".Contains word[i] then
-                    found <-
-                        (i > start && candidate word[start .. i - 1])
-                        || (i + 1 < word.Length && candidate word[i + 1 ..])
-
-                    start <- i + 1
-
-            found
+            words > 1024 || candidate word
 
         text.Length > 65536
         || text.Contains("$'")
         || risky.IsMatch(text.Replace("\\\n", "").Replace("\\", "").Replace("'", "").Replace("\"", ""))
-        || (shellWords text).Exists unsafeWord
+        || existsShellWord unsafeWord text
 
     let checkStaticHardBlock (ctx: ReviewContext) (action: ReviewAction) =
         let refused =
@@ -343,8 +374,6 @@ module SafetyReview =
                 protectedPath path || protectedPath (real path)
 
             let resolve = expand ctx.home ctx.sharedDir action.cwd
-            let dangerous = unsafeCommand resolve blocked
-            let cmd = defaultArg action.command ""
 
             (action.command.IsNone
              && (action.shellSendContext.IsSome
@@ -352,10 +381,8 @@ module SafetyReview =
                  || action.toolName = "shell.exec"))
             || blocked (resolve ".")
             || List.exists (resolve >> blocked) action.targetPaths
-            || dangerous cmd
-            || match action.shellSendContext with
-               | Some p -> dangerous p.launchCommand || dangerous (tail p.recentStdin + cmd)
-               | None -> action.toolName = "shell.send"
+            || (action.toolName = "shell.send" && action.shellSendContext.IsNone)
+            || commandMatches (unsafeCommand resolve blocked) action
 
         match Storage.protect check with
         | Ok false -> Ok()
@@ -387,6 +414,7 @@ module SafetyReview =
         | "read"
         | "edit" -> not action.targetPaths.IsEmpty && List.forall inside action.targetPaths
         | "agent.spawn" -> inside "." && List.forall inside action.targetPaths
+        | "board"
         | "note"
         | "agent.send"
         | "agent.wait"

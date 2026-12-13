@@ -58,6 +58,7 @@ type ReviewContext =
 
 module SafetyReview =
     val internal expand: home: string -> shared: string -> cwd: string -> value: string -> string
+    val internal targetsBoard: ReviewContext -> ReviewAction -> bool
     val internal fast: ReviewContext -> ReviewAction -> bool
     val checkStaticHardBlock: ctx: ReviewContext -> action: ReviewAction -> Result<unit, string>
     val isSafeCommand: safeCommands: string list -> command: string -> bool

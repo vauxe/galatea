@@ -619,3 +619,12 @@ module internal UnixFileStatus =
 
     let openLock path mode createNew =
         claimLock path mode createNew |> Result.defaultWith (lockException >> raise)
+
+    // Unlock the open file description before closing so a concurrent child between fork() and execve()
+    // cannot keep the flock held after the parent releases it.
+    let releaseLock (handle: SafeFileHandle) =
+        try
+            if not handle.IsInvalid && not handle.IsClosed then
+                flock (handle, 8 (* LOCK_UN *) ) |> ignore
+        finally
+            handle.Dispose()

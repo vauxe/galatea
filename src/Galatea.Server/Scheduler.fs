@@ -424,6 +424,7 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
                         | ServerEvent.Completed _ -> active <- false
                         | ServerEvent.Delta _
                         | ServerEvent.ToolEvent _
+                        | ServerEvent.BoardPosted _
                         | ServerEvent.EntryCommitted _
                         | ServerEvent.Error _ -> ()
         }
@@ -448,6 +449,7 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
                             reply.SetResult(ScheduleReply.Started id)
                             do! monitor id timeout
                         | CommandReply.Refused msg -> reply.SetResult(ScheduleReply.Refused msg)
+                        | CommandReply.BoardPosted _
                         | CommandReply.Forked _
                         | CommandReply.Answer _ -> invalidOp "Unexpected input reply."
                     with

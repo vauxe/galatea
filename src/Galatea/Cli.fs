@@ -542,6 +542,9 @@ let fail (message: string) =
 let private jsonLine write =
     Console.WriteLine(StrictJson.write write)
 
+let boardTitle (entry: BoardEntry) =
+    $"Board #{entry.seq} · {entry.author}{BoardEntry.mentionSuffix entry}"
+
 let private emit (sessionId: string) (event: ServerEvent) =
     let line (agent: string) (kind: string) body =
         jsonLine (fun w ->
@@ -562,6 +565,7 @@ let private emit (sessionId: string) (event: ServerEvent) =
             w.WriteString("callId", reply.callId)
             w.WriteBoolean("isError", reply.output.isError)
             w.WriteString("text", reply.output.content))
+    | ServerEvent.BoardPosted entry -> line entry.author "board-posted" (fun w -> BoardEntry.write w entry)
     | ServerEvent.Snapshot _
     | ServerEvent.ApprovalRequired _
     | ServerEvent.ApprovalResolved _
@@ -635,6 +639,7 @@ let requireAccepted reply =
     match reply with
     | CommandReply.Accepted -> ()
     | CommandReply.Refused message -> raise (InvalidDataException message)
+    | CommandReply.BoardPosted _
     | CommandReply.Forked _
     | CommandReply.Answer _ -> raise (InvalidDataException "Unexpected server reply.")
 
@@ -684,6 +689,7 @@ let snapshot (stream: IAsyncEnumerator<ServerEvent>) =
     task {
         match! nextEvent stream with
         | ServerEvent.Snapshot state -> return state
+        | ServerEvent.BoardPosted _
         | ServerEvent.EntryCommitted _
         | ServerEvent.Delta _
         | ServerEvent.ToolEvent _
@@ -768,6 +774,7 @@ let private cancelAndSettle (client: EngineClient) id =
                     match! nextEvent stream with
                     | ServerEvent.Completed _
                     | ServerEvent.StatusChanged SessionStatus.Idle -> settled <- true
+                    | ServerEvent.BoardPosted _
                     | ServerEvent.Snapshot _
                     | ServerEvent.EntryCommitted _
                     | ServerEvent.ApprovalRequired _
@@ -814,6 +821,7 @@ let private runConnected (client: EngineClient) format (request: HeadlessRequest
 
             match reply with
             | CommandReply.Refused why -> return Error why
+            | CommandReply.BoardPosted _
             | CommandReply.Forked _
             | CommandReply.Answer _ -> return Error "Unexpected server reply."
             | CommandReply.Accepted ->
@@ -842,6 +850,7 @@ let private runConnected (client: EngineClient) format (request: HeadlessRequest
                         | ServerEvent.ApprovalRequired req ->
                             do! cancelAndSettle client id
                             outcome <- Some(Outcome.NeedsUser req.reason)
+                        | ServerEvent.BoardPosted _
                         | ServerEvent.Snapshot _
                         | ServerEvent.ApprovalResolved _
                         | ServerEvent.StatusChanged _
@@ -994,6 +1003,12 @@ let logs (client: EngineClient) id follow ct =
                     streaming <- false
                 | ServerEvent.ApprovalRequired a -> Console.WriteLine($"Approval required for {display a.action}")
                 | ServerEvent.Error message -> Console.Error.WriteLine(display message)
+                | ServerEvent.BoardPosted entry ->
+                    if streaming then
+                        Console.WriteLine()
+                        streaming <- false
+
+                    Console.WriteLine(display (boardTitle entry + " · " + entry.text))
                 | ServerEvent.Snapshot _
                 | ServerEvent.ToolEvent _
                 | ServerEvent.ApprovalResolved _

@@ -28,8 +28,16 @@ type SpawnRequest =
         autonomy: Autonomy option
     }
 
+[<RequireQualifiedAccess>]
+type internal ChildCommand =
+    | Cancel
+    | Steer of string
+    | Board of string
+
 module Agents =
+    val internal steerLimit: int
     val maxDepth: int
+    val internal valid: name: string -> bool
     val gitDirtyFiles: cwd: string -> hostEnv: Map<string, string> -> CancellationToken -> Task<string list>
 
     val createWorktree:
@@ -63,6 +71,18 @@ type AgentTree =
         ct: CancellationToken ->
             AgentTree
 
+    internal new:
+        home: string *
+        hostEnv: Map<string, string> *
+        parent: SessionMeta *
+        depth: int *
+        catalog: CatalogEntry list *
+        run: (SessionMeta -> (unit -> string list) -> CancellationToken -> Task<Outcome>) *
+        register: (SessionMeta -> (ChildCommand -> bool) -> unit) *
+        unregister: (string -> unit) *
+        ct: CancellationToken ->
+            AgentTree
+
     member Spawn: SpawnRequest -> Task<Result<SessionMeta, string>>
     member Send: name: string * message: string -> Task<Result<unit, string>>
 
@@ -71,7 +91,6 @@ type AgentTree =
             Task<(string * Outcome) list>
 
     member Kill: name: string * cleanupWorktree: bool -> Task<Result<unit, string>>
-    member internal TryControl: name: string * sessionId: string * guidance: string option -> bool
     member Active: unit -> (string * string) list
     member StopAsync: unit -> Task<unit>
     member internal StopAndDisposeControlsAsync: unit -> Task<unit>

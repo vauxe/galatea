@@ -45,6 +45,7 @@ module internal AvatarDirectorBridge =
             { input with
                 CompactCompletedRevision = input.CompactCompletedRevision + 1
             }
+        | ServerEvent.BoardPosted _
         | ServerEvent.EntryCommitted _ -> input
         | ServerEvent.ApprovalRequired _ -> { input with HasQuestion = true }
         | ServerEvent.ApprovalResolved _ -> { input with HasQuestion = false }

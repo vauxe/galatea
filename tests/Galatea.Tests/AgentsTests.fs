@@ -204,6 +204,49 @@ let tests =
                     Expect.equal (Journal.readEntries (tmp.Path("sessions/" + id)) |> ok |> List.length) 6 "same id"
                 }
 
+            testCaseTask "board delivery keeps the same child registered across consecutive exit drains"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let mutable children = Map.empty
+                    let events = ResizeArray<string>()
+
+                    let register (m: SessionMeta) control =
+                        events.Add "register"
+                        children <- Map.add m.id control children
+
+                    let remove id =
+                        events.Add "remove"
+                        children <- Map.remove id children
+
+                    let run (m: SessionMeta) drain _ =
+                        let text = drain () |> List.exactlyOne
+                        events.Add text
+
+                        // Arrive after the run's last drain, forcing AgentTree to re-enter.
+                        if text <> "second" then
+                            let next = if text = "worker" then "first" else "second"
+                            let push = Map.find m.id children
+                            Expect.isTrue (push (ChildCommand.Board next)) "targeted delivery accepted"
+
+                        Task.FromResult(Outcome.Finished text)
+
+                    use tree =
+                        new AgentTree(tmp.Root, env, session tmp, 0, [], run, register, remove, ct)
+
+                    let! spawned = tree.Spawn(spawn "worker")
+                    Expect.isOk spawned "spawn"
+                    let! completed = wait tree WaitMode.All
+                    Expect.equal completed [ "worker", Outcome.Finished "second" ] "one run"
+
+                    Expect.equal
+                        (List.ofSeq events)
+                        [ "register"; "worker"; "first"; "second"; "remove" ]
+                        "no offline gap"
+
+                    Expect.isEmpty children "unregistered on exit"
+                }
+
             testCaseTask "killing a child with 64 unread messages still permits a new turn"
             <| fun () ->
                 task {

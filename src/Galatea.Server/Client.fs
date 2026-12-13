@@ -231,6 +231,7 @@ let private client (http: HttpClient) local : EngineClient =
         createSession = fun s ct -> post "sessions" (json ScheduleJson.writeSession (outgoing s)) Api.summary ct
         deleteSession = fun id ct -> send http HttpMethod.Delete (session id) None ignore ct
         sendCommand = fun id cmd ct -> post (session id + "/command") (json Api.writeCommand cmd) Api.reply ct
+        getBoard = fun id after ct -> get http (cursor id "board" after) Api.board ct
         getHistory = fun id after ct -> get http (cursor id "history" after) Api.history ct
         uploadMedia =
             fun id upload ct ->

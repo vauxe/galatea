@@ -92,6 +92,7 @@ type SessionCommand =
     | NoticeInput of text: string
     | Print of HeadlessRequest
     | Steer of string
+    | BoardPost of mentions: string list * text: string
     | Approve of approvalId: string * decision: ApprovalDecision
     | Cancel
     | Compact of focus: string option
@@ -108,6 +109,7 @@ type CommandReply =
     | Refused of string
     | Forked of SessionSummary
     | Answer of string
+    | BoardPosted of entry: BoardEntry * notified: string list * offline: string list
 
 type MediaUpload = { bytes: byte[] }
 
@@ -144,6 +146,7 @@ type ServerEvent =
     | Delta of agentName: string * text: string
     | ToolEvent of agentName: string * Galatea.Core.ToolEvent
     | EntryCommitted of Entry
+    | BoardPosted of BoardEntry
     | ApprovalRequired of ApprovalRequest
     | ApprovalResolved of approvalId: string
     | StatusChanged of SessionStatus
@@ -157,6 +160,7 @@ type EngineClient =
         listSessions: CancellationToken -> Task<SessionSummary list>
         createSession: SessionCreate -> CancellationToken -> Task<SessionSummary>
         deleteSession: SessionId -> CancellationToken -> Task<unit>
+        getBoard: SessionId -> int64 -> CancellationToken -> Task<BoardEntry list>
         getHistory: SessionId -> int64 -> CancellationToken -> Task<HistorySnapshot>
         sendCommand: SessionId -> SessionCommand -> CancellationToken -> Task<CommandReply>
         uploadMedia: SessionId -> MediaUpload -> CancellationToken -> Task<MediaRef>
@@ -181,6 +185,7 @@ type SessionEngine =
     member ListSessions: CancellationToken -> Task<SessionSummary list>
     member CreateSession: SessionCreate * CancellationToken -> Task<SessionSummary>
     member DeleteSession: SessionId * CancellationToken -> Task<unit>
+    member GetBoard: SessionId * afterSeq: int64 * CancellationToken -> Task<BoardEntry list>
     member GetHistory: SessionId * afterSeq: int64 * CancellationToken -> Task<HistorySnapshot>
     member SendCommand: SessionId * SessionCommand * CancellationToken -> Task<CommandReply>
     member UploadMedia: SessionId * MediaUpload * CancellationToken -> Task<MediaRef>

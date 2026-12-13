@@ -372,7 +372,8 @@ module internal TuiState =
             | ServerEvent.EntryCommitted e ->
                 let entries, streams, tools =
                     match e.event with
-                    | Event.Rewind target -> List.takeWhile (fun x -> x.seq <= target) h.entries, Map.empty, Map.empty
+                    | Event.Rewind target ->
+                        List.takeWhile (fun (x: Entry) -> x.seq <= target) h.entries, Map.empty, Map.empty
                     | Event.ModelTurn _ -> List.append h.entries [ e ], s.streams.Remove "root", s.tools
                     | Event.ToolResult r -> List.append h.entries [ e ], s.streams, s.tools.Remove("root", r.callId)
                     | Event.Input _
@@ -439,6 +440,7 @@ module internal TuiState =
                         activeChildren = []
                     }
             | ServerEvent.StatusChanged value -> status value
+            | ServerEvent.BoardPosted entry -> panel TranscriptKind.Notice (Cli.boardTitle entry) entry.text s
             | ServerEvent.Error text -> info text s
             | ServerEvent.Completed outcome ->
                 let doneState = reset h

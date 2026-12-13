@@ -101,6 +101,7 @@ let private fake (tmp: TempDir) =
                                 }
                         }
             deleteSession = fun _ _ -> failtest "Unexpected delete"
+            getBoard = fun _ _ _ -> Task.FromResult []
             getHistory = fun _ _ _ -> Task.FromResult snapshot
             sendCommand =
                 fun id cmd _ ->
@@ -140,6 +141,60 @@ let private commands =
     testList
         "unit.commands"
         [
+            testCaseTask "board commands, broadcast alias, receipts and live transcript stay outside history"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, seen, _ = fake tmp
+                    let! empty = dispatch env client s "/board"
+                    let panel = fun body -> CommandEffect.Panel(TranscriptKind.Notice, "Board", body)
+                    Expect.equal empty (panel "No board posts.") "empty"
+
+                    let post =
+                        {
+                            seq = 9L
+                            ts = DateTimeOffset.UnixEpoch
+                            rootSeq = 2L
+                            author = "user"
+                            mentions = [ "a"; "b" ]
+                            text = "Switch pagination"
+                        }
+
+                    let client =
+                        { client with
+                            getBoard =
+                                fun id after _ ->
+                                    Expect.equal (id, after) (s.meta.id, 0L) "whole active board"
+                                    Task.FromResult [ post ]
+                            sendCommand =
+                                fun id command _ ->
+                                    seen.Add(id, command)
+                                    Task.FromResult(CommandReply.BoardPosted(post, [ "a" ], [ "b" ]))
+                        }
+
+                    let run = dispatch env client s
+                    let! loaded = run "/board"
+                    Expect.equal loaded (panel "Board #9 · user -> @a @b\nSwitch pagination") "board view"
+
+                    for line, names, text in
+                        [
+                            "/board @all Use camelCase", [ "all" ], "Use camelCase"
+                            "/board @a\t@b  Switch pagination", [ "a"; "b" ], "Switch pagination"
+                            "/board Note without mentions @a", [], "Note without mentions @a"
+                            "/agents steer all Keep\nthis", [ "all" ], "Keep\nthis"
+                        ] do
+                        let! result = run line
+                        Expect.equal result (CommandEffect.Info "Board #9 · notified a · offline b") line
+                        Expect.equal (Seq.last seen) (s.meta.id, SessionCommand.BoardPost(names, text)) line
+
+                    Expect.stringContains SlashCommands.help "/board [@all|@name ...] [text]" "help"
+                    Expect.stringContains SlashCommands.help "/agents steer <name|all> <message>" "alias"
+                    let updated = TuiState.advance (ServerEvent.BoardPosted post) s
+                    Expect.equal updated.history s.history "no commit or cursor change"
+                    let anchor, row = List.exactlyOne updated.notices
+                    Expect.equal (anchor, row.kind, row.text) (2L, TranscriptKind.Notice, post.text) "notice"
+                    Expect.stringContains (snd row.summary.parts.Head) "Board #9 · user -> @a @b" "heading"
+                }
             testCaseTask "session navigation and settled cutpoints"
             <| fun () ->
                 task {

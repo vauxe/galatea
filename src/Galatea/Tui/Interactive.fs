@@ -72,6 +72,7 @@ module Interactive =
                                 | CommandReply.Refused reason -> Console.Error.WriteLine(Cli.display reason)
                                 | CommandReply.Accepted -> ()
                                 | CommandReply.Answer _
+                                | CommandReply.BoardPosted _
                                 | CommandReply.Forked _ -> Cli.requireAccepted reply
 
                                 pending <- pending.Remove key
@@ -99,6 +100,8 @@ module Interactive =
                             | ServerEvent.ApprovalResolved key -> pending <- pending.Remove key
                             | ServerEvent.ToolEvent(_, ToolEvent.Started call) ->
                                 Console.Error.WriteLine($"[{Cli.display call.name}]")
+                            | ServerEvent.BoardPosted entry ->
+                                Console.Error.WriteLine(Cli.display (Cli.boardTitle entry + " · " + entry.text))
                             | ServerEvent.EntryCommitted e -> cursor <- max cursor e.seq
                             | ServerEvent.Error _
                             | ServerEvent.Snapshot _
@@ -271,6 +274,7 @@ module Interactive =
                                 | ServerEvent.StatusChanged status ->
                                     polling <- status <> SessionStatus.Idle
                                     refresh <- not polling
+                                | ServerEvent.BoardPosted _
                                 | ServerEvent.ToolEvent _
                                 | ServerEvent.Delta _
                                 | ServerEvent.Completed _
@@ -533,6 +537,7 @@ module Interactive =
                                     | CommandReply.Refused e -> return Some e
                                     | CommandReply.Accepted -> return None
                                     | CommandReply.Answer _
+                                    | CommandReply.BoardPosted _
                                     | CommandReply.Forked _ -> return Some "Unexpected reply."
                                 // boundary: Return transport failures to the terminal owner.
                                 with ex ->

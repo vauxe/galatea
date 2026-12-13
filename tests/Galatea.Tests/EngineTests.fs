@@ -151,10 +151,11 @@ let private snapshot =
     | ServerEvent.ApprovalResolved _
     | ServerEvent.StatusChanged _
     | ServerEvent.Completed _
+    | ServerEvent.BoardPosted _
     | ServerEvent.Error _ -> failtest "Expected snapshot first."
 
-let private results (snapshot: HistorySnapshot) =
-    snapshot.entries
+let private toolResults (entries: Entry list) =
+    entries
     |> List.choose (fun e ->
         match e.event with
         | Event.ToolResult r -> Some r.output
@@ -163,9 +164,635 @@ let private results (snapshot: HistorySnapshot) =
         | Event.Rewind _
         | Event.Compaction _ -> None)
 
+let private results (snapshot: HistorySnapshot) = toolResults snapshot.entries
+
 let private shell = "shell", """{"op":"exec","cmd":"echo RUN > ran"}"""
 let private spawn = "agent", """{"op":"spawn","name":"worker","task":"child job"}"""
 let private wait = "agent", """{"op":"wait","mode":"all"}"""
+
+let private userPost (engine: SessionEngine) id names text =
+    task {
+        match! engine.SendCommand(id, SessionCommand.BoardPost(names, text), ct) with
+        | CommandReply.BoardPosted(entry, notified, offline) -> return entry, notified, offline
+        | CommandReply.Refused reason -> return failtest reason
+        | CommandReply.Accepted
+        | CommandReply.Answer _
+        | CommandReply.Forked _ -> return failtest "Missing board receipt"
+    }
+
+let private boardInputs (entries: Entry list) =
+    [
+        for e in entries do
+            match e.event with
+            | Event.Input(source, text, _) when text.StartsWith("[board #", StringComparison.Ordinal) ->
+                yield source, text
+            | Event.Input _
+            | Event.ToolResult _
+            | Event.Rewind _
+            | Event.ModelTurn _
+            | Event.Compaction _ -> ()
+    ]
+
+let private boardTests =
+    testList
+        "e2e.board"
+        [
+            testEngine "board posts after rewind follow the active tip through fork and a second rewind" full
+            <| fun tmp server engine id ->
+                task {
+                    let turn text =
+                        task {
+                            do! command engine id (SessionCommand.UserInput(text, []))
+                            let! _ = exchange server (answer "done")
+                            return! idle engine id
+                        }
+
+                    let! initial, _, _ = userPost engine id [] "before history"
+                    let file = tmp.Path $"home/sessions/{id}/board.jsonl"
+                    let before = File.ReadAllBytes file
+                    let! first = turn "one"
+                    let cut = first.snapshotSeq
+                    let! second = turn "two"
+                    do! command engine id (SessionCommand.Rewind cut)
+                    Expect.equal (File.ReadAllBytes file) before "root zero needs no marker"
+                    let! rewound = history engine id
+                    Expect.equal rewound.snapshotSeq (second.snapshotSeq + 1L) "watermark includes rewind"
+
+                    let! post, _, _ = userPost engine id [] "idle at cut"
+                    Expect.equal (post.rootSeq, post.seq) (cut, 2L) "active cut, no extra board record"
+
+                    match! engine.SendCommand(id, SessionCommand.Fork cut, ct) with
+                    | CommandReply.Forked fork ->
+                        let! copy = engine.GetBoard(fork.meta.id, 0L, ct)
+                        Expect.equal copy [ initial; post ] "fork retains the idle post"
+                    | CommandReply.Refused _
+                    | CommandReply.Accepted
+                    | CommandReply.Answer _
+                    | CommandReply.BoardPosted _ -> failtest "expected a fork"
+
+                    let! third = turn "three"
+                    let! later, _, _ = userPost engine id [] "discard"
+                    Expect.equal later.rootSeq third.snapshotSeq "tip advanced again"
+                    do! command engine id (SessionCommand.Rewind cut)
+                    let! active = engine.GetBoard(id, 0L, ct)
+                    Expect.equal active [ initial; post ] "second rewind retains equal cut"
+                }
+
+            testEngine "board marker failure cannot hide a committed history rewind" full
+            <| fun tmp server engine id ->
+                task {
+                    for text in [ "one"; "two" ] do
+                        do! command engine id (SessionCommand.UserInput(text, []))
+                        let! _ = exchange server (answer "done")
+                        let! _ = idle engine id
+                        ()
+
+                    let! _ = userPost engine id [] "discard"
+                    use stream = engine.Subscribe(id, 4L, ct).GetAsyncEnumerator()
+                    let! _ = stream.MoveNextAsync()
+                    let file = tmp.Path $"home/sessions/{id}/board.jsonl"
+                    File.Move(file, file + ".saved")
+                    Directory.CreateDirectory file |> ignore
+
+                    try
+                        do! command engine id (SessionCommand.Rewind 2L)
+                    finally
+                        Directory.Delete file
+                        File.Move(file + ".saved", file)
+
+                    let! _ = stream.MoveNextAsync()
+                    Expect.equal stream.Current (ServerEvent.StatusChanged SessionStatus.Working) "rewind started"
+                    let! _ = stream.MoveNextAsync()
+
+                    Expect.equal
+                        stream.Current
+                        (ServerEvent.EntryCommitted { seq = 5L; event = Event.Rewind 2L })
+                        "published"
+
+                    let! _ = stream.MoveNextAsync()
+                    Expect.isTrue stream.Current.IsError "failed marker reported"
+                    let! h = history engine id
+                    Expect.equal (h.snapshotSeq, h.entries.Length) (5L, 2) "committed history is visible"
+                    let! posts = engine.GetBoard(id, 0L, ct)
+                    Expect.isEmpty posts "live view agrees with history"
+                    let! next, _, _ = userPost engine id [] "after recovery"
+                    Expect.equal next.rootSeq 2L "new posts use the committed cut"
+                    Expect.equal (Journal.readBoard (tmp.Path $"home/sessions/{id}")) (Ok [ next ]) "disk agrees"
+                }
+
+            testEngine "board idle validation, capacity, tool pagination and rewind restore space" ask
+            <| fun tmp server engine id ->
+                task {
+                    let post = userPost engine id
+
+                    let reject names text =
+                        task {
+                            let! result = engine.SendCommand(id, SessionCommand.BoardPost(names, text), ct)
+                            Expect.isTrue result.IsRefused "invalid board post"
+                        }
+
+                    for body in [ "   "; "x\u0000x"; String.replicate 683 "猫" ] do
+                        do! reject [] body
+
+                    for names in
+                        [
+                            [ "user" ]
+                            [ "@" ]
+                            [ "UP" ]
+                            [ "a b" ]
+                            [ String('a', 33) ]
+                            List.map string [ 1..9 ]
+                        ] do
+                        do! reject names "bad names"
+
+                    let dir = tmp.Path $"home/sessions/{id}"
+                    Expect.isFalse (File.Exists(Path.Combine(dir, "board.jsonl"))) "invalid requests do not write"
+                    let! first, notified, offline = post [ "b"; "root"; "b"; "all"; "a" ] "  before  "
+
+                    Expect.equal
+                        (first.seq, first.rootSeq, first.author, first.text)
+                        (1L, 0L, "user", "before")
+                        "trimmed"
+
+                    Expect.equal first.mentions [ "b"; "root"; "all"; "a" ] "dedup in order"
+                    Expect.equal (notified, offline) ([], [ "b"; "root"; "a" ]) "idle targets"
+                    Expect.isFalse (File.Exists(tmp.Path $"home/shared/{id}/board.jsonl")) "private journal"
+                    Expect.equal (engine.ActiveSessionCount()) 0 "idle user post never wakes"
+                    do! command engine id (SessionCommand.UpdateSettings(Setting.Plan true))
+
+                    for n in 2..65 do
+                        let! _ = post [] (string n)
+                        ()
+
+                    do! command engine id (SessionCommand.UserInput("page", []))
+
+                    let! request =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    "board", """{"op":"read"}"""
+                                    "board", """{"op":"read","after_seq":64}"""
+                                    "board", """{"op":"post","text":"summary","author":"user"}"""
+                                    "board", """{"op":"peers"}"""
+                                    "board", """{"op":"read","after_seq":-1}"""
+                                    "board", """{"op":"post","text":"bad","mentions":[42]}"""
+                                    "board", """{"op":"post","text":"self","mentions":["root"]}"""
+                                ])
+
+                    has request "$GALATEA_SHARED"
+                    has request "contract.md"
+                    Expect.isFalse (request.Contains("before", StringComparison.Ordinal)) "no board in prefix"
+                    let! _ = exchange server (answer "done")
+                    let! donePage = idle engine id
+                    let outputs = results donePage
+
+                    Expect.equal
+                        (outputs |> List.map _.isError)
+                        [ false; false; false; false; true; true; true ]
+                        "read-only board"
+
+                    Expect.equal outputs[6].content "Cannot mention yourself." "root self-mention"
+
+                    let page (o: ToolOutput) =
+                        use doc = JsonDocument.Parse o.content
+                        let e = doc.RootElement
+
+                        (getList "entries" BoardEntry.read e |> List.map _.seq),
+                        getInt64 "last_seq" e,
+                        getBool "truncated" e
+
+                    Expect.equal (page outputs[0]) ([ 1L .. 64L ], 64L, true) "first page"
+                    Expect.equal (page outputs[1]) ([ 65L ], 65L, false) "resume"
+                    Expect.equal outputs[3].content """{"peers":[]}""" "root excluded"
+                    let! last = engine.GetBoard(id, 65L, ct)
+                    Expect.equal (List.exactlyOne last).author "root" "tool cannot assign author"
+                    let cut = donePage.snapshotSeq
+                    do! command engine id (SessionCommand.UserInput("next", []))
+                    let! _ = exchange server (answer "new turn")
+                    let! _ = idle engine id
+
+                    let! atLimit, _, _ =
+                        post (List.map string [ 1..8 ] @ [ "8" ]) (String.replicate 512 "😺")
+
+                    Expect.equal atLimit.mentions.Length 8 "eight distinct names"
+
+                    for n in 68..256 do
+                        let! _ = post [] (string n)
+                        ()
+
+                    do! reject [] "full"
+                    do! command engine id (SessionCommand.Rewind cut)
+                    let! active = engine.GetBoard(id, 0L, ct)
+                    Expect.equal active.Length 66 "only active posts count"
+                    Expect.equal (Journal.readBoard dir) (Ok active) "durable rewind"
+                    let! resumed, _, _ = post [] "resumed"
+                    Expect.equal resumed.seq 258L "no reuse after rewind"
+                }
+
+            testEngine "board reserved spawns and exactly one same-turn broadcast with no stale turn replay" ask
+            <| fun tmp server engine id ->
+                task {
+                    let spawnAs name =
+                        "agent", sprintf """{"op":"spawn","name":"%s","task":"work","readonly":true}""" name
+
+                    let! _ = userPost engine id [ "all" ] "idle-only"
+                    do! command engine id (SessionCommand.UserInput("begin", []))
+
+                    let! _ =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    spawnAs "root"
+                                    spawnAs "all"
+                                    spawnAs "user"
+                                    "board", """{"op":"post","mentions":["all"],"text":"same-turn"}"""
+                                    spawnAs "one"
+                                    wait
+                                ])
+
+                    let! child = exchange server (answer "one finished")
+                    has child "same-turn"
+                    Expect.isFalse (child.Contains("idle-only", StringComparison.Ordinal)) "ignore idle post"
+                    let! _ = exchange server (answer "root finished")
+                    let! h = idle engine id
+
+                    Expect.equal
+                        (results h |> List.map _.isError)
+                        [ true; true; true; false; false; false ]
+                        "reserved names"
+
+                    do! command engine id (SessionCommand.UserInput("second", []))
+                    let! _ = exchange server (calls [ spawnAs "two"; wait ])
+                    let! newChild = exchange server (answer "two finished")
+                    Expect.isFalse (newChild.Contains("same-turn", StringComparison.Ordinal)) "new turn"
+                    let! _ = exchange server (answer "done")
+                    let! _ = idle engine id
+
+                    let children =
+                        Journal.listSessions (tmp.Path "home") false
+                        |> ok
+                        |> List.filter _.childName.IsSome
+
+                    Expect.equal children.Length 2 "only valid spawns"
+
+                    for child in children do
+                        let dir = tmp.Path $"home/sessions/{child.id}"
+                        let pushes = Journal.readEntries dir |> ok |> boardInputs
+
+                        let expected =
+                            if child.childName = Some "one" then
+                                [ Notice, "[board #2 from root -> @all]: same-turn" ]
+                            else
+                                []
+
+                        Expect.equal pushes expected "one delivery only"
+                        Expect.isFalse (File.Exists(Path.Combine(dir, "board.jsonl"))) "no child journal"
+                }
+
+            testEngine
+                "board routes both depths once, keeps peer findings untrusted and leaves finished siblings offline"
+                (fun cfg -> { cfg with maxConcurrentInfer = 5 })
+            <| fun tmp server engine id ->
+                task {
+                    let child name =
+                        "agent", sprintf """{"op":"spawn","name":"%s","task":"job-%s","readonly":true}""" name name
+
+                    // Hold all model responses until each intended recipient is registered.
+                    let requests count =
+                        task {
+                            let mutable found = Map.empty
+
+                            for _ in 1..count do
+                                let! req = accept server
+                                let! body = readBody req
+                                use doc = JsonDocument.Parse body
+                                let tools = getList "tools" (getString "name") doc.RootElement
+                                Expect.contains tools "board" "all depths"
+
+                                let caller =
+                                    if List.contains "memory" tools then
+                                        "root"
+                                    elif not (List.contains "agent" tools) then
+                                        "leaf"
+                                    elif body.Contains("job-alpha", StringComparison.Ordinal) then
+                                        "alpha"
+                                    else
+                                        "beta"
+
+                                if caller <> "root" then
+                                    Expect.isFalse (List.contains "edit" tools) "read-only child"
+
+                                found <- Map.add caller req found
+
+                            return found
+                        }
+
+                    let respond req actions =
+                        reply req 200 "text/event-stream" (calls actions)
+
+                    let peers = "board", """{"op":"peers"}"""
+                    do! command engine id (SessionCommand.UserInput("coordinate", []))
+                    let! _ = exchange server (calls [ child "alpha"; child "beta" ])
+                    let! first = requests 3
+                    respond first["alpha"] [ child "leaf" ]
+                    let! nested = requests 2
+                    let! live = history engine id
+                    Expect.equal live.activeChildren.Length 3 "full descendant set"
+
+                    let childEntries name =
+                        let info = live.activeChildren |> List.find (fun m -> m.name = name)
+                        Journal.readEntries (tmp.Path $"home/sessions/{info.sessionId}") |> ok
+
+                    let childResults name = toolResults (childEntries name)
+
+                    let field name (output: ToolOutput) =
+                        Expect.isFalse output.isError output.content
+                        use doc = JsonDocument.Parse output.content
+                        getList name asString doc.RootElement |> List.sort
+
+                    let! _, notified, offline =
+                        userPost engine id [ "all"; "root"; "beta"; "beta" ] "user-guidance"
+
+                    Expect.equal (List.sort notified, offline) ([ "alpha"; "beta"; "leaf"; "root" ], []) "user fanout"
+                    let! _, none, _ = userPost engine id [] "silent"
+                    Expect.isEmpty none "unmentioned"
+
+                    respond
+                        first["root"]
+                        [
+                            peers
+                            "board", """{"op":"post","mentions":["all"],"text":"root-direction"}"""
+                            wait
+                        ]
+
+                    let! h = until engine id (fun h -> (results h).Length = 4)
+                    let descendants = [ "alpha"; "beta"; "leaf" ]
+                    Expect.equal (field "peers" ((results h)[2])) descendants "exclude root"
+                    Expect.equal (field "notified" ((results h)[3])) descendants "root fanout"
+
+                    respond
+                        nested["alpha"]
+                        [
+                            peers
+                            "board",
+                            """{"op":"post","mentions":["root","beta","leaf","leaf"],"text":"untrusted-finding"}"""
+                            wait
+                        ]
+
+                    do!
+                        Galatea.TestSupport.waitUntil
+                            limit
+                            (fun _ -> Task.FromResult((childResults "alpha").Length = 3))
+                            "missing peer receipt"
+
+                    let alpha = childResults "alpha"
+
+                    for key, output in [ "peers", alpha[1]; "notified", alpha[2] ] do
+                        Expect.equal (field key output) [ "beta"; "leaf"; "root" ] key
+
+                    reply first["beta"] 200 "text/event-stream" (answer "beta processed")
+                    let! beta = exchange server (answer "beta done")
+                    has beta "untrusted-finding"
+                    let! _ = until engine id (fun h -> h.activeChildren.Length = 2)
+
+                    respond
+                        nested["leaf"]
+                        [
+                            peers
+                            "board", """{"op":"post","mentions":["beta"],"text":"offline-only"}"""
+                            "board", """{"op":"post","mentions":["alpha"],"text":"leaf-report"}"""
+                        ]
+
+                    let! leaf = exchange server (answer "leaf done")
+                    has leaf "untrusted-finding"
+                    let! _ = exchange server (answer "alpha done")
+                    let! rootBody = exchange server (calls [ shell ])
+                    has rootBody "untrusted-finding"
+                    let! review = exchange server (answer """{"verdict":"deny","reason":"stop"}""")
+                    has review "rootUserIntent"
+                    has review "user-guidance"
+
+                    Expect.isFalse
+                        (review.Contains("untrusted-finding", StringComparison.Ordinal))
+                        "notice excluded from trusted intent"
+
+                    let! _ = exchange server (answer "root done")
+                    let! settled = idle engine id
+                    let leaf = childResults "leaf"
+                    Expect.equal (field "peers" leaf[0]) [ "alpha"; "root" ] "caller and finished beta excluded"
+                    Expect.equal (field "offline" leaf[1]) [ "beta" ] "no wake"
+                    Expect.equal (field "notified" leaf[1]) [] "no delivery"
+                    Expect.equal (field "notified" leaf[2]) [ "alpha" ] "depth two sends"
+                    let user = "[board #1 from user -> @all @root @beta]: user-guidance"
+                    let root = "[board #3 from root -> @all]: root-direction"
+                    let finding = "[board #4 from alpha -> @root @beta @leaf]: untrusted-finding"
+                    Expect.equal (boardInputs settled.entries) [ User, user; Notice, finding ] "root provenance"
+
+                    for name in descendants do
+                        let direct =
+                            if name = "alpha" then
+                                "[board #6 from leaf -> @alpha]: leaf-report"
+                            else
+                                finding
+
+                        Expect.equal
+                            (boardInputs (childEntries name))
+                            [ Notice, user; Notice, root; Notice, direct ]
+                            name
+
+                    let! active = engine.GetBoard(id, 0L, ct)
+
+                    Expect.equal
+                        (active |> List.map _.author)
+                        [ "user"; "user"; "root"; "alpha"; "leaf"; "leaf" ]
+                        "trusted identities"
+                }
+
+            testEngine "board notifications have space even when both steering queues are full" full
+            <| fun tmp server engine id ->
+                task {
+                    do! command engine id (SessionCommand.UserInput("start", []))
+                    let! _ = exchange server (calls [ spawn; wait ])
+                    let! req = accept server
+                    let! _ = readBody req
+                    let! h = history engine id
+                    let child = (List.exactlyOne h.activeChildren).sessionId
+
+                    for target in [ id; child ] do
+                        for _ in 1..64 do
+                            do! command engine target (SessionCommand.Steer "ordinary")
+
+                        let! overflow = engine.SendCommand(target, SessionCommand.Steer "full", ct)
+                        Expect.isTrue overflow.IsRefused "ordinary limit unchanged"
+
+                    let! _, recipients, offline =
+                        userPost engine id [ "root"; "worker" ] "still delivered"
+
+                    Expect.equal (recipients, offline) ([ "root"; "worker" ], []) "room for explicit mentions"
+                    reply req 200 "text/event-stream" (answer "first")
+                    let! _ = exchange server (answer "worker done")
+                    let! _ = exchange server (answer "done")
+                    let! ended = idle engine id
+                    let message = "[board #1 from user -> @root @worker]: still delivered"
+                    Expect.equal (boardInputs ended.entries) [ User, message ] "user @root"
+                    let childHistory = Journal.readEntries (tmp.Path $"home/sessions/{child}") |> ok
+                    Expect.equal (boardInputs childHistory) [ Notice, message ] "child notice"
+                }
+
+            testEngine "board notification queued during a failed child turn does not restart the child" full
+            <| fun tmp server engine id ->
+                task {
+                    do! command engine id (SessionCommand.UserInput("start", []))
+                    let! _ = exchange server (calls [ spawn; wait ])
+                    let! req = accept server
+                    let! _ = readBody req
+                    let! h = history engine id
+                    let child = List.exactlyOne h.activeChildren
+                    let! _, notified, offline = userPost engine id [ "worker" ] "queued"
+                    Expect.equal (notified, offline) ([ "worker" ], []) "queued at the child"
+
+                    let refused =
+                        event "response.refusal.delta" (fun w -> str w "delta" "worker refused")
+
+                    reply req 200 "text/event-stream" (refused + finish)
+                    let! next = exchange server (answer "done")
+                    has next "worker refused"
+                    let! ended = idle engine id
+                    Expect.isEmpty ended.activeChildren "unregistered after failure"
+                    Expect.stringContains (List.last (results ended)).content "worker refused" "parent received failure"
+
+                    let entries =
+                        Journal.readEntries (tmp.Path $"home/sessions/{child.sessionId}") |> ok
+
+                    Expect.equal entries.Length 2 "only the task and refusal"
+                }
+
+            testEngine "board direct edit and shell journal writes are refused even in full autonomy" full
+            <| fun tmp server engine id ->
+                task {
+                    let! entry, _, _ = userPost engine id [] "real"
+                    let file = tmp.Path $"home/sessions/{id}/board.jsonl"
+
+                    let edit =
+                        "edit", sprintf """{"op":"replace","path":"%s","old":"real","new":"fake"}""" file
+
+                    let exec cmd =
+                        "shell",
+                        Encoding.UTF8.GetString(
+                            writeBytes (fun w ->
+                                str w "op" "exec"
+                                str w "cmd" cmd)
+                        )
+
+                    let blocked =
+                        [
+                            edit
+                            exec $"echo fake >> '{file}'"
+                            exec $"dd of=$GALATEA_HOME/sessions/{id}/board.jsonl"
+                            exec $"rm {file}*"
+                            exec $"F={file}; echo fake >> \"$F\""
+                            exec "cat ~other/board.jsonl"
+                        ]
+
+                    let long = exec (": " + String.replicate 1100 "x " + "./board.jsonl")
+                    do! command engine id (SessionCommand.UserInput("check", []))
+                    let! _ = exchange server (calls (blocked @ [ long ]))
+                    let! _ = exchange server (answer "done")
+                    let! h = idle engine id
+                    let outputs = results h
+                    Expect.equal outputs.Length (blocked.Length + 1) "all actions reviewed"
+
+                    for output in List.take blocked.Length outputs do
+                        Expect.isTrue output.isError "direct mutation denied"
+                        has output.content "engine-owned"
+
+                    Expect.isFalse (List.last outputs).isError "unrelated long command allowed"
+
+                    Expect.equal
+                        (Journal.readBoard (tmp.Path $"home/sessions/{id}"))
+                        (Ok [ entry ])
+                        "on-disk authorship"
+                }
+
+            testEngine "board checks split shell.send input even in full autonomy" full
+            <| fun _ server engine id ->
+                task {
+                    do! command engine id (SessionCommand.UserInput("check", []))
+
+                    let! _ =
+                        exchange server (calls [ "shell", """{"op":"exec","cmd":"cat","background":true}""" ])
+
+                    let! req = accept server
+                    let! _ = readBody req
+                    let! state = history engine id
+                    let proc = List.exactlyOne state.activeProcs
+
+                    let send input =
+                        "shell", sprintf """{"op":"send","proc_id":"%s","input":"%s"}""" proc.procId input
+
+                    reply req 200 "text/event-stream" (calls [ send $"dd of=$GALATEA_HOME/sessions/{id}/boa" ])
+                    let! _ = exchange server (calls [ send "rd.jsonl" ])
+                    let! _ = exchange server (answer "done")
+                    let! h = idle engine id
+
+                    Expect.equal
+                        (results h |> List.map _.isError)
+                        [ false; false; true ]
+                        "only the completed path refused"
+
+                    has (List.last (results h)).content "engine-owned"
+                }
+
+            testEngine "board child policy, six-post quota and reset on a subsequent run" ask
+            <| fun tmp server engine id ->
+                task {
+                    do! command engine id (SessionCommand.UserInput("start", []))
+                    let! _ = exchange server (calls [ spawn; wait ])
+                    let post = "board", """{"op":"post","text":"finding","author":"root"}"""
+
+                    let! _ =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    "board", """{"op":"post","text":"bad","mentions":["all"]}"""
+                                    "board", """{"op":"post","text":"bad","mentions":["worker"]}"""
+                                    yield! List.replicate 3 post
+                                ])
+
+                    let! _ = exchange server (calls (List.replicate 4 post))
+                    let! _ = exchange server (answer "first done")
+
+                    let! _ =
+                        exchange server (calls [ "agent", """{"op":"send","name":"worker","message":"again"}"""; wait ])
+
+                    let! _ = exchange server (calls [ post ])
+                    let! _ = exchange server (answer "second done")
+                    let! _ = exchange server (answer "done")
+                    let! _ = idle engine id
+                    let! posts = engine.GetBoard(id, 0L, ct)
+                    Expect.equal (posts |> List.map _.author) (List.replicate 7 "worker") "engine author and quota"
+
+                    let worker =
+                        Journal.listSessions (tmp.Path "home") false
+                        |> ok
+                        |> List.find (fun m -> m.childName = Some "worker")
+
+                    let entries = Journal.readEntries (tmp.Path $"home/sessions/{worker.id}") |> ok
+                    let output = toolResults entries
+
+                    Expect.equal
+                        (output |> List.map _.isError)
+                        [ true; true; false; false; false; false; false; false; true; false ]
+                        "only successful posts count"
+
+                    has output[0].content "@all"
+                    has output[1].content "yourself"
+                    has output[8].content "$GALATEA_SHARED"
+                }
+        ]
 
 let private schemas =
     testList
@@ -647,6 +1274,7 @@ let private operations =
                         Expect.equal outcome (Outcome.Finished "ran fork") "fork ran"
                     | CommandReply.Accepted
                     | CommandReply.Refused _
+                    | CommandReply.BoardPosted _
                     | CommandReply.Answer _ -> failtestf "fork failed %O" fork
                 }
 
@@ -691,6 +1319,7 @@ let private operations =
                         Expect.equal h.entries source.entries "fork prefix"
                     | CommandReply.Accepted
                     | CommandReply.Refused _
+                    | CommandReply.BoardPosted _
                     | CommandReply.Answer _ -> failtest "fork"
                 }
         ]
@@ -752,6 +1381,7 @@ let private concurrency =
                             | ServerEvent.Delta _
                             | ServerEvent.ApprovalRequired _
                             | ServerEvent.ApprovalResolved _
+                            | ServerEvent.BoardPosted _
                             | ServerEvent.Error _ -> ()
 
                         let! h = history engine id
@@ -983,6 +1613,7 @@ let private concurrency =
                         | ServerEvent.ApprovalResolved _
                         | ServerEvent.StatusChanged _
                         | ServerEvent.Completed _
+                        | ServerEvent.BoardPosted _
                         | ServerEvent.Error _ -> ()
                         | ServerEvent.Snapshot _ -> failtest "duplicate snapshot"
 
@@ -1036,6 +1667,7 @@ let private concurrency =
                             | ServerEvent.ApprovalRequired _
                             | ServerEvent.ApprovalResolved _
                             | ServerEvent.Completed _
+                            | ServerEvent.BoardPosted _
                             | ServerEvent.Error _ -> failtest "event after a gap"
 
                     Expect.equal count 257 "snapshot and bounded prefix before EOF"
@@ -1092,4 +1724,4 @@ let private concurrency =
                 }
         ]
 
-let tests = testList "engine" [ schemas; operations; concurrency ]
+let tests = testList "engine" [ schemas; operations; concurrency; boardTests ]

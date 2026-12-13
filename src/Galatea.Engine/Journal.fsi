@@ -4,6 +4,21 @@ open System
 open System.Threading.Tasks
 open Galatea.Core
 
+type BoardEntry =
+    {
+        seq: int64
+        ts: DateTimeOffset
+        rootSeq: int64
+        author: string
+        mentions: string list
+        text: string
+    }
+
+module BoardEntry =
+    val mentionSuffix: BoardEntry -> string
+    val write: System.Text.Json.Utf8JsonWriter -> BoardEntry -> unit
+    val read: System.Text.Json.JsonElement -> BoardEntry
+
 [<RequireQualifiedAccess>]
 type SessionRole =
     | Root
@@ -40,6 +55,9 @@ module internal Spill =
     val pointer: id: string -> string
 
 module Journal =
+    val internal maxBoardPosts: int
+    val internal boardFileName: string
+    val readBoard: sessionDir: string -> Result<BoardEntry list, string>
     val readEntries: sessionDir: string -> Result<Entry list, string>
     val readAfterSeq: sessionDir: string -> afterSeq: int64 -> Result<Entry list, string>
     val readMeta: sessionDir: string -> Result<SessionMeta, string>
@@ -58,6 +76,12 @@ type SessionWriter =
     static member Open: home: string * sessionId: string * ?strictFsync: bool -> Result<SessionWriter, string>
     member SessionDir: string
     member LastSeq: int64
+    member internal InitialRootSeq: int64
+    member internal BoardCount: int
+    member internal LastBoardSeq: int64
+    member ReadBoard: unit -> BoardEntry list
+    member AppendBoardPost: rootSeq: int64 * author: string * mentions: string list * text: string -> BoardEntry
+    member AppendBoardRewind: toRootSeq: int64 -> unit
     member Append: event: Event -> Task<Entry>
     member WriteFileAtomic: fileName: string -> bytes: byte[] -> Task<string>
     member WriteMeta: meta: SessionMeta -> unit
