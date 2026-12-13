@@ -169,6 +169,13 @@ type EngineClient =
         manageSchedules: ScheduleOp -> CancellationToken -> Task<ScheduleReply>
     }
 
+[<Sealed; NoEquality; NoComparison>]
+type internal Subscriber =
+    new: local: bool -> Subscriber
+    member Publish: event: ServerEvent -> bool
+    member Next: ct: CancellationToken -> Task<ServerEvent option>
+    member Close: unit -> unit
+
 module internal JsonSchema =
     val compile: schema: string -> Result<(string -> bool), string>
 
@@ -177,7 +184,8 @@ type SessionEngine =
     internal new:
         home: string *
         config: AppConfig *
-        fetch: (WebFetchRequest -> CancellationToken -> Task<Result<WebFetchResult, string>>) ->
+        fetch: (WebFetchRequest -> CancellationToken -> Task<Result<WebFetchResult, string>>) *
+        ?writeBoard: (FileStream -> ReadOnlyMemory<byte> -> ValueTask) ->
             SessionEngine
 
     new: home: string * config: AppConfig -> SessionEngine

@@ -19,8 +19,9 @@ type Bindings =
         rootEntries: unit -> Entry list
         readBoard: int64 -> BoardEntry list
         boardPeers: unit -> string list
-        postBoard: string list -> string -> Result<BoardEntry * string list * string list, string>
+        postBoard: string list -> string -> Task<Result<BoardEntry * string list * string list, string>>
         tracker: ModifiedTracker
+        dirtyFiles: CancellationToken -> Task<string list>
         processes: ProcessTable
         agents: AgentTree
         hostEnv: Map<string, string>
@@ -89,7 +90,7 @@ let private review (b: Bindings) action ct =
             | Ok() when SafetyReview.fast ctx action -> return ReviewVerdict.Allow, []
             | Ok() when b.meta.autonomy = Autonomy.Ask -> return ReviewVerdict.AskUser "Confirm action.", []
             | Ok() ->
-                let! dirty = Agents.gitDirtyFiles b.meta.cwd b.hostEnv ct
+                let! dirty = b.dirtyFiles ct
 
                 let context =
                     { ctx with
@@ -427,7 +428,7 @@ let private shell b (action: ReviewAction) root =
 let private board b action root =
     let execute =
         match getString "op" root with
-        | "peers" -> fun () -> reply (json (fun w -> strings w "peers" (b.boardPeers ())))
+        | "peers" -> fun () -> doneWith (reply (json (fun w -> strings w "peers" (b.boardPeers ()))))
         | "read" ->
             let after = tryGetInt64 "after_seq" root |> Option.defaultValue 0L
 
@@ -452,24 +453,29 @@ let private board b action root =
                     else
                         reply (Encoding.UTF8.GetString bytes)
 
-                page 64
+                doneWith (page 64)
         | "post" ->
             let text = getString "text" root
             let mentions = listOrEmpty "mentions" asString root
 
             fun () ->
-                b.postBoard mentions text
-                |> Result.map (fun (entry, notified, offline) ->
-                    json (fun w ->
-                        number w "seq" entry.seq
-                        strings w "notified" notified
-                        strings w "offline" offline))
-                |> result
+                task {
+                    let! posted = b.postBoard mentions text
+
+                    return
+                        posted
+                        |> Result.map (fun (entry, notified, offline) ->
+                            json (fun w ->
+                                number w "seq" entry.seq
+                                strings w "notified" notified
+                                strings w "offline" offline))
+                        |> result
+                }
         | _ -> invalid "Unknown board operation."
 
     {
         action = action
-        execute = fun _ _ -> doneWith (execute ())
+        execute = fun _ _ -> execute ()
     }
 
 let private agent b (action: ReviewAction) root =
@@ -842,7 +848,8 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
                     execute =
                         fun _ ct ->
                             task {
-                                let! r = b.mcp.CallTool(t.qualifiedName, action.rawArgs, ct)
+                                let! r =
+                                    b.mcp.CallTool(t.qualifiedName, action.rawArgs, ct, filesDir = b.review.filesDir)
 
                                 return
                                     match r with

@@ -55,6 +55,7 @@ module internal Spill =
     val pointer: id: string -> string
 
 module Journal =
+    val internal writeBoard: IO.FileStream -> ReadOnlyMemory<byte> -> ValueTask
     val internal maxBoardPosts: int
     val internal boardFileName: string
     val readBoard: sessionDir: string -> Result<BoardEntry list, string>
@@ -73,11 +74,32 @@ module Journal =
 [<Sealed; NoEquality; NoComparison>]
 type SessionWriter =
     interface IDisposable
+    interface IAsyncDisposable
     static member Open: home: string * sessionId: string * ?strictFsync: bool -> Result<SessionWriter, string>
+
+    static member internal Open:
+        home: string * sessionId: string * keepStreamOpen: bool * ?strictFsync: bool -> Result<SessionWriter, string>
+
     member SessionDir: string
     member LastSeq: int64
     member internal InitialRootSeq: int64
-    member internal BoardCount: int
+    member Entries: unit -> Entry list
+
+    member internal AppendBoardPostAsync:
+        write: (IO.FileStream -> ReadOnlyMemory<byte> -> ValueTask) *
+        prepare: (unit -> int64) *
+        author: string *
+        mentions: string list *
+        text: string *
+        publish: ((unit -> BoardEntry) -> 'a) ->
+            Task<'a>
+
+    member internal AppendBoardRewindAsync:
+        write: (IO.FileStream -> ReadOnlyMemory<byte> -> ValueTask) *
+        toRootSeq: int64 *
+        publish: ((unit -> string option) -> 'a) ->
+            Task<'a>
+
     member internal LastBoardSeq: int64
     member ReadBoard: unit -> BoardEntry list
     member AppendBoardPost: rootSeq: int64 * author: string * mentions: string list * text: string -> BoardEntry

@@ -42,8 +42,6 @@ type internal ChildCommand =
     | Board of string
 
 module Agents =
-    // Leave room for a full turn of board notifications even if ordinary steering is saturated.
-    let internal steerLimit = 64
     let maxDepth = 2
 
     let private validSlug (name: string) =
@@ -111,46 +109,66 @@ module Agents =
                 ]
         }
 
-    let createWorktree home repoDir slugName baseRef hostEnv ct =
-        task {
-            match HostPaths.resolveRealPath home with
-            | Error reason -> return Error reason
-            | Ok _ when not (validSlug slugName) -> return Error "Invalid agent name."
-            | Ok home ->
-                let! resolved =
-                    git
-                        repoDir
-                        hostEnv
-                        [
-                            "rev-parse"
-                            "--verify"
-                            "--end-of-options"
-                            (defaultArg baseRef "HEAD") + "^{commit}"
-                        ]
-                        ct
-
-                match resolved with
-                | Error e -> return Error e
-                | Ok commit ->
-                    let id = Guid.NewGuid().ToString("N")
-                    let root = Path.Combine(home, "worktrees")
-                    Config.ensurePrivateDir root
-                    let path = Path.Combine(root, id)
-                    let branch = $"galatea/{slugName}-{id[..7]}"
-
-                    let! added =
-                        git repoDir hostEnv [ "worktree"; "add"; "-b"; branch; "--"; path; commit ] ct
-
-                    return
-                        added
-                        |> Result.map (fun _ ->
-                            {
-                                path = path
-                                branch = branch
-                                baseRepo = repoDir
-                                baseCommit = commit
-                            })
+    [<Struct; NoEquality; NoComparison>]
+    type private GitStatus =
+        {
+            revision: int64
+            ownerToken: CancellationToken
+            work: Task<struct (int64 * string list)>
         }
+
+    // One cache per root, with the host environment fixed at registration.
+    // Each waiter can leave independently. Only the root cancels shared Git I/O.
+    let internal cachedGitDirtyFiles (tracker: ModifiedTracker) hostEnv =
+        let gate = Lock()
+
+        let cache = Collections.Generic.Dictionary<string, GitStatus>()
+
+        let stale now entry =
+            entry.ownerToken.IsCancellationRequested
+            || (entry.work.IsCompleted
+                && (not entry.work.IsCompletedSuccessfully
+                    || (let struct (expires, _) = entry.work.Result in expires <= now)))
+
+        fun rootToken cwd (ct: CancellationToken) ->
+            task {
+                ct.ThrowIfCancellationRequested()
+
+                match directory Environment.CurrentDirectory cwd with
+                | Error _ -> return []
+                | Ok path ->
+                    let work =
+                        Sync.withLock gate (fun () ->
+                            let revision = tracker.Revision
+                            let now = Environment.TickCount64
+
+                            match cache.TryGetValue path with
+                            | true, entry when entry.revision = revision && not (stale now entry) -> entry.work
+                            | _ ->
+                                for KeyValue(key, entry) in cache do
+                                    if stale now entry then
+                                        cache.Remove key |> ignore
+
+                                let work =
+                                    task {
+                                        let! files = gitDirtyFiles path hostEnv rootToken
+                                        return struct (Environment.TickCount64 + 1500L, files)
+                                    }
+
+                                Sync.observeFault work
+
+                                cache[path] <-
+                                    {
+                                        revision = revision
+                                        ownerToken = rootToken
+                                        work = work
+                                    }
+
+                                work)
+
+                    let! struct (_, files) = work.WaitAsync ct
+                    return files
+            }
 
     let isWorktreeClean (tree: WorktreeInfo) hostEnv ct =
         task {
@@ -225,6 +243,57 @@ module Agents =
                     return Ok()
         }
 
+    let createWorktree home repoDir slugName baseRef hostEnv ct =
+        task {
+            match HostPaths.resolveRealPath home with
+            | Error reason -> return Error reason
+            | Ok _ when not (validSlug slugName) -> return Error "Invalid agent name."
+            | Ok home ->
+                let! resolved =
+                    git
+                        repoDir
+                        hostEnv
+                        [
+                            "rev-parse"
+                            "--verify"
+                            "--end-of-options"
+                            (defaultArg baseRef "HEAD") + "^{commit}"
+                        ]
+                        ct
+
+                match resolved with
+                | Error e -> return Error e
+                | Ok commit ->
+                    let id = Guid.NewGuid().ToString("N")
+                    let root = Path.Combine(home, "worktrees")
+                    Config.ensurePrivateDir root
+                    let path = Path.Combine(root, id)
+                    let branch = $"galatea/{slugName}-{id[..7]}"
+
+                    let tree =
+                        {
+                            path = path
+                            branch = branch
+                            baseRepo = repoDir
+                            baseCommit = commit
+                        }
+
+                    // Git may have published the checkout before cancellation wins the wait.
+                    try
+                        let! added =
+                            git repoDir hostEnv [ "worktree"; "add"; "-b"; branch; "--"; path; commit ] ct
+
+                        if Result.isError added then
+                            let! _ = cleanup home tree hostEnv true
+                            ()
+
+                        return Result.map (fun _ -> tree) added
+                    with :? OperationCanceledException as ex ->
+                        let! _ = cleanup home tree hostEnv true
+                        Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+                        return Error "Cancelled."
+        }
+
     // Preserve sequence numbers (including compaction cutoffs) and keep each retained call adjacent to its results.
     let private neutralize (entries: Entry list) =
         let copy = List.toArray entries
@@ -290,9 +359,9 @@ module Agents =
     let internal persist home (parent: SessionMeta) context (meta: SessionMeta) =
         let fresh () =
             SessionWriter.Open(home, meta.id)
-            |> Result.map (fun writer ->
+            |> Result.bind (fun writer ->
                 use writer = writer
-                writer.WriteMeta meta)
+                Storage.protect (fun () -> writer.WriteMeta meta))
 
         match context with
         | SpawnContext.Fresh -> fresh ()
@@ -312,9 +381,6 @@ type private ChildControl =
         mutable closed: bool
     }
 
-    member child.TrySteer text =
-        child.steer.Reader.Count < Agents.steerLimit && child.steer.Writer.TryWrite text
-
     // Called under gate. A completed channel may still hold an entire unread buffer.
     member child.Close() =
         child.closed <- true
@@ -328,7 +394,7 @@ type private ChildControl =
             else
                 match command with
                 | ChildCommand.Board message -> child.steer.Writer.TryWrite message
-                | ChildCommand.Steer text -> child.TrySteer("[from user]: " + text)
+                | ChildCommand.Steer text -> child.steer.Writer.TryWrite("[from user]: " + text)
                 | ChildCommand.Cancel ->
                     child.Close()
                     Sync.observeFault (child.cts.CancelAsync())
@@ -357,38 +423,67 @@ type AgentTree
         unregister: string -> unit,
         ct: CancellationToken
     ) =
+    // Most children never delegate. Avoid a full session listing for each leaf.
     let knownChildren =
-        Journal.listSessions home false
-        |> Result.defaultWith (IOException >> raise)
-        |> List.choose (fun m ->
-            if
-                m.parentId = Some parent.id
-                && m.role = SessionRole.Child
-                && Option.exists Agents.valid m.childName
-            then
-                m.childName |> Option.map (fun name -> name, (m.id, m.worktree))
-            else
-                None)
-        |> dict
-        |> Collections.Generic.Dictionary
+        lazy
+            (Journal.listSessions home false
+             |> Result.defaultWith (IOException >> raise)
+             |> List.choose (fun m ->
+                 if
+                     m.parentId = Some parent.id
+                     && m.role = SessionRole.Child
+                     && Option.exists Agents.valid m.childName
+                 then
+                     m.childName |> Option.map (fun name -> name, (m.id, m.worktree))
+                 else
+                     None)
+             |> dict
+             |> Collections.Generic.Dictionary)
+
+    let pendingNames = Collections.Generic.HashSet<string>()
+
+    let drained =
+        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let activeRuns = ConcurrentDictionary<string, ChildRun>()
     let changes = new SemaphoreSlim(1, 1)
+    let lifetime = Lock()
+    let mutable users = 0
+    let mutable disposing = false
     let completed = ResizeArray<string * ChildRun>()
     let mutable closed = false
 
-    let serialize f =
+    let serialize stopped f =
         task {
-            do! changes.WaitAsync()
+            let admitted =
+                Sync.withLock lifetime (fun () ->
+                    if drained.Task.IsCompleted then
+                        false
+                    else
+                        users <- users + 1
+                        true)
 
-            try
-                return! f ()
-            finally
-                changes.Release() |> ignore
+            if not admitted then
+                return stopped
+            else
+                try
+                    do! changes.WaitAsync()
+
+                    try
+                        return! f ()
+                    finally
+                        changes.Release() |> ignore
+                finally
+                    Sync.withLock lifetime (fun () ->
+                        users <- users - 1
+                        // No caller can be mutating pendingNames, waiting on or releasing changes.
+                        if users = 0 && disposing && closed && pendingNames.Count = 0 then
+                            changes.Dispose()
+                            drained.SetResult())
         }
 
     let launch name (meta: SessionMeta) message =
-        let steer = Channel.CreateBounded<string>(Agents.steerLimit + Journal.maxBoardPosts)
+        let steer = Channel.CreateUnbounded<string>()
         let cts = CancellationTokenSource.CreateLinkedTokenSource ct
 
         let child =
@@ -463,115 +558,132 @@ type AgentTree
                 observed = false
             }
 
+    let reserve (req: SpawnRequest) =
+        let template =
+            catalog
+            |> List.tryFind (fun t -> t.kind = CatalogKind.Agent && Some t.name = req.template)
+
+        if closed || ct.IsCancellationRequested then
+            Error "Parent stopped."
+        elif depth >= Agents.maxDepth then
+            Error "Maximum depth reached."
+        elif not (Agents.valid req.name) then
+            Error "Invalid agent name."
+        elif knownChildren.Value.ContainsKey req.name || pendingNames.Contains req.name then
+            Error "Name already in use. Use send."
+        elif req.template.IsSome && template.IsNone then
+            Error "Unknown agent template."
+        else
+            Agents.directory parent.cwd (defaultArg req.cwd ".")
+            |> Result.map (fun cwd ->
+                pendingNames.Add req.name |> ignore
+                cwd, template)
+
+    let releaseName name =
+        serialize () (fun () ->
+            pendingNames.Remove name |> ignore
+            Task.FromResult())
+
+    let registerChild (req: SpawnRequest) cwd template (tree: WorktreeInfo option) =
+        let now = DateTimeOffset.UtcNow
+
+        let meta =
+            { parent with
+                id = Guid.NewGuid().ToString("N")
+                role = SessionRole.Child
+                parentId = Some parent.id
+                childName = Some req.name
+                title = req.name
+                template = req.template
+                worktree = tree
+                cwd = tree |> Option.map _.path |> Option.defaultValue cwd
+                readOnly =
+                    parent.readOnly
+                    || req.readOnly
+                    || Option.exists (fun (t: CatalogEntry) -> t.readOnly) template
+                    || List.exists (fun (dir, ro) -> ro && HostPaths.within dir cwd) parent.addDirs
+                autonomy = max parent.autonomy (defaultArg req.autonomy parent.autonomy)
+                model =
+                    req.model
+                    |> Option.orElse (Option.bind (fun (t: CatalogEntry) -> t.model) template)
+                    |> Option.defaultValue parent.model
+                createdAt = now
+                updatedAt = now
+            }
+
+        Agents.persist home parent req.context meta
+        |> Result.map (fun () ->
+            knownChildren.Value[req.name] <- meta.id, tree
+            launch req.name meta req.task
+            meta)
+
     new(home, hostEnv, parent, depth, catalog, run, ct) =
         new AgentTree(home, hostEnv, parent, depth, catalog, run, (fun _ _ -> ()), ignore, ct)
 
     member _.Spawn(req: SpawnRequest) =
-        serialize (fun () ->
-            task {
-                let template =
-                    catalog
-                    |> List.tryFind (fun t -> t.kind = CatalogKind.Agent && Some t.name = req.template)
+        task {
+            match! serialize (Error "Parent stopped.") (fun () -> Task.FromResult(reserve req)) with
+            | Error reason -> return Error reason
+            | Ok(cwd, template) ->
+                // The async finally reacquires changes even if Git or persistence throws.
+                use _reservation =
+                    { new IAsyncDisposable with
+                        member _.DisposeAsync() = ValueTask(releaseName req.name)
+                    }
 
-                if closed || ct.IsCancellationRequested then
-                    return Error "Parent stopped."
-                elif depth >= Agents.maxDepth then
-                    return Error "Maximum depth reached."
-                elif not (Agents.valid req.name) then
-                    return Error "Invalid agent name."
-                elif knownChildren.ContainsKey req.name then
-                    return Error "Name already in use. Use send."
-                elif req.template.IsSome && template.IsNone then
-                    return Error "Unknown agent template."
-                elif activeRuns.Count >= 64 then
-                    return Error "Child run limit reached."
-                else
-                    match Agents.directory parent.cwd (defaultArg req.cwd ".") with
-                    | Error e -> return Error e
-                    | Ok cwd ->
-                        let! tree =
-                            task {
-                                if req.worktree || Option.exists (fun (t: CatalogEntry) -> t.worktree) template then
-                                    let! result = Agents.createWorktree home cwd req.name None hostEnv ct
-                                    return Result.map Some result
-                                else
-                                    return Ok None
-                            }
+                let! created =
+                    task {
+                        if req.worktree || Option.exists (fun (t: CatalogEntry) -> t.worktree) template then
+                            try
+                                let! result = Agents.createWorktree home cwd req.name None hostEnv ct
+                                return Result.map Some result
+                            with :? OperationCanceledException when ct.IsCancellationRequested ->
+                                return Error "Parent stopped."
+                        else
+                            return Ok None
+                    }
 
-                        match tree with
-                        | Error e -> return Error e
-                        | Ok tree ->
-                            let now = DateTimeOffset.UtcNow
+                let! result =
+                    serialize (Error "Parent stopped.") (fun () ->
+                        if closed || ct.IsCancellationRequested then
+                            Task.FromResult(Error "Parent stopped.")
+                        else
+                            Task.FromResult(Result.bind (registerChild req cwd template) created))
 
-                            let meta =
-                                { parent with
-                                    id = Guid.NewGuid().ToString("N")
-                                    role = SessionRole.Child
-                                    parentId = Some parent.id
-                                    childName = Some req.name
-                                    title = req.name
-                                    template = req.template
-                                    worktree = tree
-                                    cwd = tree |> Option.map _.path |> Option.defaultValue cwd
-                                    readOnly =
-                                        parent.readOnly
-                                        || req.readOnly
-                                        || Option.exists (fun (t: CatalogEntry) -> t.readOnly) template
-                                        || List.exists (fun (dir, ro) -> ro && HostPaths.within dir cwd) parent.addDirs
-                                    autonomy = max parent.autonomy (defaultArg req.autonomy parent.autonomy)
-                                    model =
-                                        req.model
-                                        |> Option.orElse (Option.bind (fun (t: CatalogEntry) -> t.model) template)
-                                        |> Option.defaultValue parent.model
-                                    createdAt = now
-                                    updatedAt = now
-                                }
+                match result, created with
+                | Error _, Ok(Some tree) ->
+                    let! _ = Agents.cleanup home tree hostEnv true
+                    ()
+                | _ -> ()
 
-                            match Agents.persist home parent req.context meta with
-                            | Error e ->
-                                for t in Option.toList tree do
-                                    let! _ = Agents.cleanup home t hostEnv true
-                                    ()
-
-                                return Error e
-                            | Ok() ->
-                                knownChildren[req.name] <- meta.id, tree
-                                launch req.name meta req.task
-                                return Ok meta
-            })
+                return result
+        }
 
     member _.Send(name: string, message: string) =
-        serialize (fun () ->
+        serialize (Error "Agent unavailable.") (fun () ->
             task {
                 let text = "[from parent]: " + message
                 let mutable delivered = false
-                let mutable full = false
 
                 match activeRuns.TryGetValue name with
                 | true, run ->
                     let child = run.control
+                    delivered <- Sync.withLock child.gate (fun () -> child.steer.Writer.TryWrite text)
 
-                    Sync.withLock child.gate (fun () ->
-                        delivered <- child.TrySteer text
-                        full <- not delivered && not child.closed)
-
-                    if not delivered && not full then
+                    if not delivered then
                         let! _ = run.task
 
                         if not run.observed then
-                            if completed.Count >= 64 then
-                                full <- true
-                            else
-                                completed.Add(name, run)
-                                activeRuns.TryRemove name |> ignore
+                            completed.Add(name, run)
+                            activeRuns.TryRemove name |> ignore
                 | _ -> ()
 
                 if delivered then
                     return Ok()
-                elif closed || ct.IsCancellationRequested || full then
+                elif closed || ct.IsCancellationRequested then
                     return Error "Agent unavailable."
                 else
-                    match knownChildren.TryGetValue name with
+                    match knownChildren.Value.TryGetValue name with
                     | false, _ -> return Error "Unknown child."
                     | true, (id, _) ->
                         match Journal.readMeta (Path.Combine(home, "sessions", id)) with
@@ -583,7 +695,6 @@ type AgentTree
                             || m.role <> SessionRole.Child
                             ->
                             return Error "Child metadata mismatch."
-                        | Ok _ when activeRuns.Count >= 64 -> return Error "Child run limit reached."
                         | Ok m ->
                             let! ready = Agents.resume home m hostEnv ct
 
@@ -606,7 +717,7 @@ type AgentTree
     member _.Wait(names: string list option, mode, timeoutMs: int option, ct: CancellationToken) =
         task {
             let! runs =
-                serialize (fun () ->
+                serialize Array.empty (fun () ->
                     let selected (name, child: ChildRun) =
                         not child.observed && Option.forall (List.contains name) names
 
@@ -634,7 +745,7 @@ type AgentTree
                     ()
 
                 return!
-                    serialize (fun () ->
+                    serialize [] (fun () ->
                         task {
                             let answers = ResizeArray<_>()
 
@@ -655,7 +766,7 @@ type AgentTree
         }
 
     member _.Kill(name: string, cleanupWorktree: bool) =
-        serialize (fun () ->
+        serialize (Error "Agent unavailable.") (fun () ->
             task {
                 match activeRuns.TryGetValue name with
                 | true, child ->
@@ -664,7 +775,7 @@ type AgentTree
                     ()
                 | _ -> ()
 
-                match knownChildren.TryGetValue name with
+                match knownChildren.Value.TryGetValue name with
                 | true, (_, Some tree) -> return! Agents.cleanup home tree hostEnv cleanupWorktree
                 | true, (_, None) -> return Ok()
                 | _ -> return Error "Unknown child."
@@ -678,7 +789,7 @@ type AgentTree
         ]
 
     member _.StopAsync() =
-        serialize (fun () ->
+        serialize () (fun () ->
             task {
                 closed <- true
 
@@ -693,10 +804,9 @@ type AgentTree
     // A turn owns the controls. Session cleanup owns idle worktrees.
     member internal this.StopAndDisposeControlsAsync() =
         task {
-            try
-                do! this.StopAsync()
-            finally
-                changes.Dispose()
+            Sync.withLock lifetime (fun () -> disposing <- true)
+            do! this.StopAsync()
+            do! drained.Task
         }
 
     interface IAsyncDisposable with
@@ -705,7 +815,7 @@ type AgentTree
                 task {
                     do! this.StopAndDisposeControlsAsync()
 
-                    for _, tree in knownChildren.Values do
+                    for _, tree in knownChildren.Value.Values do
                         for t in Option.toList tree do
                             let! _ = Agents.cleanup home t hostEnv false
                             ()

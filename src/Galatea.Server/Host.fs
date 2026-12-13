@@ -395,7 +395,6 @@ module private Listener =
         builder.WebHost.ConfigureKestrel(fun options ->
             options.AddServerHeader <- false
             options.Limits.MaxRequestBodySize <- Nullable(int64 Api.jsonLimit)
-            options.Limits.MaxConcurrentConnections <- Nullable 256L
             options.ListenHandle(uint64 socket.Handle, Action<_> http1)
 
             tcp

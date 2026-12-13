@@ -35,10 +35,14 @@ type internal ChildCommand =
     | Board of string
 
 module Agents =
-    val internal steerLimit: int
     val maxDepth: int
     val internal valid: name: string -> bool
     val gitDirtyFiles: cwd: string -> hostEnv: Map<string, string> -> CancellationToken -> Task<string list>
+
+    val internal cachedGitDirtyFiles:
+        ModifiedTracker ->
+        Map<string, string> ->
+            (CancellationToken -> string -> CancellationToken -> Task<string list>)
 
     val createWorktree:
         home: string ->

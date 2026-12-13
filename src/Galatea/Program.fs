@@ -159,6 +159,8 @@ let private run home command ct =
 [<EntryPoint>]
 let main argv =
     try
+        UnixFileStatus.raiseOpenFileLimit ()
+
         match Avatar.WorkerProcess.tryRun argv with
         | Some result -> result
         | None ->

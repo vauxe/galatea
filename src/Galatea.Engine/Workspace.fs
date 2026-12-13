@@ -39,7 +39,13 @@ type SearchMatch =
 [<Sealed; NoEquality; NoComparison>]
 type ModifiedTracker() =
     let paths = ConcurrentDictionary<string, byte>()
-    member internal _.Record path = paths[path] <- 0uy
+    let mutable revision = 0L
+
+    member internal _.Record path =
+        paths[path] <- 0uy
+        Interlocked.Increment(&revision) |> ignore
+
+    member _.Revision = Interlocked.Read(&revision)
     member _.Snapshot() = paths.Keys |> Seq.sort |> Seq.toList
 
 module Workspace =

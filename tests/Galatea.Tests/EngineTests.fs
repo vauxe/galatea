@@ -197,6 +197,107 @@ let private boardTests =
     testList
         "e2e.board"
         [
+            testCaseTask "a paused board write leaves deltas, snapshots and child registration live"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let server, url = LoopbackHttp.listenHttp ()
+                    use _listener = server
+
+                    let pending =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let release =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let pause file data =
+                        ValueTask(
+                            task {
+                                pending.TrySetResult() |> ignore
+                                do! release.Task.WaitAsync limit
+                                do! Journal.writeBoard file data
+                            }
+                            :> Task
+                        )
+
+                    use engine =
+                        new SessionEngine(tmp.Dir "home", full (config url), Web.fetch, writeBoard = pause)
+
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let id = root.meta.id
+                    use stop = new CancellationTokenSource(limit)
+                    use stream = engine.Subscribe(id, 0L, stop.Token).GetAsyncEnumerator()
+                    let run = engine.RunHeadless(prompt id, ct)
+                    let! req = accept server
+                    let! _ = readBody req
+
+                    let posts =
+                        Array.init 96 (fun i -> userPost engine id (if i = 0 then [ "all" ] else []) (string i))
+
+                    let! child =
+                        task {
+                            try
+                                do! pending.Task.WaitAsync limit
+                                reply req 200 "text/event-stream" (delta "live" + calls [ spawn; wait ])
+
+                                while not stream.Current.IsDelta do
+                                    let! more = stream.MoveNextAsync()
+                                    Expect.isTrue more "subscriber still connected"
+
+                                Expect.equal stream.Current (ServerEvent.Delta("root", "live")) "streaming during write"
+                                let! child = accept server
+                                let! body = readBody child
+
+                                Expect.isFalse
+                                    (body.Contains("[board #", StringComparison.Ordinal))
+                                    "no uncommitted replay"
+
+                                let! h = history engine id
+                                Expect.equal h.activeChildren.Length 1 "registered while writing"
+                                let! visible = engine.GetBoard(id, 0L, ct)
+                                Expect.isEmpty visible "no partial post"
+                                return child
+                            finally
+                                release.TrySetResult() |> ignore
+                        }
+
+                    let! receipts = Task.WhenAll posts
+                    let published = ResizeArray<BoardEntry>()
+
+                    while published.Count < receipts.Length do
+                        let! more = stream.MoveNextAsync()
+                        Expect.isTrue more "connected"
+
+                        match stream.Current with
+                        | ServerEvent.BoardPosted post -> published.Add post
+                        | ServerEvent.Snapshot _
+                        | ServerEvent.Delta _
+                        | ServerEvent.ToolEvent _
+                        | ServerEvent.EntryCommitted _
+                        | ServerEvent.ApprovalRequired _
+                        | ServerEvent.ApprovalResolved _
+                        | ServerEvent.StatusChanged _
+                        | ServerEvent.Completed _
+                        | ServerEvent.Error _ -> ()
+
+                    let expected = receipts |> Array.map (fun (post, _, _) -> post)
+                    Expect.sequenceEqual published expected "SSE and receipts agree"
+
+                    Expect.sequenceEqual
+                        (Journal.readBoard (tmp.Path $"home/sessions/{id}") |> ok)
+                        expected
+                        "disk order"
+
+                    let _, notified, _ = receipts[0]
+                    Expect.contains notified "worker" "registered child receives the broadcast"
+                    reply child 200 "text/event-stream" (answer "next")
+                    let! follow = exchange server (answer "child done")
+                    has follow "[board #1"
+                    let! _ = exchange server (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsFinished "root settled"
+                }
+
             testEngine "board posts after rewind follow the active tip through fork and a second rewind" full
             <| fun tmp server engine id ->
                 task {
@@ -275,12 +376,23 @@ let private boardTests =
                     Expect.equal (h.snapshotSeq, h.entries.Length) (5L, 2) "committed history is visible"
                     let! posts = engine.GetBoard(id, 0L, ct)
                     Expect.isEmpty posts "live view agrees with history"
-                    let! next, _, _ = userPost engine id [] "after recovery"
+
+                    let! blocked =
+                        engine.SendCommand(id, SessionCommand.BoardPost([], "before recovery"), ct)
+
+                    Expect.isTrue blocked.IsRefused "missing marker blocks later posts"
+
+                    do! engine.DisposeAsync()
+
+                    use recovered =
+                        new SessionEngine(tmp.Path "home", full (config (Seq.exactlyOne server.Prefixes)))
+
+                    let! next, _, _ = userPost recovered id [] "after recovery"
                     Expect.equal next.rootSeq 2L "new posts use the committed cut"
                     Expect.equal (Journal.readBoard (tmp.Path $"home/sessions/{id}")) (Ok [ next ]) "disk agrees"
                 }
 
-            testEngine "board idle validation, capacity, tool pagination and rewind restore space" ask
+            testEngine "board validation, pagination and rolling window across reopen, fork and rewind" ask
             <| fun tmp server engine id ->
                 task {
                     let post = userPost engine id
@@ -370,24 +482,42 @@ let private boardTests =
                     let cut = donePage.snapshotSeq
                     do! command engine id (SessionCommand.UserInput("next", []))
                     let! _ = exchange server (answer "new turn")
-                    let! _ = idle engine id
+                    let! second = idle engine id
 
                     let! atLimit, _, _ =
                         post (List.map string [ 1..8 ] @ [ "8" ]) (String.replicate 512 "😺")
 
                     Expect.equal atLimit.mentions.Length 8 "eight distinct names"
 
-                    for n in 68..256 do
+                    for n in 68..1100 do
                         let! _ = post [] (string n)
                         ()
 
-                    do! reject [] "full"
+                    let! window = engine.GetBoard(id, 0L, ct)
+                    Expect.equal (window |> List.map _.seq) [ 77L .. 1100L ] "latest 1024 in memory"
+                    Expect.equal (Journal.readBoard dir) (Ok window) "same window on disk"
+                    Expect.equal (File.ReadAllLines(Path.Combine(dir, "board.jsonl"))).Length 1100 "append-only"
+
+                    let forkAt seq =
+                        task {
+                            match! engine.SendCommand(id, SessionCommand.Fork seq, ct) with
+                            | CommandReply.Forked fork -> return! engine.GetBoard(fork.meta.id, 0L, ct)
+                            | CommandReply.Refused _
+                            | CommandReply.Accepted
+                            | CommandReply.Answer _
+                            | CommandReply.BoardPosted _ -> return failtest "expected a fork"
+                        }
+
+                    let! latest = forkAt second.snapshotSeq
+                    Expect.equal latest window "fork reopens with a full window"
+                    let! earlier = forkAt cut
+                    Expect.equal (earlier |> List.map _.seq) [ 1L .. 66L ] "cut before evicted posts"
                     do! command engine id (SessionCommand.Rewind cut)
                     let! active = engine.GetBoard(id, 0L, ct)
-                    Expect.equal active.Length 66 "only active posts count"
+                    Expect.equal active earlier "rewind restores earlier surviving posts"
                     Expect.equal (Journal.readBoard dir) (Ok active) "durable rewind"
                     let! resumed, _, _ = post [] "resumed"
-                    Expect.equal resumed.seq 258L "no reuse after rewind"
+                    Expect.equal resumed.seq 1102L "no reuse after rewind"
                 }
 
             testEngine "board reserved spawns and exactly one same-turn broadcast with no stale turn replay" ask
@@ -610,7 +740,7 @@ let private boardTests =
                         "trusted identities"
                 }
 
-            testEngine "board notifications have space even when both steering queues are full" full
+            testEngine "board notifications follow large bursts on both steering queues" full
             <| fun tmp server engine id ->
                 task {
                     do! command engine id (SessionCommand.UserInput("start", []))
@@ -621,11 +751,8 @@ let private boardTests =
                     let child = (List.exactlyOne h.activeChildren).sessionId
 
                     for target in [ id; child ] do
-                        for _ in 1..64 do
+                        for _ in 1..128 do
                             do! command engine target (SessionCommand.Steer "ordinary")
-
-                        let! overflow = engine.SendCommand(target, SessionCommand.Steer "full", ct)
-                        Expect.isTrue overflow.IsRefused "ordinary limit unchanged"
 
                     let! _, recipients, offline =
                         userPost engine id [ "root"; "worker" ] "still delivered"
@@ -745,7 +872,7 @@ let private boardTests =
                     has (List.last (results h)).content "engine-owned"
                 }
 
-            testEngine "board child policy, six-post quota and reset on a subsequent run" ask
+            testEngine "board author and mention policy survive repeated child posts and resumed runs" ask
             <| fun tmp server engine id ->
                 task {
                     do! command engine id (SessionCommand.UserInput("start", []))
@@ -773,7 +900,7 @@ let private boardTests =
                     let! _ = exchange server (answer "done")
                     let! _ = idle engine id
                     let! posts = engine.GetBoard(id, 0L, ct)
-                    Expect.equal (posts |> List.map _.author) (List.replicate 7 "worker") "engine author and quota"
+                    Expect.equal (posts |> List.map _.author) (List.replicate 8 "worker") "engine-assigned author"
 
                     let worker =
                         Journal.listSessions (tmp.Path "home") false
@@ -785,12 +912,11 @@ let private boardTests =
 
                     Expect.equal
                         (output |> List.map _.isError)
-                        [ true; true; false; false; false; false; false; false; true; false ]
-                        "only successful posts count"
+                        ([ true; true ] @ List.replicate 8 false)
+                        "only @all and self-mentions are refused"
 
                     has output[0].content "@all"
                     has output[1].content "yourself"
-                    has output[8].content "$GALATEA_SHARED"
                 }
         ]
 
@@ -956,6 +1082,79 @@ let private operations =
                         (File.ReadAllText(tmp.Path $"home/sessions/{id}/files/{spill}"))
                         original
                         "original spill"
+                }
+
+            testCaseTask "root and two children multiplex one MCP server with private spill and image files"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let server, url = LoopbackHttp.listenHttp ()
+                    use listener = server
+                    let marker = tmp.Path "started"
+                    let home = tmp.Dir "home"
+                    // The server withholds every response until all three requests arrive.
+                    let source =
+                        {
+                            name = "shared"
+                            readOnly = true
+                            transport = McpTests.stdio marker "3"
+                        }
+
+                    use engine =
+                        new SessionEngine(
+                            home,
+                            { full (config url) with
+                                mcpServers = [ source ]
+                            }
+                        )
+
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let run = engine.RunHeadless(prompt root.meta.id, ct)
+                    let large = "mcp__shared__echo", """{"text":"large"}"""
+                    let other = "agent", """{"op":"spawn","name":"other","task":"second"}"""
+                    let! _ = exchange listener (calls [ spawn; other; large; wait ])
+
+                    for _ in 1..2 do
+                        let! _ = exchange listener (calls [ large ])
+                        ()
+
+                    for _ in 1..3 do
+                        let! _ = exchange listener (answer "finished")
+                        ()
+
+                    let! result = run.WaitAsync limit
+                    Expect.isTrue result.IsFinished "root and children settled"
+                    let lines = File.ReadAllLines marker
+                    Expect.equal (Array.tail lines) [| "discovery" |] "one server and one discovery"
+                    let sessions = Journal.listSessions home false |> ok
+                    Expect.equal sessions.Length 3 "root with two children"
+
+                    for session in sessions do
+                        let dir = tmp.Path $"home/sessions/{session.id}"
+
+                        let output =
+                            Journal.readEntries dir
+                            |> ok
+                            |> toolResults
+                            |> List.filter _.spillId.IsSome
+                            |> List.exactlyOne
+
+                        let image = List.exactlyOne output.images
+                        let spill = output.spillId.Value
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(dir, "files", spill)))
+                            (String.replicate 12000 "猫")
+                            "own spill"
+
+                        Expect.equal (FileInfo(Path.Combine(dir, "files", image.fileId)).Length) 8L "own image"
+
+                        for peer in sessions do
+                            if peer.id <> session.id then
+                                for file in [ image.fileId; spill ] do
+                                    Expect.isFalse
+                                        (File.Exists(tmp.Path $"home/sessions/{peer.id}/files/{file}"))
+                                        "no bleed"
                 }
 
             testCaseTask "frozen MCP discovery, read-only permissions and search"
@@ -1628,63 +1827,172 @@ let private concurrency =
                         ()
                 }
 
+            testCaseTask "remote event and UTF-8 byte budgets include sealed deltas until consumed"
+            <| fun () ->
+                task {
+                    let subscriber = Subscriber false
+
+                    let send event =
+                        Expect.isTrue (subscriber.Publish event) "accepted"
+
+                    let consume event =
+                        task {
+                            let! next = subscriber.Next ct
+                            Expect.equal next (Some event) "causal order"
+                        }
+
+                    let chunk agent text = ServerEvent.Delta(agent, text)
+                    let barrier = ServerEvent.StatusChanged SessionStatus.Working
+
+                    for _ in 1..40 do
+                        for _ in 1..1024 do
+                            send (chunk "a" "猫")
+                            send (chunk "b" "🦊")
+
+                        send barrier
+                        do! consume (chunk "a" (String.replicate 1024 "猫"))
+                        do! consume (chunk "b" (String.replicate 1024 "🦊"))
+                        do! consume barrier
+
+                    for _ in 1..128 do
+                        send (chunk "a" (String.replicate 2048 "🦊"))
+                        send barrier
+
+                    Expect.isFalse (subscriber.Publish(chunk "b" "x")) "1 MiB across all agents and events"
+                    subscriber.Close()
+
+                    let wedged = Subscriber false
+
+                    for _ in 1..4096 do
+                        Expect.isTrue (wedged.Publish barrier) "event capacity"
+
+                    Expect.isFalse (wedged.Publish barrier) "event cap"
+                    wedged.Close()
+
+                    for _ in 1..4096 do
+                        let! next = wedged.Next ct
+                        Expect.equal next (Some barrier) "drain accepted prefix"
+
+                    let! eof = wedged.Next ct
+                    Expect.isNone eof "clean disconnect"
+                }
+
+            testCaseTask "local subscriber retains lifecycle events through a child tool burst"
+            <| fun () ->
+                task {
+                    let subscriber = Subscriber true
+
+                    let publish e =
+                        Expect.isTrue (subscriber.Publish e) "local subscriber stays connected"
+
+                    let call = ToolEvent.Started { id = "1"; name = "read"; args = "{}" }
+                    let first = ServerEvent.StatusChanged SessionStatus.Working
+                    let last = ServerEvent.Completed(Outcome.Finished "done")
+                    publish first
+
+                    for i = 1 to 1024 do
+                        for _ = 1 to 8 do
+                            publish (ServerEvent.ToolEvent(string i, call))
+
+                    publish last
+                    subscriber.Close()
+                    let! start = subscriber.Next ct
+                    Expect.equal start (Some first) "earlier status retained"
+                    let mutable next = start
+
+                    while next <> Some last do
+                        let! item = subscriber.Next ct
+                        Expect.isSome item "completion retained"
+                        next <- item
+                }
+
+            testEngine "bursty readers coalesce losslessly before tools and completion" full
+            <| fun _ server engine id ->
+                task {
+                    use stop = new CancellationTokenSource(limit)
+                    use remote = engine.Subscribe(id, 0L, stop.Token).GetAsyncEnumerator()
+                    let client = InProcessEngineClient.create engine
+                    use local = (client.subscribe id 0L stop.Token).GetAsyncEnumerator()
+                    let parts = [ for i in 1..600 -> $"猫{i}" ]
+                    let burst = parts |> List.map delta |> String.concat ""
+                    let expected = String.concat "" parts
+                    let run = engine.RunHeadless(prompt id, ct)
+                    let! _ = exchange server (burst + calls [ "note", """{"content":"saved"}""" ])
+                    let! _ = exchange server (burst + finish)
+                    let! result = run
+                    Expect.isTrue result.IsFinished "no backpressure"
+
+                    for reader in [ remote; local ] do
+                        let text = StringBuilder()
+                        let mutable tools = 0
+                        let mutable chunks = 0
+
+                        while not reader.Current.IsCompleted do
+                            let! next = reader.MoveNextAsync()
+                            Expect.isTrue next "still connected"
+
+                            match reader.Current with
+                            | ServerEvent.Delta(agent, part) ->
+                                Expect.equal agent "root" "agent"
+                                chunks <- chunks + 1
+                                text.Append part |> ignore
+                            | ServerEvent.ToolEvent _ ->
+                                Expect.equal (text.ToString()) expected "all preceding text before each tool event"
+                                tools <- tools + 1
+                            | ServerEvent.Completed _ ->
+                                Expect.equal (text.ToString()) (expected + expected) "exact final text"
+                            | ServerEvent.Snapshot _
+                            | ServerEvent.EntryCommitted _
+                            | ServerEvent.StatusChanged _
+                            | ServerEvent.ApprovalRequired _
+                            | ServerEvent.ApprovalResolved _
+                            | ServerEvent.BoardPosted _
+                            | ServerEvent.Error _ -> ()
+
+                        Expect.equal tools 2 "both tool events"
+                        Expect.equal chunks 2 "one coalesced delta per burst"
+                }
+
             testEngine "slow remote disconnect, in-process lifecycle survives delta flood" full
             <| fun _ server engine id ->
                 task {
                     use stop = new CancellationTokenSource(limit)
-                    use slow = engine.Subscribe(id, 0L, stop.Token).GetAsyncEnumerator()
+                    use remote = engine.Subscribe(id, 0L, stop.Token).GetAsyncEnumerator()
                     let client = InProcessEngineClient.create engine
                     use local = (client.subscribe id 0L stop.Token).GetAsyncEnumerator()
                     let run = engine.RunHeadless(prompt id, ct)
                     let! _ = exchange server (calls [ "note", """{"content":"saved"}""" ])
-                    let flood = [ for i in 1..600 -> delta (string i) ] |> String.concat ""
-                    let! _ = exchange server (flood + finish)
+                    let blocks = Array.init 129 (fun i -> $"{i:D4}" + String.replicate 2047 "🐈")
+                    let! _ = exchange server ((blocks |> Array.map delta |> String.concat "") + finish)
                     let! result = run
                     Expect.isTrue result.IsFinished "no backpressure"
-                    let mutable more = true
-                    let mutable count = 0
-                    let mutable expectedDelta = 1
 
-                    while more do
-                        let! next = slow.MoveNextAsync()
-                        more <- next
+                    for reader in [ remote; local ] do
+                        let text = StringBuilder()
+                        let mutable tools = 0
+                        let mutable more = true
 
-                        if next then
-                            count <- count + 1
+                        while more && not reader.Current.IsCompleted do
+                            let! next = reader.MoveNextAsync()
+                            more <- next
 
-                            match slow.Current with
-                            | ServerEvent.Delta(_, text) ->
-                                Expect.equal text (string expectedDelta) "contiguous delta prefix"
-                                expectedDelta <- expectedDelta + 1
-                            | ServerEvent.Snapshot _
-                            | ServerEvent.StatusChanged _
-                            | ServerEvent.EntryCommitted _
-                            | ServerEvent.ToolEvent _ when expectedDelta = 1 -> ()
-                            | ServerEvent.Snapshot _
-                            | ServerEvent.StatusChanged _
-                            | ServerEvent.EntryCommitted _
-                            | ServerEvent.ToolEvent _
-                            | ServerEvent.ApprovalRequired _
-                            | ServerEvent.ApprovalResolved _
-                            | ServerEvent.Completed _
-                            | ServerEvent.BoardPosted _
-                            | ServerEvent.Error _ -> failtest "event after a gap"
+                            if next then
+                                match reader.Current with
+                                | ServerEvent.Delta(_, part) -> text.Append part |> ignore
+                                | ServerEvent.ToolEvent _ -> tools <- tools + 1
+                                | ServerEvent.Snapshot _
+                                | ServerEvent.EntryCommitted _
+                                | ServerEvent.StatusChanged _
+                                | ServerEvent.ApprovalRequired _
+                                | ServerEvent.ApprovalResolved _
+                                | ServerEvent.Completed _
+                                | ServerEvent.BoardPosted _
+                                | ServerEvent.Error _ -> ()
 
-                    Expect.equal count 257 "snapshot and bounded prefix before EOF"
-                    Expect.isGreaterThan expectedDelta 1 "received streaming data"
-                    let mutable tools = 0
-                    let mutable doneReading = false
-
-                    while not doneReading do
-                        let! next = local.MoveNextAsync()
-                        Expect.isTrue next "local active"
-
-                        if local.Current.IsToolEvent then
-                            tools <- tools + 1
-
-                        doneReading <- local.Current.IsCompleted
-
-                    Expect.equal tools 2 "both tool events"
+                        Expect.equal more (obj.ReferenceEquals(reader, local)) "only remote disconnects"
+                        Expect.equal tools 2 "preserve lifecycle"
+                        let expected = if more then blocks[97..] else blocks[..127]
+                        Expect.equal (text.ToString()) (String.concat "" expected) "bounded complete UTF-8 chunks"
                 }
 
             testEngine "delete cancels waiting tree, removes sessions, shared and dirty worktree" full

@@ -297,7 +297,16 @@ module private Mcp =
         [<VolatileField>]
         let mutable tools: McpToolInfo list option = None
 
-        let mutable pending = 0
+        // Count the owner until cancellation has closed admission. A gap
+        // between two calls can never signal shutdown prematurely.
+        let mutable pending = 1
+
+        let drained =
+            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let releaseUser () =
+            if Interlocked.Decrement(&pending) = 0 then
+                drained.TrySetResult() |> ignore
 
         let connect ct =
             task {
@@ -350,13 +359,36 @@ module private Mcp =
                     return raise ex
             }
 
-        // Only the gate owner can retire a connection. Reconnect never replays a call or changes tools.
-        let disconnect () =
-            match session with
-            | None -> Task.CompletedTask
-            | Some(_, close) ->
-                session <- None
-                close ()
+        let acquire (token: CancellationToken) =
+            task {
+                do! gate.WaitAsync token
+
+                try
+                    token.ThrowIfCancellationRequested()
+
+                    match session with
+                    | Some(client, _) -> return client
+                    | None -> return! connect token
+                finally
+                    gate.Release() |> ignore
+            }
+
+        // Client identity is the connection version. Another failed request
+        // may already have retired this client and allowed a reconnect.
+        let disconnect (expected: McpClient option) =
+            task {
+                do! gate.WaitAsync()
+
+                try
+                    match session with
+                    | Some(client, close) when expected |> Option.forall (fun old -> obj.ReferenceEquals(client, old)) ->
+                        session <- None
+                        do! close ()
+                    | Some _
+                    | None -> ()
+                finally
+                    gate.Release() |> ignore
+            }
 
         member _.Name = server.name
         member _.Tools = tools |> Option.defaultValue []
@@ -367,10 +399,10 @@ module private Mcp =
                 action: McpClient -> McpToolInfo list -> CancellationToken -> Task<Result<'a, string>>
             ) =
             task {
-                let admitted = Interlocked.Increment(&pending) <= 32
+                Interlocked.Increment(&pending) |> ignore
 
                 try
-                    if stopped.IsCancellationRequested || not admitted then
+                    if stopped.IsCancellationRequested then
                         return Error "MCP server unavailable."
                     else
                         use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, stopped)
@@ -378,43 +410,40 @@ module private Mcp =
                         let token = deadline.Token
 
                         try
-                            do! gate.WaitAsync token
+                            let! client = acquire token
 
                             try
-                                token.ThrowIfCancellationRequested()
-
-                                let! client =
-                                    match session with
-                                    | Some(client, _) -> Task.FromResult client
-                                    | None -> connect token
-
-                                try
-                                    return! action client tools.Value token
-                                with ex ->
-                                    do! disconnect ()
-                                    ExceptionDispatchInfo.Throw ex
-                                    return raise ex
-                            finally
-                                gate.Release() |> ignore
+                                return! action client tools.Value token
+                            with
+                            | :? OperationCanceledException when token.IsCancellationRequested ->
+                                return Error "MCP request cancelled or timed out."
+                            | :? ModelContextProtocol.McpProtocolException -> return Error "MCP protocol error."
+                            | ex ->
+                                do! disconnect (Some client)
+                                ExceptionDispatchInfo.Throw ex
+                                return raise ex
                         // boundary: MCP servers and SDK failures can include credentials or untrusted output.
                         with
                         | :? OperationCanceledException -> return Error "MCP request cancelled or timed out."
                         | _ -> return Error "MCP transport or protocol error."
                 finally
-                    Interlocked.Decrement(&pending) |> ignore
+                    releaseUser ()
             }
 
         // The owner cancels admission and all waiters before closing.
         member _.Close() =
             task {
-                do! gate.WaitAsync()
+                releaseUser ()
+                do! drained.Task
+
                 use _gate = gate
                 tools <- None
-                do! disconnect ()
+                do! disconnect None
             }
 
 [<Sealed; NoEquality; NoComparison>]
 type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
+    let defaultDir = filesDir
     let stopped = new CancellationTokenSource()
 
     let servers =
@@ -464,7 +493,7 @@ type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
         |> List.filter (fun t -> matches t.qualifiedName || matches t.description)
         |> List.truncate (max 0 maxResults)
 
-    member _.CallTool(qualifiedName: string, rawArgs: string, ct: CancellationToken) =
+    member _.CallTool(qualifiedName: string, rawArgs: string, ct: CancellationToken, ?filesDir: string) =
         match
             Config.mcpServerForTool config.mcpServers qualifiedName
             |> Option.bind (fun target -> servers |> List.tryFind (fun server -> server.Name = target.name)),
@@ -482,7 +511,10 @@ type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
                         | Some tool ->
                             let request = CallToolRequestParams(Name = tool.toolName, Arguments = args)
                             let! result = client.CallToolAsync(request, cancellationToken = token)
-                            return Ok(Mcp.output filesDir result)
+
+                            return
+                                Storage.protect (fun () -> Mcp.output (Option.orElse defaultDir filesDir) result)
+                                |> Result.mapError (fun _ -> "Cannot save MCP output.")
                     }
             )
 

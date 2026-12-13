@@ -86,6 +86,293 @@ let tests =
     testList
         "integration.agents"
         [
+            testCaseTask "1024 concurrent children receive board and parent messages before Wait All"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    UnixFileStatus.raiseOpenFileLimit ()
+                    let count = 1024
+                    let deadline = TimeSpan.FromSeconds 30.
+                    let ready, release = signal<unit>(), signal<unit>()
+                    let mutable started = 0
+                    let controls = Collections.Generic.Dictionary<string, ChildCommand -> bool>()
+                    let register (m: SessionMeta) push = controls.Add(m.title, push)
+
+                    let run (m: SessionMeta) (drain: unit -> string list) (token: CancellationToken) =
+                        task {
+                            use writer = SessionWriter.Open(tmp.Root, m.id, keepStreamOpen = false) |> ok
+                            let input = drain () |> List.exactlyOne
+                            let! _ = writer.Append(Event.Input(Notice, input, []))
+
+                            if Interlocked.Increment(&started) = count then
+                                ready.SetResult()
+
+                            do! release.Task.WaitAsync token
+                            Expect.equal (drain ()) [ "broadcast"; "[from parent]: ping" ] m.title
+                            let! _ = writer.Append(Event.ModelTurn(TurnContent.FinalText [], None))
+                            return Outcome.Finished input
+                        }
+
+                    use tree =
+                        new AgentTree(tmp.Root, env, session tmp, 0, [], run, register, ignore, ct)
+
+                    let timer = Diagnostics.Stopwatch.StartNew()
+                    let names = Array.init count (fun i -> $"worker-{i}")
+                    let! spawned = names |> Array.map (spawn >> tree.Spawn) |> Task.WhenAll
+
+                    for result in spawned do
+                        ignore (ok result)
+
+                    do! ready.Task.WaitAsync deadline
+                    Expect.equal (tree.Active().Length) count "all children are at the barrier together"
+                    let waiting = tree.Wait(None, WaitMode.All, None, ct)
+
+                    for name in names do
+                        Expect.isTrue (controls[name](ChildCommand.Board "broadcast")) name
+                        let! sent = tree.Send(name, "ping")
+                        ok sent
+
+                    Expect.isFalse waiting.IsCompleted "nothing released early"
+                    release.SetResult()
+                    let! results = waiting.WaitAsync deadline
+                    timer.Stop()
+                    Expect.equal results.Length count "all completions observed"
+                    Expect.equal (results |> List.map fst |> Set.ofList) (Set.ofArray names) "no omissions"
+
+                    for name, outcome in results do
+                        Expect.equal outcome (Outcome.Finished name) name
+
+                    Expect.isEmpty (tree.Active()) "all joined"
+                    printfn "1024 concurrent children from spawn through Wait All in %d ms" timer.ElapsedMilliseconds
+                }
+
+            testCaseTask "parallel worktree adds reserve names without blocking live siblings or stop"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let m = session tmp
+                    do! initRepo m.cwd
+
+                    let git =
+                        tmp.Write
+                            "bin/git"
+                            """#!/bin/sh
+PATH=${PATH#*:}
+case " $* " in
+  *" worktree add "*)
+    git "$@" || exit $?
+    echo started >> started
+    while [ ! -e release ]; do /bin/sleep 0.01; done
+    exit 0
+    ;;
+esac
+exec git "$@"
+"""
+
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                    let host = env.Add("PATH", tmp.Path "bin" + ":" + env["PATH"])
+                    let ready = signal<unit>()
+
+                    let run _ (drain: unit -> string list) token =
+                        task {
+                            ignore (drain ())
+                            ready.SetResult()
+                            do! Task.Delay(Timeout.Infinite, token)
+                            return Outcome.Cancelled
+                        }
+
+                    use tree = new AgentTree(tmp.Root, host, m, 0, [], run, ct)
+                    let! live = tree.Spawn(spawn "live")
+                    do! ready.Task.WaitAsync timeout
+
+                    let add name =
+                        tree.Spawn { spawn name with worktree = true }
+
+                    let jobs = [| add "one"; add "two" |]
+
+                    try
+                        let bothStarted _ =
+                            let path = tmp.Path "repo/started"
+                            Task.FromResult(File.Exists path && (File.ReadAllLines path).Length = 2)
+
+                        do! TestSupport.waitUntil timeout bothStarted "both git worktree adds started"
+                        Expect.equal (Directory.GetDirectories(tmp.Path "worktrees")).Length 2 "checkouts exist"
+                        let! sent = tree.Send("live", "ping").WaitAsync timeout
+                        ok sent
+                        Expect.equal (tree.Active()) [ "live", (ok live).id ] "only existing sibling visible"
+                        let! duplicate = (add "one").WaitAsync timeout
+                        Expect.equal duplicate (Error "Name already in use. Use send.") "pending duplicate"
+                        let! pending = tree.Wait(None, WaitMode.Any, Some 0, ct).WaitAsync timeout
+                        Expect.isEmpty pending "wait remains responsive"
+                        let! killed = tree.Kill("live", false).WaitAsync timeout
+                        ok killed
+                        do! tree.StopAsync().WaitAsync timeout
+                    finally
+                        tmp.Write "repo/release" "" |> ignore
+
+                    let! results = (Task.WhenAll jobs).WaitAsync timeout
+
+                    for result in results do
+                        Expect.equal result (Error "Parent stopped.") "stopped during checkout"
+
+                    Expect.isEmpty (Directory.GetDirectories(tmp.Path "worktrees")) "abandoned checkouts removed"
+                    Expect.equal (Journal.listSessions tmp.Root false |> ok |> List.length) 2 "no pending metadata"
+
+                    File.Delete(tmp.Path "repo/release")
+                    use stopped = new CancellationTokenSource()
+                    use next = new AgentTree(tmp.Root, host, m, 0, [], run, stopped.Token)
+                    let pending = next.Spawn { spawn "one" with worktree = true }
+
+                    try
+                        do!
+                            TestSupport.waitUntil
+                                timeout
+                                (fun _ -> Task.FromResult((File.ReadAllLines(tmp.Path "repo/started")).Length = 3))
+                                "checkout created before cancellation"
+
+                        stopped.Cancel()
+                        let! cancelled = pending.WaitAsync timeout
+                        Expect.equal cancelled (Error "Parent stopped.") "cancellation while git is running"
+                        Expect.isEmpty (Directory.GetDirectories(tmp.Path "worktrees")) "cancelled checkout removed"
+                    finally
+                        tmp.Write "repo/release" "" |> ignore
+                }
+
+            testCaseTask "Git status is single-flight per canonical directory and refreshed on every edit"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let bin = tmp.Dir "bin"
+
+                    let git =
+                        tmp.Write
+                            "bin/git"
+                            """#!/bin/sh
+echo started >> calls
+while [ ! -e release ]; do /bin/sleep 0.01; done
+printf '?? %s\n' "$(cat version)"
+"""
+
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                    let tracker = ModifiedTracker()
+
+                    let lookup =
+                        Agents.cachedGitDirtyFiles tracker (env.Add("PATH", bin + ":/usr/bin:/bin")) ct
+
+                    let alias = tmp.Path "alias"
+                    Directory.CreateSymbolicLink(alias, tmp.Root) |> ignore
+                    tmp.Write "version" "first" |> ignore
+
+                    let jobs =
+                        Array.init 80 (fun i -> lookup (if i % 2 = 0 then tmp.Root else alias) ct)
+
+                    let count () =
+                        (File.ReadAllLines(tmp.Path "calls")).Length
+
+                    use stopped = new CancellationTokenSource()
+                    let cancelled = lookup tmp.Root stopped.Token
+                    stopped.Cancel()
+
+                    try
+                        do!
+                            Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                (fun () -> task { let! _ = cancelled in return () })
+                                "one waiter cancels"
+                    finally
+                        tmp.Write "release" "" |> ignore
+
+                    let! snapshots = (Task.WhenAll jobs).WaitAsync timeout
+
+                    for files in snapshots do
+                        Expect.equal files [ "first" ] "shared result"
+
+                    Expect.equal (count ()) 1 "one process"
+                    tmp.Write "version" "second" |> ignore
+                    let! cached = lookup tmp.Root ct
+                    Expect.equal cached [ "first" ] "short TTL"
+
+                    for name in [ "second"; "third" ] do
+                        let prior = tracker.Revision
+                        tmp.Write "version" name |> ignore
+                        tracker.Record(tmp.Path "version")
+                        Expect.equal tracker.Revision (prior + 1L) "same path also invalidates"
+                        let! next = lookup tmp.Root ct
+                        Expect.equal next [ name ] "immediate refresh"
+
+                    Expect.equal (count ()) 3 "one process per revision"
+                }
+
+            testCaseTask "Git status replaces a cancelled turn before its process is reaped"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    use owner = new CancellationTokenSource()
+
+                    let git =
+                        tmp.Write
+                            "git"
+                            """#!/bin/sh
+if [ -e started ]; then echo '?? fresh'; exit; fi
+: > started
+exec /bin/sleep 30
+"""
+
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+
+                    let lookup =
+                        Agents.cachedGitDirtyFiles (ModifiedTracker()) (env.Add("PATH", tmp.Root))
+
+                    let first = lookup owner.Token tmp.Root ct
+
+                    do!
+                        TestSupport.waitUntil
+                            timeout
+                            (fun _ -> Task.FromResult(File.Exists(tmp.Path "started")))
+                            "first status in flight"
+
+                    // Cancellation callbacks run newest first, before the linked process token is cancelled.
+                    let mutable second = Task.FromResult []
+                    use _start = owner.Token.Register(fun () -> second <- lookup ct tmp.Root ct)
+                    owner.Cancel()
+
+                    do!
+                        TestSupport.throwsTask<OperationCanceledException>
+                            (fun () -> task { let! _ = first.WaitAsync timeout in return () })
+                            "first turn cancelled"
+
+                    let! files = second.WaitAsync timeout
+                    Expect.equal files [ "fresh" ] "second turn has its own status"
+                }
+
+            testCaseTask "disposal drains queued Spawn and Send callers before releasing controls"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let started, release = signal<unit>(), signal<unit>()
+
+                    let run _ _ _ =
+                        task {
+                            started.SetResult()
+                            do! release.Task.WaitAsync timeout
+                            return Outcome.Cancelled
+                        }
+
+                    let tree = new AgentTree(tmp.Root, env, session tmp, 0, [], run, ct)
+                    let! child = tree.Spawn(spawn "busy")
+                    ignore (ok child)
+                    do! started.Task.WaitAsync timeout
+                    let closing = (tree :> IAsyncDisposable).DisposeAsync().AsTask()
+                    let spawnNext = tree.Spawn(spawn "next")
+                    let send = tree.Send("busy", "ping")
+                    Expect.isFalse send.IsCompleted "waiting behind stop"
+                    release.SetResult()
+                    do! closing.WaitAsync timeout
+                    let! spawned = spawnNext.WaitAsync timeout
+                    let! sent = send.WaitAsync timeout
+                    Expect.equal spawned (Error "Parent stopped.") "no late launch"
+                    Expect.equal sent (Error "Agent unavailable.") "no late delivery"
+                }
+
             testCaseTask "slug, duplicate, depth and authority gates. Cancellation joins both generations"
             <| fun () ->
                 task {
@@ -247,7 +534,7 @@ let tests =
                     Expect.isEmpty children "unregistered on exit"
                 }
 
-            testCaseTask "killing a child with 64 unread messages still permits a new turn"
+            testCaseTask "killing a child with 1024 unread messages still permits a new turn"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
@@ -269,12 +556,10 @@ let tests =
                     ignore (ok child)
                     do! ready.Task.WaitAsync timeout
 
-                    for _ in 1..64 do
+                    for _ in 1..1024 do
                         let! sent = tree.Send("worker", "pending")
                         ignore (ok sent)
 
-                    let! full = tree.Send("worker", "overflow")
-                    Expect.isError full "live queue full"
                     let! killed = tree.Kill("worker", false)
                     ignore (ok killed)
                     let! sent = tree.Send("worker", "resume").WaitAsync timeout
@@ -329,6 +614,47 @@ let tests =
                     Expect.equal (List.map fst both |> List.sort) [ "fast"; "slow" ] "all"
                     let! none = wait tree WaitMode.All
                     Expect.isEmpty none "fully observed"
+                }
+
+            testCaseTask "resuming many children preserves every unobserved completion"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let release = signal<unit>()
+
+                    let run _ (drain: unit -> string list) (token: CancellationToken) =
+                        task {
+                            let input = drain () |> List.exactlyOne
+
+                            if input = "[from parent]: again" then
+                                do! release.Task.WaitAsync token
+
+                            return Outcome.Finished input
+                        }
+
+                    use tree = new AgentTree(tmp.Root, env, session tmp, 0, [], run, ct)
+                    let names = [ for i in 1..80 -> $"child-{i}" ]
+
+                    for name in names do
+                        let! result = tree.Spawn(spawn name)
+                        ignore (ok result)
+
+                    do! TestSupport.waitUntil timeout (fun _ -> Task.FromResult(tree.Active().IsEmpty)) "first run"
+
+                    for name in names do
+                        let! sent = tree.Send(name, "again")
+                        ok sent
+
+                    Expect.equal (tree.Active().Length) names.Length "all resumed"
+                    release.SetResult()
+                    let! results = wait tree WaitMode.All
+                    let byName = results |> List.groupBy fst |> Map.ofList
+
+                    for name in names do
+                        Expect.equal
+                            (List.map snd byName[name])
+                            [ Outcome.Finished name; Outcome.Finished "[from parent]: again" ]
+                            name
                 }
 
             testCaseTask "an idle wake before observation returns both completions"

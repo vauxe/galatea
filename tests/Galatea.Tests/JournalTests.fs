@@ -123,6 +123,159 @@ let private io =
     testList
         "integration.journal"
         [
+            testCaseTask "child history releases idle descriptors but retains its lease and recovers appends"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    Galatea.UnixFileStatus.raiseOpenFileLimit ()
+                    Galatea.UnixFileStatus.raiseOpenFileLimit ()
+
+                    let openChild () =
+                        SessionWriter.Open(tmp.Root, "worker", keepStreamOpen = false, strictFsync = true)
+                        |> ok
+
+                    let file = tmp.Path "sessions/worker/history.jsonl"
+
+                    let checkIdle (writer: SessionWriter) =
+                        Expect.isError (SessionWriter.Open(tmp.Root, "worker")) "session lease held"
+                        Expect.equal (Journal.readEntries writer.SessionDir) (Ok(writer.Entries())) "flushed"
+                        Expect.equal (mode file) 0o600 "private"
+
+                        if OperatingSystem.IsLinux() then
+                            let openHistory =
+                                Directory.EnumerateFiles "/proc/self/fd"
+                                |> Seq.exists (fun fd -> FileInfo(fd).LinkTarget = file)
+
+                            Expect.isFalse openHistory "no idle history descriptor"
+
+                    do!
+                        task {
+                            use child = openChild ()
+                            checkIdle child
+                            do! writeAll child [ input "one"; answer ]
+                            checkIdle child
+                            File.AppendAllText(file, "torn")
+                        }
+
+                    do!
+                        task {
+                            use child = openChild ()
+                            checkIdle child
+                            do! writeAll child [ input "two"; answer ]
+                            Expect.equal child.LastSeq 4L "continued after repair"
+                            checkIdle child
+                            File.Move(file, file + ".saved")
+                            File.CreateSymbolicLink(file, file + ".saved") |> ignore
+
+                            do!
+                                throwsTask<IOException>
+                                    (fun () -> task { let! _ = child.Append answer in return () })
+                                    "no follow"
+
+                            File.Delete file
+                            File.Move(file + ".saved", file)
+                        }
+
+                    use reopened = openChild ()
+
+                    Expect.equal
+                        (reopened.Entries())
+                        (entries [ input "one"; answer; input "two"; answer ])
+                        "all entries"
+
+                    checkIdle reopened
+                }
+
+            testCaseTask "live history snapshots include rewinds, reopen repair and concurrent appends"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let openWriter () = SessionWriter.Open(tmp.Root, "s") |> ok
+
+                    let check (writer: SessionWriter) =
+                        Expect.equal
+                            (writer.Entries())
+                            (Journal.readEntries writer.SessionDir |> ok)
+                            "cache matches disk"
+
+                    do!
+                        task {
+                            use writer = openWriter ()
+                            Expect.isEmpty (writer.Entries()) "fresh"
+                            do! writeAll writer [ input "one"; answer ]
+                            let before = writer.Entries()
+                            do! writeAll writer [ input "two"; answer; Event.Rewind 2L ]
+                            Expect.equal before (entries [ input "one"; answer ]) "immutable prior snapshot"
+                            check writer
+                            let file = Path.Combine(writer.SessionDir, "history.jsonl")
+                            File.Move(file, file + ".saved")
+
+                            try
+                                let! _ = writer.Append(Event.Rewind 2L)
+                                Expect.equal (writer.Entries().Length) 6 "rewind validated without reopening history"
+                            finally
+                                File.Move(file + ".saved", file)
+
+                            let! _ = writer.Append(model (calls [ read "unfinished" ]))
+                            check writer
+                        }
+
+                    use reopened = openWriter ()
+                    Expect.isGreaterThan reopened.LastSeq 7L "repair appended"
+                    check reopened
+                    let! _ = Array.init 1024 (fun i -> reopened.Append(input (string i))) |> Task.WhenAll
+                    check reopened
+                }
+
+            testCaseTask "close waits for admitted board writes and refuses new posts"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    use writer = SessionWriter.Open(tmp.Root, "s") |> ok
+
+                    let release =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let pause file bytes =
+                        ValueTask(
+                            task {
+                                do! release.Task.WaitAsync(Fixtures.timeout)
+                                do! Journal.writeBoard file bytes
+                            }
+                            :> Task
+                        )
+
+                    let post () =
+                        writer.AppendBoardPostAsync(
+                            pause,
+                            (fun () -> 0L),
+                            "user",
+                            [],
+                            "pending",
+                            fun commit -> commit ()
+                        )
+
+                    let posts = Array.init 12 (fun _ -> post ())
+                    let closed = (writer :> IAsyncDisposable).DisposeAsync().AsTask()
+
+                    try
+                        Expect.isFalse closed.IsCompleted "writer lease retained"
+                        Expect.isError (SessionWriter.Open(tmp.Root, "s")) "no racing second writer"
+
+                        do!
+                            throwsTask<ObjectDisposedException>
+                                (fun () -> task { let! _ = post () in return () })
+                                "closed admission"
+                    finally
+                        release.TrySetResult() |> ignore
+
+                    let! results = Task.WhenAll posts
+                    do! closed.WaitAsync(Fixtures.timeout)
+                    use next = SessionWriter.Open(tmp.Root, "s") |> ok
+
+                    Expect.equal (next.ReadBoard()) (List.ofArray results) "all admitted writes persisted in order"
+                }
+
             testCaseTask "board lazy creation, private append, rewind replay and strict torn tail recovery"
             <| fun () ->
                 task {
@@ -169,6 +322,87 @@ let private io =
                     Expect.equal next.seq 4L "rewind consumes a sequence"
                     Expect.equal (Journal.readBoard dir) (Ok [ kept; next ]) "replay does not resurrect posts"
                 }
+            testCaseTask "standalone board rewind refills an evicted prefix even when history stays active"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let openWriter () = SessionWriter.Open(tmp.Root, "s") |> ok
+
+                    do!
+                        task {
+                            use writer = openWriter ()
+                            do! writeAll writer [ input "one"; answer; input "two"; answer ]
+
+                            let post rootSeq i =
+                                writer.AppendBoardPostAsync(
+                                    Journal.writeBoard,
+                                    (fun () -> rootSeq),
+                                    "root",
+                                    [],
+                                    string i,
+                                    fun commit -> commit ()
+                                )
+
+                            let! _ =
+                                Array.init 1050 (fun i -> post (if i < 1030 then 2L else 4L) i) |> Task.WhenAll
+
+                            Expect.equal (writer.ReadBoard() |> List.map _.seq) [ 27L .. 1050L ] "newest posts"
+                        }
+
+                    do
+                        use writer = openWriter ()
+                        Expect.equal (writer.ReadBoard() |> List.map _.seq) [ 27L .. 1050L ] "reopen"
+                        writer.AppendBoardRewind 2L
+                        Expect.equal (writer.ReadBoard() |> List.map _.seq) [ 7L .. 1030L ] "refill"
+                        writer.AppendBoardPost(4L, "root", [], "new") |> ignore
+
+                    use writer = openWriter ()
+                    let expected = [ yield! [ 8L .. 1030L ]; 1052L ]
+                    Expect.equal (writer.ReadBoard() |> List.map _.seq) expected "later post survives the marker"
+                    Expect.equal (Journal.readBoard writer.SessionDir) (Ok(writer.ReadBoard())) "read-only replay"
+                }
+
+            testCaseTask "failed full-window replay blocks posts until the missing rewind is repaired"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let openWriter () = SessionWriter.Open(tmp.Root, "s") |> ok
+
+                    do!
+                        task {
+                            use writer = openWriter ()
+                            do! writeAll writer [ input "one"; answer; input "two"; answer ]
+
+                            let post rootSeq =
+                                writer.AppendBoardPostAsync(
+                                    Journal.writeBoard,
+                                    (fun () -> rootSeq),
+                                    "root",
+                                    [],
+                                    "post",
+                                    fun f -> f ()
+                                )
+
+                            let! _ = Array.init Journal.maxBoardPosts (fun _ -> post 4L) |> Task.WhenAll
+                            let! _ = writer.Append(Event.Rewind 2L)
+                            let path = Path.Combine(writer.SessionDir, Journal.boardFileName)
+                            File.Move(path, path + ".saved")
+                            let! error = writer.AppendBoardRewindAsync(Journal.writeBoard, 2L, fun f -> f ())
+                            File.Move(path + ".saved", path)
+                            Expect.isSome error "replay failed before writing a marker"
+                            Expect.isEmpty (writer.ReadBoard()) "live view advanced"
+
+                            do!
+                                throwsTask<IOException>
+                                    (fun () -> task { let! _ = post 2L in return () })
+                                    "restoring the file cannot bypass the missing marker"
+                        }
+
+                    use recovered = openWriter ()
+                    Expect.isEmpty (recovered.ReadBoard()) "discarded posts stay discarded"
+                    Expect.equal recovered.LastBoardSeq (int64 Journal.maxBoardPosts + 1L) "repaired once"
+                }
+
             testCaseTask "board recovery heals a missing rewind once and retains the active tip across reopen"
             <| fun () ->
                 task {

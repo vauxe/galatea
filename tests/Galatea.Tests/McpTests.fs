@@ -30,6 +30,7 @@ let private script =
     """import sys, json, os, base64
 with open(sys.argv[1], "a") as f:
     print(os.getpid(), file=f)
+waiting = []
 for line in sys.stdin:
     msg = json.loads(line)
     method = msg["method"]
@@ -49,6 +50,11 @@ for line in sys.stdin:
     elif method == "tools/call":
         args = msg["params"]["arguments"]
         text = args["text"]
+        if text == "invalid":
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32602,"message":"Invalid params"}}), flush=True)
+            continue
+        if text == "pid":
+            text = str(os.getpid())
         if text == "hang":
             continue
         if text == "crash":
@@ -66,7 +72,15 @@ for line in sys.stdin:
             result["content"].append({"type":"image","mimeType":"image/png","data":base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()})
     else:
         continue
-    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
+    response = {"jsonrpc":"2.0","id":msg["id"],"result":result}
+    if method == "tools/call" and sys.argv[2].isdigit():
+        waiting.append(response)
+        if len(waiting) == int(sys.argv[2]):
+            for pending in reversed(waiting):
+                print(json.dumps(pending), flush=True)
+            waiting.clear()
+    else:
+        print(json.dumps(response), flush=True)
 """
 
 let internal stdio path mode =
@@ -225,6 +239,69 @@ let tests =
                 [
                     testSequenced local
                     testSequenced http
+                    testCaseTask "cancelling one outstanding RPC keeps the shared transport alive"
+                    <| fun () ->
+                        task {
+                            use dir = new TempDir()
+                            let marker = dir.Path "started"
+                            use manager = new McpManager(settings (stdio marker "normal"))
+                            let! _ = manager.Discover ct
+                            use stop = new CancellationTokenSource()
+                            let waiting = manager.CallTool(echo, """{"text":"hang"}""", stop.Token)
+
+                            let! first =
+                                manager.CallTool(echo, """{"text":"first"}""", ct).WaitAsync(Fixtures.timeout)
+
+                            Expect.equal (ok first).content "first" "sibling passes outstanding call"
+                            stop.Cancel()
+                            let! cancelled = waiting.WaitAsync(Fixtures.timeout)
+                            Expect.isError cancelled "caller cancelled"
+
+                            let! second =
+                                manager.CallTool(echo, """{"text":"second"}""", ct).WaitAsync(Fixtures.timeout)
+
+                            Expect.equal (ok second).content "second" "remaining client is usable"
+                            Expect.equal (File.ReadAllLines marker).Length 2 "same server"
+                        }
+                    testCaseTask "a JSON-RPC error preserves an outstanding sibling and the stdio PID"
+                    <| fun () ->
+                        task {
+                            use dir = new TempDir()
+                            let marker = dir.Path "started"
+                            use manager = new McpManager(settings (stdio marker "2"))
+
+                            let call text =
+                                manager.CallTool(echo, sprintf """{"text":"%s"}""" text, ct).WaitAsync(Fixtures.timeout)
+
+                            let! _ = manager.Discover ct
+                            let pid = File.ReadLines marker |> Seq.head
+                            // The server holds successful replies in pairs but returns errors immediately.
+                            let sibling = call "pid"
+                            let! invalid = call "invalid"
+                            Expect.equal invalid (Error "MCP protocol error.") "only invalid call failed"
+                            Expect.isFalse sibling.IsCompleted "sibling still pending"
+                            let! after = call "pid"
+                            let! reply = sibling
+                            Expect.equal (ok reply).content pid "sibling completed on the original connection"
+                            Expect.equal (ok after).content pid "same server PID"
+                        }
+                    testCaseTask "72 callers share a client and receive out-of-order replies by request ID"
+                    <| fun () ->
+                        task {
+                            use dir = new TempDir()
+                            let marker = dir.Path "started"
+                            use manager = new McpManager(settings (stdio marker "72"))
+
+                            let calls =
+                                Array.init 72 (fun i -> manager.CallTool(echo, sprintf """{"text":"%d"}""" i, ct))
+
+                            let! replies = (Task.WhenAll calls).WaitAsync(Fixtures.timeout)
+
+                            for i = 0 to replies.Length - 1 do
+                                Expect.equal (ok replies[i]).content (string i) "matched reply"
+
+                            Expect.equal (File.ReadAllLines marker).Length 2 "single initialization"
+                        }
                     testCaseTask "stdio server crash reaps the group and reconnects with the frozen catalog"
                     <| fun () ->
                         task {

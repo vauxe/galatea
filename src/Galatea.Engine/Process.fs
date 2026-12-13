@@ -66,6 +66,7 @@ type DirectResult =
     }
 
 open System.Collections.Concurrent
+open System.Threading.Channels
 open System.Collections.Generic
 open System.ComponentModel
 open System.IO
@@ -74,7 +75,7 @@ open System.Runtime.InteropServices
 open System.Text
 open Galatea
 
-module private Spawn =
+module internal Spawn =
     [<DllImport("galatea_spawn")>]
     extern int galatea_spawn(
         [<MarshalAs(UnmanagedType.LPUTF8Str)>] string exe,
@@ -114,18 +115,289 @@ module private Spawn =
             for p in vec do
                 Marshal.FreeCoTaskMem p
 
+    module PollReactor =
+        [<Struct; StructLayout(LayoutKind.Sequential)>]
+        type Descriptor =
+            val mutable fd: int
+            val mutable events: int16
+            val mutable returned: int16
+
+        [<DllImport("libc", EntryPoint = "poll", SetLastError = true)>]
+        extern int private pollLinux([<In; Out>] Descriptor[] fds, unativeint count, int timeout)
+
+        [<DllImport("libc", EntryPoint = "poll", SetLastError = true)>]
+        extern int private pollDarwin([<In; Out>] Descriptor[] fds, uint32 count, int timeout)
+
+        [<DllImport("libc", SetLastError = true)>]
+        extern int private pipe2([<Out>] int[] fds, int flags)
+
+        [<DllImport("libc", SetLastError = true)>]
+        extern int private pipe([<Out>] int[] fds)
+
+        [<DllImport("libc", SetLastError = true)>]
+        extern int private fcntl(int fd, int cmd, int arg)
+
+        // Darwin arm64 passes the variadic argument on the stack after x0..x7.
+        [<DllImport("libc", EntryPoint = "fcntl", SetLastError = true)>]
+        extern int private fcntlArm(int fd, int cmd, int a, int b, int c, int d, int e, int f, nativeint arg)
+
+        let private wakePipe () =
+            let fds = Array.zeroCreate 2
+
+            let check rc =
+                if rc < 0 then
+                    UnixFileStatus.failIo "reactor pipe" (Marshal.GetLastPInvokeError())
+
+            if OperatingSystem.IsMacOS() then
+                check (pipe fds)
+
+                try
+                    for fd in fds do
+                        let set cmd arg =
+                            if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
+                                check (fcntlArm (fd, cmd, 0, 0, 0, 0, 0, 0, nativeint arg))
+                            else
+                                check (fcntl (fd, cmd, arg))
+
+                        set 2 1 // F_SETFD, FD_CLOEXEC
+                        set 4 4 // F_SETFL, O_NONBLOCK
+                with _ ->
+                    Array.iter (close >> ignore) fds
+                    reraise ()
+            else
+                let flags = UnixFileStatus.openFlags ()
+                check (pipe2 (fds, flags.nonBlock ||| flags.closeOnExec))
+
+            fds
+
+        // A descendant can hold both pipes open after the leader exits. Watch the
+        // leader too, without reaping it or releasing WNOWAIT's process-group protection.
+        [<DllImport("libc", EntryPoint = "syscall")>]
+        extern nativeint private pidfdOpen(nativeint number, int pid, uint32 flags)
+
+        let exitFd pid =
+            if OperatingSystem.IsLinux() then
+                int (pidfdOpen (434n, pid, 0u))
+            else
+                -1
+
+        [<Struct; NoEquality; NoComparison>]
+        type private Watch =
+            {
+                first: int
+                second: int
+                leader: int
+                events: int16
+                deadline: int64
+                generation: int64
+                ready: TaskCompletionSource
+            }
+
+        [<NoEquality; NoComparison>]
+        type Shard =
+            private
+                {
+                    incoming: ConcurrentQueue<Watch>
+                    pipe: int[]
+                }
+
+        let mutable private exits = 0L
+
+        let private wake shard =
+            let mutable b = 1uy
+            // EAGAIN means a wakeup is already queued.
+            while write (shard.pipe[1], &b, 1un) < 0n && Marshal.GetLastPInvokeError() = 4 do
+                ()
+
+        // A live timer or SIGCHLD watch may own no descriptors at all.
+        let tryPack (add: int -> int16 -> unit) (ready: Task) first second leader events =
+            if ready.IsCompleted then
+                false
+            else
+                if first >= 0 then
+                    add first events
+
+                if second >= 0 then
+                    add second 1s
+
+                if leader >= 0 then
+                    add leader 1s
+
+                true
+
+        let private run shard =
+            let active = ResizeArray<struct (Watch * int * int)>()
+            let buf = Array.zeroCreate<byte> 512
+            let mutable fds = Array.zeroCreate<Descriptor> 64
+            let mutable count = 0
+
+            let add fd events =
+                if count = fds.Length then
+                    Array.Resize(&fds, count * 2)
+
+                fds[count].fd <- fd
+                fds[count].events <- events
+                count <- count + 1
+
+            add shard.pipe[0] 1s
+
+            while true do
+                let mutable added = Unchecked.defaultof<Watch>
+
+                while shard.incoming.TryDequeue(&added) do
+                    active.Add(struct (added, 0, 0))
+
+                count <- 1
+                let mutable kept = 0
+                let mutable until = Int64.MaxValue
+                let observed = Volatile.Read(&exits)
+
+                for i = 0 to active.Count - 1 do
+                    let struct (w, _, _) = active[i]
+                    let start = count
+
+                    if tryPack add w.ready.Task w.first w.second w.leader w.events then
+                        active[kept] <- struct (w, start, count)
+                        kept <- kept + 1
+
+                        if w.generation >= 0L && w.generation <> observed then
+                            until <- 0L
+                        else
+                            until <- min until w.deadline
+
+                active.RemoveRange(kept, active.Count - kept)
+
+                let timeout =
+                    if until = Int64.MaxValue then
+                        -1
+                    else
+                        int (Math.Clamp(until - Environment.TickCount64, 0L, int64 Int32.MaxValue))
+
+                let rc =
+                    if OperatingSystem.IsMacOS() then
+                        pollDarwin (fds, uint32 count, timeout)
+                    else
+                        pollLinux (fds, unativeint count, timeout)
+
+                let err = if rc < 0 then Marshal.GetLastPInvokeError() else 0
+
+                if rc > 0 && fds[0].returned <> 0s then
+                    read (shard.pipe[0], buf, unativeint buf.Length) |> ignore
+
+                let now = Environment.TickCount64
+                let generation = Volatile.Read(&exits)
+
+                for i = active.Count - 1 downto 0 do
+                    let struct (w, start, finish) = active[i]
+                    // poll also returns POLLHUP, POLLERR and POLLNVAL unconditionally.
+                    let mutable returned = 0s
+
+                    if rc > 0 then
+                        for j = start to finish - 1 do
+                            returned <- returned ||| fds[j].returned
+
+                    if
+                        w.ready.Task.IsCompleted
+                        || now >= w.deadline
+                        || (w.generation >= 0L && w.generation <> generation)
+                        || returned <> 0s
+                        || (rc < 0 && err <> 4)
+                    then
+                        active[i] <- active[active.Count - 1]
+                        active.RemoveAt(active.Count - 1)
+
+                        if rc < 0 && err <> 4 then
+                            w.ready.TrySetException(IOException $"poll failed (errno {err}).") |> ignore
+                        else
+                            w.ready.TrySetResult() |> ignore
+
+        let private startup = Lock()
+        let mutable private shards: Shard[] = [||]
+
+        let start () =
+            Sync.withLock startup (fun () ->
+                if shards.Length = 0 then
+                    let count = Math.Clamp(Environment.ProcessorCount, 2, 8)
+                    let pending = ResizeArray<Shard>(count)
+
+                    try
+                        for _ = 1 to count do
+                            pending.Add
+                                {
+                                    incoming = ConcurrentQueue<Watch>()
+                                    pipe = wakePipe ()
+                                }
+
+                        let batch = pending.ToArray()
+
+                        for i = 0 to count - 1 do
+                            // Wait for publication so a failed Thread.Start can also roll back safely.
+                            let worker () =
+                                if Sync.withLock startup (fun () -> obj.ReferenceEquals(shards, batch)) then
+                                    run batch[i]
+
+                            Thread(ThreadStart worker, IsBackground = true, Name = $"Galatea poll {i}").Start()
+
+                        shards <- batch
+                    with _ ->
+                        for shard in pending do
+                            Array.iter (close >> ignore) shard.pipe
+
+                        reraise ())
+
+        let forChild pid = shards[pid % shards.Length]
+
+        // pidfd_open is unavailable on macOS and older Linux kernels. Capture
+        // the generation before waitpid to cover a signal racing registration.
+        let private signals =
+            lazy
+                (PosixSignalRegistration.Create(
+                    PosixSignal.SIGCHLD,
+                    fun _ ->
+                        Interlocked.Increment(&exits) |> ignore
+                        Array.iter wake shards
+                ))
+
+        let generation fd =
+            if fd < 0 then
+                signals.Force() |> ignore
+                Volatile.Read(&exits)
+            else
+                -1L
+
+        let watch shard first second leader events deadline generation =
+            let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            shard.incoming.Enqueue
+                {
+                    first = first
+                    second = second
+                    leader = leader
+                    events = events
+                    deadline = deadline
+                    generation = generation
+                    ready = ready
+                }
+
+            wake shard
+            ready
+
+        let interrupt shard (ready: TaskCompletionSource) =
+            if ready.TrySetResult() then
+                wake shard
+
     // Linux ties PDEATHSIG to the creating thread, even in a multithreaded parent.
     let private queue =
-        let jobs = new BlockingCollection<unit -> unit>(64)
+        let jobs = Channel.CreateUnbounded<unit -> unit>()
 
         let work () =
             while true do
-                let job = jobs.Take()
+                let job = jobs.Reader.ReadAsync().AsTask().GetAwaiter().GetResult()
                 job ()
 
-        let worker = Thread(ThreadStart work, IsBackground = true, Name = "Galatea spawn")
+        for i in 1 .. max 4 (min 16 Environment.ProcessorCount) do
+            Thread(ThreadStart work, IsBackground = true, Name = $"Galatea spawn {i}").Start()
 
-        worker.Start()
         jobs
 
     let private resolveExecutable (paths: string[]) (command: string) =
@@ -198,33 +470,62 @@ module private Spawn =
                     else
                         Ok(pid, fds)
 
+        // Cancellation may win until a worker takes ownership. Once started,
+        // always deliver the PID so the caller can terminate and reap it.
+        let mutable claimed = 0
+
+        let cancel () =
+            if Interlocked.Exchange(&claimed, 1) = 0 then
+                reply.SetResult(Error "Launch cancelled.")
+
         let job () =
-            try
-                if ct.IsCancellationRequested then
-                    reply.SetResult(Error "Launch cancelled.")
-                else
-                    reply.SetResult(run ())
-            // boundary: a failed native launch must never terminate the persistent spawner.
-            with ex ->
-                reply.SetResult(Error ex.Message)
+            if Interlocked.Exchange(&claimed, 1) = 0 then
+                try
+                    PollReactor.start ()
 
-        if not (queue.TryAdd job) then
-            reply.SetResult(Error "Spawn queue full.")
+                    reply.SetResult(
+                        if ct.IsCancellationRequested then
+                            Error "Launch cancelled."
+                        else
+                            run ()
+                    )
+                // boundary: a failed native launch must never terminate the persistent spawner.
+                with ex ->
+                    reply.SetResult(Error ex.Message)
 
-        reply.Task
+        task {
+            use _cancel = ct.Register cancel
+
+            if not reply.Task.IsCompleted then
+                do! queue.Writer.WriteAsync job
+
+            return! reply.Task
+        }
 
     let retry () =
         let code = Marshal.GetLastPInvokeError()
         code = 4 || code = (if OperatingSystem.IsMacOS() then 35 else 11)
 
+    [<Struct; NoEquality; NoComparison>]
+    type private WriteResult =
+        | Closed
+        | Written of count: int
+        | Blocked of ready: TaskCompletionSource
+
     [<Sealed; NoEquality; NoComparison>]
     type Child(pid, fds: int[], emit: bool -> byte[] -> int -> unit) =
         let gate = Lock()
+        let shard = PollReactor.forChild pid
         let mutable reaped = false
         let mutable killAt = None
+        let mutable reading = None
+        let mutable writing = None
 
         let closeFd i =
             if fds[i] >= 0 then
+                if i = 0 then
+                    Option.iter (PollReactor.interrupt shard) writing
+
                 close fds[i] |> ignore
                 fds[i] <- -1
 
@@ -247,6 +548,7 @@ module private Spawn =
 
         let completion =
             backgroundTask {
+                let leader = PollReactor.exitFd pid
                 let buf = Array.zeroCreate<byte> 8192
 
                 let drain i =
@@ -273,6 +575,8 @@ module private Spawn =
                     let mutable tailBatches = 16
 
                     while status.IsNone || tailBatches > 0 do
+                        let generation = PollReactor.generation leader
+
                         if status.IsNone then
                             status <- poll ()
 
@@ -285,7 +589,21 @@ module private Spawn =
                         if busy then
                             do! Task.Yield()
                         elif status.IsNone then
-                            do! Task.Delay 10
+                            let wait =
+                                Sync.withLock gate (fun () ->
+                                    let deadline = defaultArg killAt Int64.MaxValue
+
+                                    let deadline =
+                                        if fds[1] < 0 && fds[2] < 0 && leader < 0 then
+                                            min deadline (Environment.TickCount64 + 50L)
+                                        else
+                                            deadline
+
+                                    let ready = PollReactor.watch shard fds[1] fds[2] leader 1s deadline generation
+                                    reading <- Some ready
+                                    ready.Task)
+
+                            do! wait
 
                     return
                         if status.Value >= 0 then
@@ -302,6 +620,9 @@ module private Spawn =
 
                             reaped <- true
 
+                        if leader >= 0 then
+                            close leader |> ignore
+
                         for i in 0..2 do
                             closeFd i)
             }
@@ -317,7 +638,8 @@ module private Spawn =
                     if killAt.IsNone then
                         kill (-pid, 15) |> ignore
 
-                    killAt <- Some(min (defaultArg killAt Int64.MaxValue) (Environment.TickCount64 + int64 graceMs)))
+                    killAt <- Some(min (defaultArg killAt Int64.MaxValue) (Environment.TickCount64 + int64 graceMs))
+                    Option.iter (PollReactor.interrupt shard) reading)
 
             completion
 
@@ -328,19 +650,28 @@ module private Spawn =
                 while pos >= 0 && pos < bytes.Length do
                     ct.ThrowIfCancellationRequested()
 
-                    let n =
+                    let result =
                         Sync.withLock gate (fun () ->
                             if reaped || fds[0] < 0 then
-                                -1
+                                Closed
                             else
                                 let n = int (write (fds[0], &bytes[pos], unativeint (bytes.Length - pos)))
-                                if n < 0 && retry () then 0 else n)
 
-                    if n < 0 then
-                        pos <- -1
-                    elif n = 0 then
-                        do! Task.Delay(10, ct)
-                    else
+                                if n = 0 || (n < 0 && retry ()) then
+                                    let ready = PollReactor.watch shard fds[0] -1 -1 4s Int64.MaxValue -1L
+                                    writing <- Some ready
+                                    Blocked ready
+                                elif n < 0 then
+                                    Closed
+                                else
+                                    Written n)
+
+                    match result with
+                    | Blocked ready ->
+                        use _cancel = ct.Register(fun () -> PollReactor.interrupt shard ready)
+                        do! ready.Task
+                    | Closed -> pos <- -1
+                    | Written n ->
                         onWrite pos n
                         pos <- pos + n
 
@@ -570,37 +901,47 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
         Directory.CreateDirectory req.logDir |> ignore
         Storage.createPrivateFile path
 
-    let ready, completed =
-        match Storage.protect openLog with
-        | Error reason -> Task.FromResult(Error reason), Task.FromResult(Error reason)
-        | Ok stream ->
-            let launch = start stream
+    // The table reserves the slot synchronously. Opening the per-process
+    // log must not hold up admission or lifecycle operations for other slots.
+    let opened =
+        backgroundTask {
+            do! Task.Yield()
+            return Storage.protect openLog
+        }
 
-            let finish =
-                backgroundTask {
-                    try
-                        use _log = stream
-                        let! started = launch
+    let ready =
+        backgroundTask {
+            match! opened with
+            | Error reason -> return Error reason
+            | Ok stream -> return! start stream
+        }
 
-                        match started with
-                        | Error reason ->
-                            Storage.deleteTemp path
-                            return Error reason
-                        | Ok child ->
-                            let! status = child.Completion
+    let completed =
+        backgroundTask {
+            match! opened with
+            | Error reason -> return Error reason
+            | Ok stream ->
+                try
+                    use _log = stream
 
-                            return
-                                match logError with
-                                | Some msg -> Error msg
-                                | None -> status
-                    with :? IOException as ex ->
-                        return Error ex.Message
-                }
+                    match! ready with
+                    | Error reason ->
+                        Storage.deleteTemp path
+                        return Error reason
+                    | Ok child ->
+                        let! status = child.Completion
 
-            launch, finish
+                        return
+                            match logError with
+                            | Some msg -> Error msg
+                            | None -> status
+                with :? IOException as ex ->
+                    return Error ex.Message
+        }
 
     member _.Summary = summary
     member _.Finished = completed.IsCompleted
+    member _.Completion = completed
 
     member _.Context =
         Sync.withLock gate (fun () ->
@@ -703,15 +1044,41 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
 
 [<Sealed; NoEquality; NoComparison>]
 type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int) =
-    let limit = defaultArg maxConcurrent 16
     let cap = defaultArg maxLogBytes (16 * 1024 * 1024)
     let gate = Lock()
-    let sessions = OrderedDictionary<string, Session>()
+    let sessions = Dictionary<string, Session>()
+    let finished = Queue<string>()
     let mutable shutdown: Task option = None
+
+    // Trim at completion, including when an entire burst exits after the last Exec.
+    let retain id (session: Session) =
+        task {
+            try
+                let! _ = session.Completion
+                ()
+            finally
+                Sync.withLock gate (fun () ->
+                    if shutdown.IsNone then
+                        finished.Enqueue id
+
+                        if finished.Count > 256 then
+                            sessions.Remove(finished.Dequeue()) |> ignore)
+        }
+        |> Sync.observeFault
+
+    let atLimit limit =
+        // A wait can finish just before the retention continuation runs.
+        let mutable running = 0
+
+        for session in sessions.Values do
+            if not session.Finished then
+                running <- running + 1
+
+        running >= limit
 
     let find id =
         Sync.withLock gate (fun () ->
-            match (sessions :> IDictionary<string, Session>).TryGetValue id with
+            match sessions.TryGetValue id with
             | true, session -> Some session
             | false, _ -> None)
 
@@ -726,25 +1093,15 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int) =
 
             let start =
                 Sync.withLock gate (fun () ->
-                    let doneIds =
-                        [
-                            for KeyValue(id, s) in sessions do
-                                if s.Finished then
-                                    id
-                        ]
-
                     if shutdown.IsSome then
                         Error "Process table closed."
-                    elif sessions.Count - doneIds.Length >= limit then
+                    elif Option.exists atLimit maxConcurrent then
                         Error "Process limit reached."
                     else
-                        // Retain a bounded set of exit results for late waits.
-                        if doneIds.Length >= limit then
-                            sessions.Remove doneIds.Head |> ignore
-
                         let id = Guid.NewGuid().ToString "N"
                         let session = Session(id, req, cap, ct)
                         sessions.Add(id, session)
+                        retain id session
                         Ok session)
 
             match start with
@@ -791,6 +1148,7 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int) =
                 let work = Task.WhenAll [| for s in sessions.Values -> s.Kill 100 |]
                 shutdown <- Some work
                 sessions.Clear()
+                finished.Clear()
                 ValueTask(work :> Task))
 
     interface IAsyncDisposable with

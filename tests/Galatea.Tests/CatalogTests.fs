@@ -67,6 +67,24 @@ let private files =
     testList
         "integration.catalog"
         [
+            testCaseTask "engine catalog cache shares a workspace scan for two seconds and isolates directories"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let load = Catalog.cachedLoader (tmp.Dir "home")
+                    let repo = tmp.Dir "repo"
+                    let path = tmp.Write "repo/.galatea/agents/check.md" "first"
+                    let initial = load repo
+                    File.WriteAllText(path, "second")
+                    Expect.isEmpty (load (tmp.Dir "other")) "another workspace"
+
+                    for _ in 1..1024 do
+                        Expect.isTrue (obj.ReferenceEquals(load repo, initial)) "shared snapshot"
+
+                    do! System.Threading.Tasks.Task.Delay 2050
+                    Expect.equal (load repo |> List.exactlyOne).body "second" "expired"
+                }
+
             test "merges the two namespaces without shadowing or rendering prompt bodies" {
                 use tmp = new TempDir()
                 tmp.Write "home/skills/refactor/SKILL.md" (front "description: local") |> ignore

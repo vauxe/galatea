@@ -65,6 +65,17 @@ type DirectResult =
         truncated: bool
     }
 
+module internal Spawn =
+    module PollReactor =
+        val tryPack:
+            add: (int -> int16 -> unit) ->
+            ready: Task ->
+            first: int ->
+            second: int ->
+            leader: int ->
+            events: int16 ->
+                bool
+
 module Process =
     val internal outputEncoding: System.Text.Encoding
     val internal utf8PrefixLength: bytes: byte[] -> count: int -> int
@@ -82,6 +93,7 @@ module Process =
 
 [<Sealed; NoEquality; NoComparison>]
 type ProcessTable =
+    /// Limits active processes only when supplied. Retains the latest 256 exits for late waits.
     new: ?maxConcurrent: int * ?maxLogBytes: int -> ProcessTable
     member Exec: req: ExecRequest * ct: CancellationToken -> Task<Result<ProcessReply, string>>
 

@@ -12,6 +12,36 @@ open Microsoft.Win32.SafeHandles
 module internal UnixFileStatus =
     let symlinkLoopError = if OperatingSystem.IsMacOS() then 62 else 40
 
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type private ResourceLimit =
+        val mutable current: uint64
+        val mutable maximum: uint64
+
+    [<DllImport("libc")>]
+    extern int private getrlimit(int resource, ResourceLimit& limit)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private setrlimit(int resource, ResourceLimit& limit)
+
+    let private openFileLimit =
+        lazy
+            (let darwin = OperatingSystem.IsMacOS()
+             let nofile = if darwin then 8 else 7
+             let mutable limit = ResourceLimit()
+
+             if (darwin || OperatingSystem.IsLinux()) && getrlimit (nofile, &limit) = 0 then
+                 let current = limit.current
+
+                 // The kernel ceiling can be lower than the advertised hard limit.
+                 let tryRaise target =
+                     limit.current <- min limit.maximum target
+                     limit.current <= current || setrlimit (nofile, &limit) = 0
+
+                 if not (tryRaise 1048576UL || tryRaise 65536UL) then
+                     tryRaise 10240UL |> ignore)
+
+    let raiseOpenFileLimit () : unit = openFileLimit.Force()
+
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 16)>]
     type private StatxTimestamp =
         val mutable seconds: int64

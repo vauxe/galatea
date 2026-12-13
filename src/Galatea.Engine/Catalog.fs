@@ -190,6 +190,33 @@ module Catalog =
 
         sorted (List.ofSeq entries)
 
+    // One home per engine. Share the scan within a workspace without holding the gate during I/O.
+    let internal cachedLoader home =
+        let gate = Threading.Lock()
+        let cache = Dictionary<string, struct (int64 * Lazy<CatalogEntry list>)>()
+        let mutable nextSweep = 0L
+
+        fun cwd ->
+            let snapshot =
+                Sync.withLock gate (fun () ->
+                    let now = Environment.TickCount64
+
+                    if now >= nextSweep then
+                        for KeyValue(path, struct (expires, _)) in cache do
+                            if expires <= now then
+                                cache.Remove path |> ignore
+
+                        nextSweep <- now + 2000L
+
+                    match cache.TryGetValue cwd with
+                    | true, struct (expires, entries) when expires > now -> entries
+                    | _ ->
+                        let entries = lazy (load home (Some cwd))
+                        cache[cwd] <- struct (now + 2000L, entries)
+                        entries)
+
+            snapshot.Value
+
     let renderCatalogIndex entries =
         sorted entries
         |> List.map (fun entry ->

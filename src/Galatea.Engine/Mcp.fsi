@@ -22,6 +22,10 @@ type McpManager =
     member Discover: ct: CancellationToken -> Task<Result<McpToolInfo list, string>>
     /// Search the session snapshot without starting servers.
     member SearchTools: query: string * maxResults: int -> McpToolInfo list
-    member CallTool: qualifiedName: string * rawArgs: string * ct: CancellationToken -> Task<Result<ToolOutput, string>>
+
+    member CallTool:
+        qualifiedName: string * rawArgs: string * ct: CancellationToken * ?filesDir: string ->
+            Task<Result<ToolOutput, string>>
+
     member DisposeAsync: unit -> ValueTask
     interface IAsyncDisposable

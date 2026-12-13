@@ -442,8 +442,8 @@ module Config =
                     |> Option.defaultValue 100000L
                     |> positive "compactAtTokens"
                 budgetTokens = tryGetInt64 "budgetTokens" root |> Option.map (positive "budgetTokens")
-                maxConcurrentInfer = limit "maxConcurrentInfer" 4L
-                reviewConcurrency = limit "reviewConcurrency" 2L
+                maxConcurrentInfer = limit "maxConcurrentInfer" 64L
+                reviewConcurrency = limit "reviewConcurrency" 16L
             })
 
     let serializeConfig (config: AppConfig) : byte[] =

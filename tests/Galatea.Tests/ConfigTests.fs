@@ -84,7 +84,8 @@ let tests =
                             Expect.equal (Config.serializeConfig config |> Config.parseConfig) (Ok config) "round trip"
 
                         Expect.equal defaults.autonomy Autonomy.Auto "default autonomy"
-                        Expect.equal defaults.reviewConcurrency 2 "review slots"
+                        Expect.equal defaults.maxConcurrentInfer 64 "inference slots"
+                        Expect.equal defaults.reviewConcurrency 16 "review slots"
                     }
                     test "MCP server names are unique and cannot contain the tool delimiter" {
                         let parse names =

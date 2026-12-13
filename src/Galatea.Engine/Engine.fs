@@ -324,14 +324,162 @@ module internal JsonSchema =
                 | :? JsonException
                 | :? InvalidOperationException -> false)
 
+[<NoEquality; NoComparison>]
+type private DeltaBuffer =
+    {
+        index: int64
+        agent: string
+        text: StringBuilder
+        mutable bytes: int
+    }
+
+[<Sealed; NoEquality; NoComparison>]
+type internal Subscriber(local: bool) =
+    let gate = Lock()
+    let events = Queue<struct (int64 * ServerEvent)>()
+    let deltas = Queue<DeltaBuffer>()
+    let pending = Dictionary<string, DeltaBuffer>()
+    let signal = Channel.CreateBounded<unit>(1)
+    let capacity = if local then 65536 else 4096
+    let limit = if local then 256 * 1024 else 1024 * 1024
+    let mutable buffered = 0
+    let mutable index = 0L
+    let mutable closed = false
+
+    let takeDelta () =
+        let chunk = deltas.Dequeue()
+        buffered <- buffered - chunk.bytes
+
+        match pending.TryGetValue chunk.agent with
+        | true, current when obj.ReferenceEquals(current, chunk) -> pending.Remove chunk.agent |> ignore
+        | _ -> ()
+
+        chunk
+
+    let append agent (text: string) =
+        let bytes = Encoding.UTF8.GetByteCount text
+
+        if bytes = 0 then
+            true
+        elif not local && bytes > limit - buffered then
+            false
+        else
+            // Keep a valid suffix even if a single local chunk exceeds the whole budget.
+            let text =
+                if bytes <= limit then
+                    text
+                else
+                    let start = text.Length - limit / 3
+                    text.Substring(if Char.IsLowSurrogate text[start] then start + 1 else start)
+
+            let bytes =
+                if bytes <= limit then
+                    bytes
+                else
+                    Encoding.UTF8.GetByteCount text
+
+            let chunk =
+                match pending.TryGetValue agent with
+                | true, current when current.bytes + bytes <= 8192 -> current
+                | _ ->
+                    let chunk =
+                        {
+                            index = index
+                            agent = agent
+                            text = StringBuilder()
+                            bytes = 0
+                        }
+
+                    pending[agent] <- chunk
+                    deltas.Enqueue chunk
+                    chunk
+
+            chunk.text.Append text |> ignore
+            chunk.bytes <- chunk.bytes + bytes
+            buffered <- buffered + bytes
+
+            while buffered > limit do
+                takeDelta () |> ignore
+
+            true
+
+    member _.Close() =
+        Sync.withLock gate (fun () ->
+            closed <- true
+            signal.Writer.TryComplete() |> ignore)
+
+    member _.Publish(event: ServerEvent) =
+        Sync.withLock gate (fun () ->
+            let empty = events.Count = 0 && deltas.Count = 0
+
+            let accepted =
+                if closed then
+                    false
+                else
+                    index <- index + 1L
+
+                    match event with
+                    | ServerEvent.Delta(agent, text) -> append agent text
+                    | ServerEvent.Snapshot _
+                    | ServerEvent.ToolEvent _
+                    | ServerEvent.EntryCommitted _
+                    | ServerEvent.BoardPosted _
+                    | ServerEvent.ApprovalRequired _
+                    | ServerEvent.ApprovalResolved _
+                    | ServerEvent.StatusChanged _
+                    | ServerEvent.Completed _
+                    | ServerEvent.Error _ ->
+                        if events.Count = capacity then
+                            false
+                        else
+                            // Seal every agent's pending text at the event boundary.
+                            pending.Clear()
+                            events.Enqueue(struct (index, event))
+                            true
+
+            if empty && accepted then
+                signal.Writer.TryWrite() |> ignore
+
+            accepted)
+
+    member _.Next(ct: CancellationToken) =
+        task {
+            let mutable next = None
+            let mutable more = true
+
+            while more && next.IsNone do
+                next <-
+                    Sync.withLock gate (fun () ->
+                        let beforeDelta =
+                            if events.Count = 0 then
+                                false
+                            else
+                                let struct (i, _) = events.Peek()
+                                deltas.Count = 0 || i < deltas.Peek().index
+
+                        if beforeDelta then
+                            let struct (_, event) = events.Dequeue()
+                            Some event
+                        elif deltas.Count > 0 then
+                            let chunk = takeDelta ()
+                            Some(ServerEvent.Delta(chunk.agent, chunk.text.ToString()))
+                        else
+                            None)
+
+                if next.IsNone then
+                    let! ready = signal.Reader.WaitToReadAsync ct
+                    more <- ready
+                    signal.Reader.TryRead() |> ignore
+
+            return next
+        }
+
 module private Runtime =
     let get result =
         Result.defaultWith (IOException >> raise) result
 
     let dir home id =
         Path.Combine(home, "sessions", Storage.safeName id)
-
-    let entries folder = Journal.readEntries folder |> get
 
     let agentName (meta: SessionMeta) =
         match meta.role with
@@ -345,56 +493,6 @@ module private Runtime =
             SessionStatus.Working
         else
             SessionStatus.Idle
-
-    // A single reader merges the two in-process streams by publication order.
-    type Subscriber(local: bool) =
-        let events = Channel.CreateBounded<int64 * ServerEvent>(if local then 4096 else 256)
-
-        let deltas =
-            Channel.CreateBounded<int64 * ServerEvent>(
-                BoundedChannelOptions(64, FullMode = BoundedChannelFullMode.DropOldest)
-            )
-
-        let signal = Channel.CreateBounded<unit>(1)
-        let mutable index = 0L
-
-        member _.Close() =
-            events.Writer.TryComplete() |> ignore
-            deltas.Writer.TryComplete() |> ignore
-            signal.Writer.TryComplete() |> ignore
-
-        member _.Publish(event: ServerEvent) =
-            index <- index + 1L
-            let stream = if local && event.IsDelta then deltas else events
-            let ok = stream.Writer.TryWrite(index, event)
-            signal.Writer.TryWrite() |> ignore
-            ok
-
-        member _.Next(ct: CancellationToken) =
-            task {
-                let mutable next = None
-                let mutable more = true
-
-                while more && next.IsNone do
-                    let queue =
-                        match deltas.Reader.TryPeek(), events.Reader.TryPeek() with
-                        | (true, (a, _)), (true, (b, _)) when a < b -> Some deltas
-                        | _, (true, _) -> Some events
-                        | (true, _), _ -> Some deltas
-                        | _ -> None
-
-                    match queue with
-                    | Some q ->
-                        match q.Reader.TryRead() with
-                        | true, (_, event) -> next <- Some event
-                        | _ -> ()
-                    | None ->
-                        let! ready = signal.Reader.WaitToReadAsync ct
-                        more <- ready
-                        signal.Reader.TryRead() |> ignore
-
-                return next
-            }
 
     type Input = InputSource * string * MediaRef list
 
@@ -411,13 +509,6 @@ module private Runtime =
             completion: TaskCompletionSource<Outcome>
             interactive: bool
             acceptsBoard: bool
-        }
-
-    [<NoEquality; NoComparison>]
-    type ChildBoard =
-        {
-            mutable posts: int
-            mutable through: int64
         }
 
     let boardNotice (entry: BoardEntry) =
@@ -442,7 +533,8 @@ module private Runtime =
             Ok(names, text)
 
     [<Sealed; NoEquality; NoComparison>]
-    type Session(home, config, writer: SessionWriter, initial: SessionMeta, env: Map<string, string>) =
+    type Session
+        (home, config, hostEnv, writeBoard, writer: SessionWriter, initial: SessionMeta, env: Map<string, string>) =
         let gate, order = Lock(), Lock()
         let subscriptions = HashSet<Subscriber>()
         let mutable meta = initial
@@ -456,7 +548,7 @@ module private Runtime =
         let mutable children: Map<string, ActiveChildSummary * (ChildCommand -> bool)> =
             Map.empty
 
-        let childBoards = Dictionary<string, ChildBoard>()
+        let broadcastsThrough = Dictionary<string, int64>()
         let mutable turnBoardStart = 0L
         let mutable current: Run option = None
         let mutable prefix: Lazy<string> option = None
@@ -468,6 +560,7 @@ module private Runtime =
         let files = Path.Combine(writer.SessionDir, "files")
         let mcp = new McpManager(config, files, home)
         let tracker = ModifiedTracker()
+        let dirtyFiles = Agents.cachedGitDirtyFiles tracker hostEnv
         let mutable closing = false
 
         let status () =
@@ -530,8 +623,7 @@ module private Runtime =
         let snapshot afterSeq (live: HistorySnapshot) =
             // latestNote can predate the cursor, and a concurrent rewind can follow the watermark.
             let path =
-                Journal.readAfterSeq writer.SessionDir 0L
-                |> get
+                writer.Entries()
                 |> List.takeWhile (fun e -> e.seq <= live.snapshotSeq)
                 |> History.activePath
 
@@ -547,6 +639,7 @@ module private Runtime =
         member _.Mcp = mcp
         member _.Env = env
         member _.Tracker = tracker
+        member _.DirtyFiles = dirtyFiles
         member _.Files = files
 
         member _.Active =
@@ -665,28 +758,26 @@ module private Runtime =
             task {
                 let! e = writer.Append event
 
-                change (fun () ->
-                    seqNo <- e.seq
-                    let committed = ServerEvent.EntryCommitted e
+                let publish rootSeq (commitBoard: unit -> string option) =
+                    change (fun () ->
+                        seqNo <- e.seq
+                        activeRootSeq <- rootSeq
+                        let failure = commitBoard ()
 
-                    match event with
-                    | Event.Rewind target ->
-                        activeRootSeq <- target
+                        (),
+                        [
+                            ServerEvent.EntryCommitted e
+                            match failure with
+                            | Some reason -> ServerEvent.Error $"History rewound. Reopen to repair the board: {reason}"
+                            | None -> ()
+                        ])
 
-                        match Storage.protect (fun () -> writer.AppendBoardRewind target) with
-                        | Ok() -> (), [ committed ]
-                        | Error reason ->
-                            (),
-                            [
-                                committed
-                                ServerEvent.Error $"History rewound. Reopen to repair the board: {reason}"
-                            ]
-                    | Event.Input _
-                    | Event.ToolResult _
-                    | Event.ModelTurn _
-                    | Event.Compaction _ ->
-                        activeRootSeq <- e.seq
-                        (), [ committed ])
+                match event with
+                | Event.Rewind target -> do! writer.AppendBoardRewindAsync(writeBoard, target, publish target)
+                | Event.Input _
+                | Event.ToolResult _
+                | Event.ModelTurn _
+                | Event.Compaction _ -> publish e.seq (fun () -> None)
 
                 return e
             }
@@ -708,45 +799,36 @@ module private Runtime =
         member _.PostBoard (sender: SessionMeta option) mentions text =
             let author = sender |> Option.map agentName |> Option.defaultValue "user"
 
-            let commit (names, body) =
-                let child =
-                    match sender with
-                    | Some m when m.role = SessionRole.Child -> Some childBoards[m.id]
-                    | Some _
-                    | None -> None
+            let prepare () =
+                Sync.withLock gate (fun () -> activeRootSeq)
 
-                if child |> Option.exists (fun c -> c.posts >= 6) then
-                    Error "6 board posts per child run. Use $GALATEA_SHARED or report to your parent.", []
-                elif writer.BoardCount >= Journal.maxBoardPosts then
-                    Error $"Board full ({Journal.maxBoardPosts} active posts).", []
-                else
-                    let entry = writer.AppendBoardPost(activeRootSeq, author, names, body)
-                    child |> Option.iter (fun c -> c.posts <- c.posts + 1)
-                    let all = List.contains "all" names
+            let commit names (apply: unit -> BoardEntry) () =
+                let entry = apply ()
+                let all = List.contains "all" names
 
-                    let targets =
-                        [
-                            match current with
-                            | Some run when
-                                run.acceptsBoard
-                                && not run.cts.IsCancellationRequested
-                                && author <> "root"
-                                && (List.contains "root" names || (all && author = "user"))
-                                ->
-                                let source = if author = "user" then User else Notice
-                                yield "root", fun message -> run.steer.Writer.TryWrite(source, message, [])
-                            | Some _
-                            | None -> ()
+                let targets =
+                    [
+                        match current with
+                        | Some run when
+                            run.acceptsBoard
+                            && not run.cts.IsCancellationRequested
+                            && author <> "root"
+                            && (List.contains "root" names || (all && author = "user"))
+                            ->
+                            let source = if author = "user" then User else Notice
+                            yield "root", fun message -> run.steer.Writer.TryWrite(source, message, [])
+                        | Some _
+                        | None -> ()
 
-                            for info, control in children.Values do
-                                if info.name <> author && (all || List.contains info.name names) then
-                                    if all then
-                                        childBoards[info.sessionId].through <- entry.seq
+                        for info, control in children.Values do
+                            if info.name <> author && (all || List.contains info.name names) then
+                                if all then
+                                    broadcastsThrough[info.sessionId] <- entry.seq
 
-                                    yield info.name, ChildCommand.Board >> control
-                        ]
+                                yield info.name, ChildCommand.Board >> control
+                    ]
 
-                    Ok(entry, targets), [ ServerEvent.BoardPosted entry ]
+                (entry, targets), [ ServerEvent.BoardPosted entry ]
 
             let deliver (entry, targets) =
                 let message = boardNotice entry
@@ -765,11 +847,20 @@ module private Runtime =
 
                 entry, notified, offline
 
-            validateBoard author mentions text
-            |> Result.bind (fun post -> changeThen (fun () -> commit post) (Result.map deliver))
+            match validateBoard author mentions text with
+            | Error reason -> Task.FromResult(Error reason)
+            | Ok(names, body) ->
+                writer.AppendBoardPostAsync(
+                    writeBoard,
+                    prepare,
+                    author,
+                    names,
+                    body,
+                    fun apply -> Ok(changeThen (commit names apply) deliver)
+                )
 
         member _.Child (m: SessionMeta) control =
-            Sync.withLock gate (fun () ->
+            closeAdmission (fun () ->
                 let info =
                     {
                         name = agentName m
@@ -779,19 +870,17 @@ module private Runtime =
 
                 children <- children.Add(m.id, (info, control))
 
-                // A new run resets the quota, but only unseen broadcasts from this turn are replayed.
+                // Replay only broadcasts from this turn that this child has not seen.
                 let through =
-                    match childBoards.TryGetValue m.id with
-                    | true, state -> state.through
+                    match broadcastsThrough.TryGetValue m.id with
+                    | true, seq -> seq
                     | _ -> turnBoardStart
 
-                let state = { posts = 0; through = through }
-                childBoards[m.id] <- state
-
-                for entry in writer.ReadBoard() do
-                    if entry.seq > through && List.contains "all" entry.mentions then
-                        state.through <- entry.seq
-                        control (ChildCommand.Board(boardNotice entry)) |> ignore)
+                if writer.LastBoardSeq > through then
+                    for entry in writer.ReadBoard() do
+                        if entry.seq > through && List.contains "all" entry.mentions then
+                            broadcastsThrough[m.id] <- entry.seq
+                            control (ChildCommand.Board(boardNotice entry)) |> ignore)
 
         member _.RemoveChild id =
             closeAdmission (fun () -> children <- children.Remove id)
@@ -850,7 +939,7 @@ module private Runtime =
 
         member _.Begin run =
             change (fun () ->
-                childBoards.Clear()
+                broadcastsThrough.Clear()
                 turnBoardStart <- writer.LastBoardSeq
                 current <- Some run
                 (), [])
@@ -858,8 +947,7 @@ module private Runtime =
         member _.TryWrite input =
             Sync.withLock gate (fun () ->
                 match current with
-                | Some r when r.interactive && not r.cts.IsCancellationRequested ->
-                    r.steer.Reader.Count < Agents.steerLimit && r.steer.Writer.TryWrite input
+                | Some r when r.interactive && not r.cts.IsCancellationRequested -> r.steer.Writer.TryWrite input
                 | _ -> false)
 
         member _.Cancel() =
@@ -892,7 +980,7 @@ module private Runtime =
                     then
                         try
                             if outcome.IsFailed then
-                                for event in History.repair (entries writer.SessionDir) do
+                                for event in History.repair (writer.Entries()) do
                                     let! _ = this.Append event
                                     ()
 
@@ -937,14 +1025,15 @@ module private Runtime =
                 for _, joined in Option.toList other do
                     do! joined.Task
 
-                for s in subs do
-                    unregister s
-
+                // Keep the writer lease through process teardown and the last
+                // admitted publication. Subscribers can then drain their queues.
                 try
+                    use _writer = writer :> IAsyncDisposable
+                    use _mcp = mcp
                     do! processes.DisposeAsync()
-                    do! mcp.DisposeAsync()
                 finally
-                    (writer :> IDisposable).Dispose()
+                    for s in subs do
+                        unregister s
             }
 
     let systemPrefix home shared (meta: SessionMeta) catalog =
@@ -1103,8 +1192,13 @@ module private Runtime =
 open Runtime
 
 [<Sealed; NoEquality; NoComparison>]
-type SessionEngine internal (home: string, config: AppConfig, fetch) =
+type SessionEngine internal (home: string, config: AppConfig, fetch, ?writeBoard) =
+    do UnixFileStatus.raiseOpenFileLimit ()
+
+    let writeBoard = defaultArg writeBoard Journal.writeBoard
     let home = HostPaths.resolveRealPath home |> get
+
+    let catalogFor = Catalog.cachedLoader home
 
     let hostEnv =
         let env = Config.currentLaunchEnv ()
@@ -1183,7 +1277,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
             if writeMeta then
                 writer.WriteMeta m
 
-            let session = Session(home, config, writer, m, env)
+            let session = Session(home, config, hostEnv, writeBoard, writer, m, env)
             Sync.withLock registry (fun () -> sessions.Add(m.id, session))
             session
         with _ ->
@@ -1232,7 +1326,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
         let run =
             {
                 cts = cts
-                steer = Channel.CreateBounded<Input>(Agents.steerLimit + Journal.maxBoardPosts)
+                steer = Channel.CreateUnbounded<Input>()
                 completion = TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously)
                 interactive = turn.IsInteractive
                 acceptsBoard = input.IsSome
@@ -1261,13 +1355,13 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
 
         // A struct tuple keeps the recursive callback a single argument after F# optimization.
         let rec drive
-            struct (depth: int, meta: SessionMeta, writer: SessionWriter, procs: ProcessTable, mcp: McpManager,
-                    drain: unit -> Input list, ct: CancellationToken)
+            struct (depth: int, meta: SessionMeta, writer: SessionWriter, procs: ProcessTable,
+                    discovered: McpToolInfo list, drain: unit -> Input list, ct: CancellationToken)
             : Task<Outcome> =
             task {
                 let files = Path.Combine(writer.SessionDir, "files")
                 let name = agentName meta
-                let catalog = Catalog.load home (Some meta.cwd)
+                let catalog = catalogFor meta.cwd
 
                 let prefix () =
                     systemPrefix home sharedDir meta catalog
@@ -1282,18 +1376,19 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
                         | None -> pinned
                         | Some json -> pinned + "\nReturn a final JSON answer matching this schema: " + json
 
-                let history () = entries writer.SessionDir
+                let history = writer.Entries
 
                 let child (m: SessionMeta) inputs childToken : Task<Outcome> =
                     task {
-                        use w = SessionWriter.Open(home, m.id) |> get
-                        use p = new ProcessTable()
-                        use manager = new McpManager(config, Path.Combine(w.SessionDir, "files"), home)
+                        let w = SessionWriter.Open(home, m.id, keepStreamOpen = false) |> get
+                        use _w = w :> IAsyncDisposable
+                        let p = new ProcessTable()
+                        use _p = p :> IAsyncDisposable
 
                         let notices () =
                             inputs () |> List.map (fun text -> Notice, text, [])
 
-                        return! drive struct (depth + 1, m, w, p, manager, notices, childToken)
+                        return! drive struct (depth + 1, m, w, p, discovered, notices, childToken)
                     }
 
                 let agents =
@@ -1305,7 +1400,6 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
                             ValueTask(agents.StopAndDisposeControlsAsync())
                     }
 
-                let! discovered = mcp.Discover ct
                 let emit delta = s.Emit(ServerEvent.Delta(name, delta))
 
                 let opts =
@@ -1321,12 +1415,13 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
                         meta = meta
                         depth = depth
                         tracker = s.Tracker
+                        dirtyFiles = s.DirtyFiles token meta.cwd
                         hostEnv = hostEnv
                         shellEnv = s.Env
                         processes = procs
                         agents = agents
-                        mcp = mcp
-                        rootEntries = fun () -> entries s.Writer.SessionDir
+                        mcp = s.Mcp
+                        rootEntries = s.Writer.Entries
                         readBoard = s.ReadBoard
                         postBoard = s.PostBoard(Some meta)
                         boardPeers = s.BoardPeers name
@@ -1360,7 +1455,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
                         compactAtTokens = config.compactAtTokens
                         allowParallelTools = true
                         maxSteps = config.maxSteps
-                        tools = Tools.build bindings (get discovered)
+                        tools = Tools.build bindings discovered
                         ports =
                             {
                                 infer = Providers.infer dispatcher opts
@@ -1404,7 +1499,9 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
 
                         match ready with
                         | Error reason -> return Outcome.Failed reason
-                        | Ok() -> return! drive struct (0, root, s.Writer, s.Processes, s.Mcp, drain, token)
+                        | Ok() ->
+                            let! discovered = s.Mcp.Discover token
+                            return! drive struct (0, root, s.Writer, s.Processes, get discovered, drain, token)
                 with
                 | :? OperationCanceledException when token.IsCancellationRequested -> return Outcome.Cancelled
                 // boundary: complete the session even on a failed journal, tool or provider.
@@ -1431,7 +1528,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
     let question (s: Session) text ct =
         task {
             let m = s.Meta
-            let path = entries s.Writer.SessionDir |> History.activePath
+            let path = s.Writer.Entries() |> History.activePath
 
             let path =
                 if History.repair path |> List.isEmpty then
@@ -1508,9 +1605,11 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
                 start s (Headless req) CancellationToken.None |> ignore
                 accepted)
         | SessionCommand.BoardPost(mentions, text) ->
-            match s.PostBoard None mentions text with
-            | Ok result -> Task.FromResult(CommandReply.BoardPosted result)
-            | Error reason -> refuse reason
+            task {
+                match! s.PostBoard None mentions text with
+                | Ok result -> return CommandReply.BoardPosted result
+                | Error reason -> return CommandReply.Refused reason
+            }
         | SessionCommand.Steer text ->
             if s.TryWrite(User, text, []) then
                 accepted
@@ -1559,7 +1658,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch) =
                     ct,
                     fun _ ->
                         task {
-                            if not (History.isSettledCutpoint (entries s.Writer.SessionDir) target) then
+                            if not (History.isSettledCutpoint (s.Writer.Entries()) target) then
                                 return CommandReply.Refused "Unsettled cutpoint."
                             else
                                 let! _ = s.Append(Event.Rewind target)

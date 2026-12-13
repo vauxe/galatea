@@ -22,4 +22,5 @@ module Catalog =
         kind: CatalogKind -> fromRepo: bool -> name: string -> markdown: string -> Result<CatalogEntry, string>
 
     val load: home: string -> workspace: string option -> CatalogEntry list
+    val internal cachedLoader: home: string -> (string -> CatalogEntry list)
     val renderCatalogIndex: entries: CatalogEntry list -> string

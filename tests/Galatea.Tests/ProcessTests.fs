@@ -85,6 +85,158 @@ let tests =
     testList
         "integration.process"
         [
+            testCaseTask "default table admits more than 64 active shells and retains only 256 exits"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    use table = new ProcessTable()
+
+                    let req =
+                        { request dir "read line" with
+                            background = true
+                        }
+
+                    let! started = Array.init 72 (fun _ -> table.Exec(req, ct)) |> Task.WhenAll
+                    let ids = started |> Array.map (fun result -> (ok result).procId)
+                    Expect.equal (table.ListActive().Length) ids.Length "all waiting for stdin"
+
+                    let! results =
+                        ids
+                        |> Array.map (fun id -> table.Send(id, "done\n", true, 5000, ct))
+                        |> Task.WhenAll
+
+                    for result in results do
+                        Expect.equal (ok result).status (ProcessStatus.Exited 0) "clean exit"
+
+                    let! more =
+                        Array.init 200 (fun _ -> table.Exec(request dir "exit 0", ct)) |> Task.WhenAll
+
+                    let all = Array.append ids (more |> Array.map (fun result -> (ok result).procId))
+
+                    do!
+                        waitUntil
+                            (TimeSpan.FromSeconds 5.)
+                            (fun _ ->
+                                let retained = all |> Array.filter (table.TryGetContext >> Option.isSome)
+                                Task.FromResult(retained.Length = 256))
+                            "finished metadata trimmed without another Exec"
+
+                    Expect.isEmpty (table.ListActive()) "all joined"
+                }
+
+            testCaseTask "96 simultaneous launches capture both streams and reap every PID"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+
+                    let jobs =
+                        Array.init 96 (fun i ->
+                            Process.runDirect
+                                (direct dir "sh" [ "-c"; $"printf 'job-{i}'; echo $$ >&2; read input || exit 0" ])
+                                ct)
+
+                    let! results = (Task.WhenAll jobs).WaitAsync(TimeSpan.FromSeconds 6.)
+
+                    for i = 0 to results.Length - 1 do
+                        let result = ok results[i]
+                        Expect.equal result.exitCode 0 "clean exit"
+                        Expect.equal (Encoding.UTF8.GetString result.stdout) $"job-{i}" "exact capture"
+                        assertReaped (int (Encoding.UTF8.GetString result.stderr))
+                }
+            testCaseTask "early EOF and a descendant holding both pipes do not strand the leader"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+
+                    for cmd in [ "exec >&- 2>&-; sleep 0.1"; "sleep 30 &" ] do
+                        let! run =
+                            (Process.runDirect (direct dir "sh" [ "-c"; $"echo $$; {cmd}\nexit 7" ]) ct)
+                                .WaitAsync(TimeSpan.FromSeconds 3.)
+
+                        let result = ok run
+                        Expect.equal result.exitCode 7 "leader status"
+                        assertReaped (int (Encoding.UTF8.GetString result.stdout))
+                }
+            test "poll packs only live descriptors and preserves timer-only watches" {
+                let slots = ResizeArray<int * int16>()
+                let add fd events = slots.Add(fd, events)
+                let reading, writing = TaskCompletionSource(), TaskCompletionSource()
+                let pack = Spawn.PollReactor.tryPack add
+                Expect.isTrue (pack reading.Task 5 -1 7 1s) "merged output and leader"
+                Expect.isTrue (pack writing.Task 6 -1 -1 4s) "stdin"
+                writing.SetResult()
+                Expect.isFalse (pack writing.Task 6 -1 -1 4s) "interrupted before polling"
+                Expect.isTrue (pack reading.Task -1 -1 -1 1s) "waiting for SIGCHLD or deadline"
+                Expect.equal (List.ofSeq slots) [ 5, 1s; 7, 1s; 6, 4s ] "no placeholders or stale descriptors"
+            }
+
+            testCaseTask "interrupted stdin watches leave the merged output and next writer live"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    let table = new ProcessTable()
+                    use _table = table :> IAsyncDisposable
+
+                    let cmd =
+                        "echo ready; while [ ! -e release ]; do sleep 0.01; done; cat >/dev/null; echo drained"
+
+                    let! started =
+                        table.Exec(
+                            { request dir cmd with
+                                background = true
+                            },
+                            ct
+                        )
+
+                    let id = (ok started).procId
+                    do! waitFor table id "ready"
+                    let input = String('x', 1048576)
+
+                    for _ in 1..16 do
+                        use stop = new CancellationTokenSource()
+                        let blocked = table.Send(id, input, false, 0, stop.Token)
+                        Expect.isFalse blocked.IsCompleted "write watch alongside merged output watch"
+                        stop.Cancel()
+
+                        do!
+                            throwsTask<OperationCanceledException>
+                                (fun () -> task { let! _ = blocked.WaitAsync Fixtures.timeout in return () })
+                                "interrupted writer"
+
+                    let next = table.Send(id, input, true, 5000, ct)
+                    dir.Write "release" "" |> ignore
+                    let! reply = next.WaitAsync Fixtures.timeout
+                    Expect.equal (ok reply).status (ProcessStatus.Exited 0) "new write and EOF delivered"
+                    Expect.stringContains (ok reply).output "drained" "read watch still live"
+                }
+            testCaseTask "TERM on a silent leader arms and respects the earlier SIGKILL deadline"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    use table = new ProcessTable()
+
+                    let! launched =
+                        table.Exec(
+                            { request dir "trap '' TERM; echo $$ ready; exec sleep 30" with
+                                background = true
+                            },
+                            ct
+                        )
+
+                    let id = (ok launched).procId
+                    do! waitFor table id "ready"
+                    let pid = int (table.TryGetContext(id).Value.recentOutput.Split(' ')[0])
+                    let timer = Diagnostics.Stopwatch.StartNew()
+                    let first = table.Kill(id, 5000)
+                    let! killed = table.Kill(id, 150).WaitAsync(TimeSpan.FromSeconds 2.)
+                    ok killed
+                    let! joined = first
+                    ok joined
+                    Expect.isGreaterThanOrEqual timer.ElapsedMilliseconds 120L "grace honored"
+                    let! result = table.Wait(id, 0, None, ct)
+                    Expect.equal (ok result).status (ProcessStatus.Exited 137) "SIGKILL"
+                    assertReaped pid
+                }
             testCaseTask "pipe merges stderr, honors cwd, cleans environment and resets SIGPIPE for pipelines"
             <| fun () ->
                 task {

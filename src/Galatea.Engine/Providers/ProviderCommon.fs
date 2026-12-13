@@ -86,6 +86,7 @@ let createClient (custom: HttpMessageHandler option) =
                 new SocketsHttpHandler(
                     AllowAutoRedirect = false,
                     UseCookies = false,
+                    EnableMultipleHttp2Connections = true,
                     ConnectTimeout = TimeSpan.FromSeconds 10.
                 )
             )

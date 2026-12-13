@@ -29,6 +29,8 @@ type SearchMatch =
 [<Sealed; NoEquality; NoComparison>]
 type ModifiedTracker =
     new: unit -> ModifiedTracker
+    member internal Record: path: string -> unit
+    member Revision: int64
     member Snapshot: unit -> string list
 
 module Workspace =
