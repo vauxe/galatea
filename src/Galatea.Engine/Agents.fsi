@@ -1,0 +1,78 @@
+namespace Galatea.Engine
+
+open System
+open System.Threading
+open System.Threading.Tasks
+open Galatea.Core
+
+[<RequireQualifiedAccess>]
+type SpawnContext =
+    | Fresh
+    | Fork
+
+[<RequireQualifiedAccess>]
+type WaitMode =
+    | Any
+    | All
+
+type SpawnRequest =
+    {
+        name: string
+        task: string
+        template: string option
+        context: SpawnContext
+        worktree: bool
+        cwd: string option
+        model: string option
+        readOnly: bool
+        autonomy: Autonomy option
+    }
+
+module Agents =
+    val maxDepth: int
+    val gitDirtyFiles: cwd: string -> hostEnv: Map<string, string> -> CancellationToken -> Task<string list>
+
+    val createWorktree:
+        home: string ->
+        repoDir: string ->
+        slugName: string ->
+        baseRef: string option ->
+        hostEnv: Map<string, string> ->
+        CancellationToken ->
+            Task<Result<WorktreeInfo, string>>
+
+    val isWorktreeClean: WorktreeInfo -> Map<string, string> -> CancellationToken -> Task<bool>
+    val removeWorktree: WorktreeInfo -> Map<string, string> -> CancellationToken -> Task<Result<unit, string>>
+
+    val internal resume: string -> SessionMeta -> Map<string, string> -> CancellationToken -> Task<Result<unit, string>>
+
+    val internal cleanup:
+        home: string -> WorktreeInfo -> Map<string, string> -> force: bool -> Task<Result<unit, string>>
+
+    val internal directory: cwd: string -> path: string -> Result<string, string>
+
+[<Sealed; NoEquality; NoComparison>]
+type AgentTree =
+    new:
+        home: string *
+        hostEnv: Map<string, string> *
+        parent: SessionMeta *
+        depth: int *
+        catalog: CatalogEntry list *
+        run: (SessionMeta -> (unit -> string list) -> CancellationToken -> Task<Outcome>) *
+        ct: CancellationToken ->
+            AgentTree
+
+    member Spawn: SpawnRequest -> Task<Result<SessionMeta, string>>
+    member Send: name: string * message: string -> Task<Result<unit, string>>
+
+    member Wait:
+        names: string list option * mode: WaitMode * timeoutMs: int option * ct: CancellationToken ->
+            Task<(string * Outcome) list>
+
+    member Kill: name: string * cleanupWorktree: bool -> Task<Result<unit, string>>
+    member internal TryControl: name: string * sessionId: string * guidance: string option -> bool
+    member Active: unit -> (string * string) list
+    member StopAsync: unit -> Task<unit>
+    member internal StopAndDisposeControlsAsync: unit -> Task<unit>
+    interface IAsyncDisposable

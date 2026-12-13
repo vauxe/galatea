@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../Galatea.Core/Galatea.Core.fsproj" />
+    <ProjectReference Include="../Galatea.Engine/Galatea.Engine.fsproj" />
+    <InternalsVisibleTo Include="Galatea.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
+    <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
+    <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
+    <Compile Include="../Galatea.Engine/JsonPrimitives.fs" Link="JsonPrimitives.fs" />
+    <Compile Include="Scheduler.fsi" />
+    <Compile Include="Scheduler.fs" />
+    <Compile Include="Api.fs" />
+    <Compile Include="Host.fsi" />
+    <Compile Include="Host.fs" />
+    <Compile Include="Client.fs" />
+  </ItemGroup>
+</Project>

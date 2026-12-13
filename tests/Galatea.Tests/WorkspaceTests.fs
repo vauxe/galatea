@@ -1,0 +1,379 @@
+module Galatea.Tests.WorkspaceTests
+
+open System
+open System.IO
+open System.Text
+open System.Threading.Tasks
+open Expecto
+open Galatea.Engine
+open Galatea.Tests.EngineFixture
+
+let private change oldText newText =
+    { oldText = oldText; newText = newText }
+
+let private png = [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
+
+let private paths =
+    testList
+        "integration.paths"
+        [
+            test "only ancestors above the existing root may be symlinks" {
+                use tmp = new TempDir()
+                let root = tmp.Dir "private/var/repo"
+                Directory.CreateSymbolicLink(tmp.Path "var", tmp.Path "private/var") |> ignore
+                let alias = tmp.Path "var/repo///"
+                let tracker = ModifiedTracker()
+
+                let create dir =
+                    Workspace.edit dir tracker (EditRequest.Create("sub/x", "hello"))
+
+                create alias |> ok |> ignore
+                Expect.equal (Workspace.readText alias "sub/x" None None 50 |> ok).text "1: hello\n" "OS alias"
+                Expect.equal (File.ReadAllText(tmp.Path "private/var/repo/sub/x")) "hello" "physical path"
+                Directory.CreateSymbolicLink(tmp.Path "var/link", root) |> ignore
+                Expect.isError (Workspace.listDir (tmp.Path "var/link///") "." 1) "root link with slashes"
+                Expect.isError (create (tmp.Path "var/missing/repo")) "missing anchor"
+                Expect.isFalse (Directory.Exists(tmp.Path "var/missing")) "no ancestors created"
+            }
+            test "no-follow rejects leaf and parent links for every operation" {
+                use tmp = new TempDir()
+                let root = tmp.Dir "root"
+                let files = tmp.Dir "files"
+                let outside = tmp.Write "outside/target" "secret"
+                let image = tmp.Path "outside/image"
+                File.WriteAllBytes(image, png)
+                tmp.Dir "root/docs" |> ignore
+
+                Directory.CreateSymbolicLink(tmp.Path "root/docs/link", tmp.Path "outside")
+                |> ignore
+
+                File.CreateSymbolicLink(tmp.Path "root/file", outside) |> ignore
+                File.CreateSymbolicLink(tmp.Path "root/image", image) |> ignore
+                let tracker = ModifiedTracker()
+                let edit = Workspace.edit root tracker
+
+                for path in
+                    [
+                        "docs/link/target"
+                        "file"
+                        "../outside/target"
+                        outside
+                        "docs/link/../target"
+                        "file\000x"
+                    ] do
+                    Expect.isError (Workspace.openNoFollowUnderRoot root path) path
+                    Expect.isError (Workspace.resolveNoFollowUnderRoot root path) path
+                    Expect.isError (Workspace.readText root path None None 100) path
+                    Expect.isError (Workspace.searchText root path "secret" 1) path
+                    Expect.isError (edit (EditRequest.Create(path, "created"))) path
+                    Expect.isError (edit (EditRequest.Replace(path, [ change "secret" "edited" ]))) path
+                    Expect.isError (edit (EditRequest.Delete path)) path
+
+                Expect.isError (edit (EditRequest.Create("docs/link/new/inside", "bad"))) "no mkdir through link"
+                Expect.isFalse (Directory.Exists(tmp.Path "outside/new")) "no outside directories"
+                Expect.isError (Workspace.listDir root "docs/link" 10) "cannot enumerate"
+                Expect.isError (Workspace.searchText root "docs/link" "secret" 10) "scope cannot be a link"
+                Expect.equal (Workspace.searchText root "." "secret" 10) (Ok []) "recursive search skips links"
+
+                for path in [ "image"; "docs/link/image" ] do
+                    Expect.isError (Workspace.readImage root path files 8) path
+
+                Expect.isEmpty (Directory.GetFiles files) "no copied objects"
+                Expect.isEmpty (tracker.Snapshot()) "no modifications"
+                Expect.isTrue (File.Exists(tmp.Path "root/file")) "link still there"
+                Expect.equal (File.ReadAllText outside) "secret" "outside untouched"
+            }
+            test "held descriptors survive replacement and fresh opens recheck the anchor" {
+                use tmp = new TempDir()
+                let root = tmp.Dir "root"
+                tmp.Write "root/sub/x" "before" |> ignore
+                tmp.Write "external/x" "after" |> ignore
+                use handle = Workspace.openNoFollowUnderRoot root "sub/x" |> ok
+                Directory.Move(tmp.Path "root/sub", tmp.Path "old")
+                Directory.CreateSymbolicLink(tmp.Path "root/sub", tmp.Path "external") |> ignore
+                use file = new FileStream(handle, FileAccess.Read)
+                let data = Array.zeroCreate<byte> 6
+                file.ReadExactly data
+                Expect.equal data "before"B "original file"
+                Expect.isError (Workspace.resolveNoFollowUnderRoot root "sub/x") "fresh check"
+                Expect.isError (Workspace.listDir (tmp.Path "root/sub") "." 5) "anchor itself is a symlink"
+            }
+        ]
+
+let private reads =
+    testList
+        "integration.read"
+        [
+            test "bounded directory listing and numbered UTF-8 ranges with byte-safe truncation" {
+                use tmp = new TempDir()
+                tmp.Dir "docs" |> ignore
+                tmp.Write "a" "\uFEFFone\r\n汉字💬\r\nlast" |> ignore
+                let full = Workspace.listDir tmp.Root "." 2 |> ok
+                Expect.equal (full.entries, full.truncated) ([ "a"; "docs/" ], false) "exactly at limit"
+                let partial = Workspace.listDir tmp.Root "" 1 |> ok
+                Expect.equal (partial.entries.Length, partial.truncated) (1, true) "more entries"
+                let read = Workspace.readText tmp.Root "a"
+                Expect.equal (read None (Some 2) 100 |> ok).text "1: one\n2: 汉字💬\n" "BOM CRLF"
+                Expect.equal (read (Some 2) (Some 2) 10) (Ok { text = "2: 汉字"; truncated = true }) "no split rune"
+
+                Expect.equal
+                    (read (Some 2) None 100)
+                    (Ok
+                        {
+                            text = "2: 汉字💬\n3: last\n"
+                            truncated = false
+                        })
+                    "to EOF"
+
+                for n in 1..35 do
+                    let result = read None None n |> ok
+                    Expect.isLessThanOrEqual (bytes result.text).Length n "byte cap"
+
+                Expect.isError (read (Some 3) (Some 2) 10) "descending range"
+                Expect.isError (read (Some 0) None 10) "one-based"
+                Expect.isError (Workspace.readText tmp.Root "docs" None None 10) "not regular"
+            }
+            test "text ranges cross buffer boundaries without splitting UTF-8" {
+                use tmp = new TempDir()
+                let longLine = String.replicate 65536 "z"
+                tmp.Write "big" (longLine + "\r\n💡\nend") |> ignore
+                let read = Workspace.readText tmp.Root "big"
+                Expect.equal (read None None 5) (Ok { text = "1: zz"; truncated = true }) "long first line"
+
+                Expect.equal
+                    (read (Some 2) (Some 2) 8)
+                    (Ok { text = "2: 💡\n"; truncated = false })
+                    "skip and read exactly"
+
+                Expect.equal (read (Some 4) None 20) (Ok { text = ""; truncated = false }) "past end"
+            }
+            test "search skips binary and Git metadata, limits matches and line length, rejects backtracking constructs" {
+                use tmp = new TempDir()
+                tmp.Write "a/.git/private" "needle" |> ignore
+
+                tmp.Write "a/sub/notes" ("other\nneedle" + String.replicate 10000 "!" + "\nneedle")
+                |> ignore
+
+                tmp.Write "a/binary" "needle\n\000" |> ignore
+                File.WriteAllBytes(tmp.Path "a/bad", [| 255uy |])
+                let search = Workspace.searchText tmp.Root "a"
+                let hits = search "^nee[a-z]+" 8 |> ok
+
+                Expect.equal
+                    (hits |> List.map (fun h -> h.path, h.line))
+                    [ "a/sub/notes", 2; "a/sub/notes", 3 ]
+                    "filtered"
+
+                Expect.equal hits.Head.text.Length 512 "bounded preview"
+                Expect.equal (search "needle" 1 |> ok |> List.length) 1 "cap"
+                Expect.isError (search "(?=needle)" 1) "unsupported"
+                Expect.isError (search "[" 1) "invalid"
+
+                for path in [ "a/binary"; "a/bad" ] do
+                    Expect.isError (Workspace.readText tmp.Root path None None 3) path
+            }
+            test "search continues past unreadable files and directories and oversized files" {
+                use tmp = new TempDir()
+                let file = tmp.Write "blocked" "inaccessible"
+                let folder = tmp.Dir "closed"
+                tmp.Write "closed/file" "inaccessible" |> ignore
+                tmp.Write "visible" "needle" |> ignore
+                tmp.Write "large" ("needle\n" + String('a', 2097152)) |> ignore
+
+                try
+                    File.SetUnixFileMode(file, UnixFileMode.None)
+                    File.SetUnixFileMode(folder, UnixFileMode.None)
+                    let hits = Workspace.searchText tmp.Root "." "needle" 10 |> ok
+                    Expect.equal (hits |> List.map _.path) [ "visible" ] "readable match survives"
+                finally
+                    File.SetUnixFileMode(folder, enum<UnixFileMode> 0o700)
+                    File.SetUnixFileMode(file, enum<UnixFileMode> 0o600)
+            }
+            test "spill reads reject traversal, symlinks and directory components" {
+                use tmp = new TempDir()
+                let dir = tmp.Dir "files"
+                let file = tmp.Write "files/log" "first\nlast"
+                File.CreateSymbolicLink(tmp.Path "files/sym", file) |> ignore
+
+                let read name =
+                    Workspace.readSpillOutput dir name (Some 2) None 32
+
+                Expect.equal (read "log" |> ok).text "2: last\n" "sliced"
+
+                for name in [ ""; "."; ".."; "sym"; "../files/log"; "./log"; file; "sub\\log" ] do
+                    Expect.isError (read name) name
+            }
+            test "images use magic and limits, private immutable copies and a no-follow destination" {
+                use tmp = new TempDir()
+                let files = tmp.Path "files"
+
+                for signature, mime in
+                    [
+                        png, "image/png"
+                        [| 255uy; 216uy; 255uy |], "image/jpeg"
+                        "RIFF1234WEBP"B, "image/webp"
+                        "GIF89a"B, "image/gif"
+                        "GIF87a"B, "image/gif"
+                    ] do
+                    File.WriteAllBytes(tmp.Path "pic", signature)
+                    let image = Workspace.readImage tmp.Root "pic" files signature.Length |> ok
+                    Expect.equal (mode files) 0o700 "private image directory"
+                    Expect.equal (image.mimeType, image.bytes) (mime, int64 signature.Length) "metadata"
+                    let path = Path.Combine(files, image.fileId)
+                    Expect.equal (mode path, File.ReadAllBytes path) (0o600, signature) "contents"
+                    Expect.isError (Workspace.readImage tmp.Root "pic" files (signature.Length - 1)) "too large"
+
+                let outside = tmp.Dir "outside"
+                File.SetUnixFileMode(outside, enum<UnixFileMode> 0o755)
+                Directory.CreateSymbolicLink(tmp.Path "dest", outside) |> ignore
+
+                for path in [ "dest"; "dest///" ] do
+                    Expect.isError (Workspace.readImage tmp.Root "pic" (tmp.Path path) 1024) "linked destination"
+
+                Expect.equal (mode outside) 0o755 "no chmod through destination symlink"
+                tmp.Write "bad.png" "RIFF1234junk" |> ignore
+                Expect.isError (Workspace.readImage tmp.Root "bad.png" files 1024) "magic"
+                Expect.equal (Directory.GetFiles(files).Length) 5 "no partial files"
+            }
+        ]
+
+let private edits =
+    testList
+        "integration.edit"
+        [
+            test "invalid creates leave no directories and valid creates respect the umask" {
+                use tmp = new TempDir()
+                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+
+                for text in [ "bad\000"; String('é', 4194305) ] do
+                    Expect.isError (edit (EditRequest.Create("new/dir/file", text))) "invalid content"
+                    Expect.isFalse (Directory.Exists(tmp.Path "new")) "no partial path"
+
+                let reference = tmp.Write "normal/file" ""
+                edit (EditRequest.Create("new/dir/file", "hello")) |> ok |> ignore
+                Expect.equal (mode (tmp.Path "new/dir")) (mode (tmp.Path "normal")) "directory permissions"
+                Expect.equal (mode (tmp.Path "new/dir/file")) (mode reference) "file permissions"
+            }
+            test "LF spans match CRLF lines with physical offsets and prefer verbatim matches" {
+                use tmp = new TempDir()
+                let path = tmp.Write "x" "a\r\nb\r\nc\r\nd\r\n"
+                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+
+                edit (EditRequest.Replace("x", [ change "a\nb\n" "A\n"; change "d" "D" ]))
+                |> ok
+                |> ignore
+
+                Expect.equal (File.ReadAllText path) "A\r\nc\r\nD\r\n" "normalized match and replacement"
+                File.WriteAllText(path, "a\r\nb\r\na\nb\n")
+                edit (EditRequest.Replace("x", [ change "a\nb\n" "X\n" ])) |> ok |> ignore
+                Expect.equal (File.ReadAllText path) "a\r\nb\r\nX\r\n" "verbatim first"
+            }
+            test "deleting a full line excludes the next untouched line from the hunk" {
+                use tmp = new TempDir()
+                let path = tmp.Write "x" "a\nb\nc\n"
+                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+                let diff = edit (EditRequest.Replace("x", [ change "b\n" "" ])) |> ok
+                Expect.equal diff "--- a/x\n+++ b/x\n@@ -2,1 +1,0 @@\n-b\n" "only b"
+                Expect.equal (File.ReadAllText path) "a\nc\n" "remaining lines"
+            }
+            test "create, replace and delete produce diffs and record canonical paths once" {
+                use tmp = new TempDir()
+                let tracker = ModifiedTracker()
+                let edit = Workspace.edit tmp.Root tracker
+                let path = "a/b/c"
+                let created = edit (EditRequest.Create(path, "a\nb\nc\n")) |> ok
+                Expect.stringContains created "--- /dev/null\n+++ b/a/b/c\n@@ -0,0 +1,3 @@" "new file"
+                Expect.isError (edit (EditRequest.Create(path, "lost"))) "exclusive"
+                let diff = edit (EditRequest.Replace("a/./b//c", [ change "b" "B" ])) |> ok
+                Expect.equal diff "--- a/a/b/c\n+++ b/a/b/c\n@@ -2,1 +2,1 @@\n-b\n+B\n" "compact"
+                Expect.equal (File.ReadAllText(tmp.Path path)) "a\nB\nc\n" "applied"
+                let deleted = edit (EditRequest.Delete path) |> ok
+                Expect.stringContains deleted "+++ /dev/null" "deleted"
+                Expect.isFalse (File.Exists(tmp.Path path)) "gone"
+                Expect.equal (tracker.Snapshot()) [ tmp.Path path ] "one path"
+            }
+            test "simultaneous edits use original offsets and preserve BOM, CRLF and executable permissions" {
+                use tmp = new TempDir()
+                let path = tmp.Write "script" "\uFEFFone\r\ntwo\r\nthree\r\n"
+                File.SetUnixFileMode(path, enum<UnixFileMode> 0o751)
+                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+
+                edit (EditRequest.Replace("script", [ change "three" "one"; change "one" "three\nfour" ]))
+                |> ok
+                |> ignore
+
+                Expect.equal (File.ReadAllBytes path) (bytes "\uFEFFthree\r\nfour\r\ntwo\r\none\r\n") "preserved"
+                Expect.equal (mode path) 0o751 "permissions"
+                Expect.equal (Directory.GetFiles tmp.Root) [| path |] "no temporary files"
+            }
+            test "distant edits emit separate hunks at shifted line numbers" {
+                use tmp = new TempDir()
+                let gap = String.replicate 2000 "untouched\n"
+                tmp.Write "file" ("start\n" + gap + "finish") |> ignore
+
+                let request =
+                    EditRequest.Replace("file", [ change "start" "a\nb"; change "finish" "done" ])
+
+                let diff = Workspace.edit tmp.Root (ModifiedTracker()) request |> ok
+                Expect.stringContains diff "@@ -1,1 +1,2 @@" "start"
+                Expect.stringContains diff "@@ -2002,1 +2003,1 @@" "second edit"
+                Expect.stringContains diff "+done\n\\ No newline at end of file" "unterminated last line"
+                Expect.isLessThan diff.Length 200 "no intervening lines"
+            }
+            test "ambiguous, missing, empty, duplicate and overlapping spans leave the original intact" {
+                use tmp = new TempDir()
+                let path = tmp.Write "x" "abcd aaa"
+                let tracker = ModifiedTracker()
+                let edit = Workspace.edit tmp.Root tracker
+
+                for olds in
+                    [
+                        []
+                        [ "ab"; "bc" ]
+                        [ "aa" ]
+                        [ "a" ]
+                        [ "missing" ]
+                        [ "ab"; "ab" ]
+                        [ "" ]
+                        [ "ab"; "not here" ]
+                    ] do
+                    let spans = olds |> List.map (fun old -> change old "X")
+                    Expect.isError (edit (EditRequest.Replace("x", spans))) "invalid batch"
+
+                Expect.equal (File.ReadAllText path) "abcd aaa" "no partial edits"
+                Expect.isEmpty (tracker.Snapshot()) "not recorded"
+
+                edit (EditRequest.Replace("x", [ change "ab" "cd"; change "cd" "ab" ]))
+                |> ok
+                |> ignore
+
+                Expect.equal (File.ReadAllText path) "cdab aaa" "adjacent swaps"
+            }
+            testCaseTask "concurrent edits through path aliases preserve every disjoint change"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let tokens = [| for i in 1..24 -> $"[{i}]" |]
+                    let path = tmp.Write "d/file" (String.concat " " tokens)
+                    let tracker = ModifiedTracker()
+
+                    let update i text =
+                        Task.Run(fun () ->
+                            let rel = if i % 2 = 0 then "./d/file" else "d//./file"
+                            Workspace.edit tmp.Root tracker (EditRequest.Replace(rel, [ change text "ok" ])))
+
+                    let! results = tokens |> Array.mapi update |> Task.WhenAll
+
+                    for result in results do
+                        ok result |> ignore
+
+                    Expect.equal
+                        (File.ReadAllText path)
+                        (Array.create tokens.Length "ok" |> String.concat " ")
+                        "all changes"
+
+                    Expect.equal (tracker.Snapshot()) [ path ] "shared tracker"
+                }
+        ]
+
+let tests = testList "workspace" [ paths; reads; edits ]

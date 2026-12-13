@@ -82,7 +82,7 @@ let compile (path: string) =
 /// Reproduce the runtime atlas from the manually selected source.
 let export repo =
     let bytes = compile (Path.Combine(repo, "tools/Avatar/curated-font-samples.json"))
-    let directory = Path.Combine(repo, "src/Galatea.App/Avatar/Assets/shaders")
+    let directory = Path.Combine(repo, "src/Galatea/Avatar/Assets/shaders")
     Directory.CreateDirectory directory |> ignore
     File.WriteAllBytes(Path.Combine(directory, "glyphs.bin"), bytes)
     printfn "Coverage atlas exported (%d bytes)" bytes.Length

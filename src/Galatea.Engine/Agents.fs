@@ -1,0 +1,692 @@
+namespace Galatea.Engine
+
+open System
+open System.Threading
+open System.Threading.Tasks
+open Galatea.Core
+
+[<RequireQualifiedAccess>]
+type SpawnContext =
+    | Fresh
+    | Fork
+
+[<RequireQualifiedAccess>]
+type WaitMode =
+    | Any
+    | All
+
+type SpawnRequest =
+    {
+        name: string
+        task: string
+        template: string option
+        context: SpawnContext
+        worktree: bool
+        cwd: string option
+        model: string option
+        readOnly: bool
+        autonomy: Autonomy option
+    }
+
+open System.Collections.Concurrent
+open System.IO
+open System.Text
+open System.Text.RegularExpressions
+open System.Threading.Channels
+open Galatea
+
+module Agents =
+    let maxDepth = 2
+
+    let internal valid (name: string) =
+        not (String.IsNullOrEmpty name)
+        && Regex.IsMatch(name, @"\A[a-z0-9][a-z0-9_-]{0,31}\z", RegexOptions.NonBacktracking)
+
+    let internal directory cwd path =
+        HostPaths.fullPathFrom cwd path
+        |> Result.bind HostPaths.resolveRealPath
+        |> Result.bind (fun path ->
+            if Directory.Exists path then
+                Ok path
+            else
+                Error $"Directory not found: {path}")
+
+    let private git cwd env args ct =
+        task {
+            let flags =
+                [
+                    "--no-pager"
+                    "-c"
+                    "core.hooksPath=/dev/null"
+                    "-c"
+                    "core.fsmonitor=false"
+                    "-c"
+                    "core.sshCommand=false"
+                ]
+
+            let! result =
+                Process.runDirect
+                    {
+                        command = "git"
+                        args = flags @ args
+                        cwd = cwd
+                        env = env
+                        stdin = [||]
+                        timeoutMs = 30000
+                        maxOutputBytes = 262144
+                    }
+                    ct
+
+            return
+                result
+                |> Result.bind (fun r ->
+                    if r.exitCode <> 0 then
+                        Error(Encoding.UTF8.GetString r.stderr)
+                    elif r.truncated then
+                        Error "Git output truncated."
+                    else
+                        Ok((Encoding.UTF8.GetString r.stdout).TrimEnd()))
+        }
+
+    let gitDirtyFiles cwd hostEnv ct =
+        task {
+            let! status = git cwd hostEnv [ "status"; "--porcelain" ] ct
+
+            return
+                [
+                    for line in (Result.defaultValue "" status).Split('\n') do
+                        if line.Length > 3 then
+                            line[3..]
+                ]
+        }
+
+    let createWorktree home repoDir slugName baseRef hostEnv ct =
+        task {
+            match HostPaths.resolveRealPath home with
+            | Error reason -> return Error reason
+            | Ok _ when not (valid slugName) -> return Error "Invalid agent name."
+            | Ok home ->
+                let! resolved =
+                    git
+                        repoDir
+                        hostEnv
+                        [
+                            "rev-parse"
+                            "--verify"
+                            "--end-of-options"
+                            (defaultArg baseRef "HEAD") + "^{commit}"
+                        ]
+                        ct
+
+                match resolved with
+                | Error e -> return Error e
+                | Ok commit ->
+                    let id = Guid.NewGuid().ToString("N")
+                    let root = Path.Combine(home, "worktrees")
+                    Config.ensurePrivateDir root
+                    let path = Path.Combine(root, id)
+                    let branch = $"galatea/{slugName}-{id[..7]}"
+
+                    let! added =
+                        git repoDir hostEnv [ "worktree"; "add"; "-b"; branch; "--"; path; commit ] ct
+
+                    return
+                        added
+                        |> Result.map (fun _ ->
+                            {
+                                path = path
+                                branch = branch
+                                baseRepo = repoDir
+                                baseCommit = commit
+                            })
+        }
+
+    let isWorktreeClean (tree: WorktreeInfo) hostEnv ct =
+        task {
+            let! status = git tree.path hostEnv [ "status"; "--porcelain" ] ct
+
+            if status <> Ok "" || tree.baseCommit = "" then
+                return false
+            else
+                let! ahead =
+                    git tree.path hostEnv [ "rev-list"; "--count"; tree.baseCommit + "..HEAD"; "--" ] ct
+
+                return ahead = Ok "0"
+        }
+
+    let removeWorktree (tree: WorktreeInfo) hostEnv ct =
+        task {
+            let! removed =
+                git tree.baseRepo hostEnv [ "worktree"; "remove"; "--force"; "--"; tree.path ] ct
+
+            let! pruned = git tree.baseRepo hostEnv [ "worktree"; "prune" ] ct
+
+            return
+                if Directory.Exists tree.path then
+                    Error(
+                        match removed with
+                        | Error e -> e
+                        | Ok _ -> "Worktree remains."
+                    )
+                else
+                    Result.map ignore pruned
+        }
+
+    let private managed home (tree: WorktreeInfo) =
+        HostPaths.resolveRealPath home
+        |> Result.exists (fun root -> Path.GetDirectoryName tree.path = Path.Combine(root, "worktrees"))
+        && (Guid.TryParseExact(Path.GetFileName tree.path, "N") |> fst)
+        && HostPaths.resolveRealPath tree.path = Ok tree.path
+
+    // Automatic cleanup removes only the checkout. Its branch remains the durable resume point.
+    let internal resume home (meta: SessionMeta) env ct =
+        task {
+            match meta.worktree with
+            | Some t when not (managed home t) || t.path <> meta.cwd -> return Error "Unmanaged worktree."
+            | Some t when not (Directory.Exists t.path) ->
+                let! added = git t.baseRepo env [ "worktree"; "add"; "--"; t.path; t.branch ] ct
+                return Result.map ignore added
+            | Some _
+            | None ->
+                return
+                    if Directory.Exists meta.cwd then
+                        Ok()
+                    else
+                        Error "Missing workspace."
+        }
+
+    let internal cleanup home (tree: WorktreeInfo) env force =
+        task {
+            if not (managed home tree) then
+                return Error "Unmanaged worktree."
+            elif not (Directory.Exists tree.path) then
+                return Ok()
+            else
+                let! remove =
+                    if force then
+                        Task.FromResult true
+                    else
+                        isWorktreeClean tree env CancellationToken.None
+
+                if remove then
+                    return! removeWorktree tree env CancellationToken.None
+                else
+                    return Ok()
+        }
+
+    // Preserve sequence numbers (including compaction cutoffs) and keep each retained call adjacent to its results.
+    let private neutralize (entries: Entry list) =
+        let copy = List.toArray entries
+
+        for i in 0 .. copy.Length - 1 do
+            match copy[i].event with
+            | Event.ModelTurn(TurnContent.ToolCalls blocks, usage) ->
+                let calls =
+                    blocks
+                    |> List.choose (function
+                        | TurnBlock.Call c -> Some c
+                        | TurnBlock.Content _ -> None)
+
+                let hidden =
+                    calls
+                    |> List.filter (fun c -> c.name = "memory" || c.name = "ask_user")
+                    |> List.map _.id
+                    |> Set.ofList
+
+                if not hidden.IsEmpty then
+                    let kept =
+                        blocks
+                        |> List.filter (function
+                            | TurnBlock.Call c -> not (hidden.Contains c.id)
+                            | TurnBlock.Content _ -> true)
+
+                    let results =
+                        [
+                            for e in copy[i + 1 .. i + calls.Length] do
+                                match e.event with
+                                | Event.ToolResult r when not (hidden.Contains r.callId) -> yield e.event
+                                | Event.ToolResult _
+                                | Event.Input _
+                                | Event.ModelTurn _
+                                | Event.Compaction _
+                                | Event.Rewind _ -> ()
+                        ]
+
+                    let events =
+                        [
+                            for _ in hidden do
+                                Event.Input(Notice, "[Root-only tool omitted]", [])
+                            if results.IsEmpty then
+                                Event.ModelTurn(
+                                    TurnContent.FinalText [ ContentBlock.Text "[Root-only actions completed]" ],
+                                    usage
+                                )
+                            else
+                                Event.ModelTurn(TurnContent.ToolCalls kept, usage)
+                            yield! results
+                        ]
+
+                    events
+                    |> List.iteri (fun j event -> copy[i + j] <- { copy[i + j] with event = event })
+            | Event.ModelTurn _
+            | Event.Input _
+            | Event.ToolResult _
+            | Event.Compaction _
+            | Event.Rewind _ -> ()
+
+        Array.toList copy
+
+    let internal persist home (parent: SessionMeta) context (meta: SessionMeta) =
+        let fresh () =
+            SessionWriter.Open(home, meta.id)
+            |> Result.map (fun writer ->
+                use writer = writer
+                writer.WriteMeta meta)
+
+        match context with
+        | SpawnContext.Fresh -> fresh ()
+        | SpawnContext.Fork ->
+            Journal.readEntries (Path.Combine(home, "sessions", parent.id))
+            |> Result.bind (fun entries ->
+                match History.settledCutpoints entries |> List.tryLast with
+                | None -> fresh ()
+                | Some cut -> Journal.forkWith neutralize home parent.id cut meta |> Result.map ignore)
+
+[<NoEquality; NoComparison>]
+type private ChildControl =
+    {
+        gate: Lock
+        steer: Channel<string>
+        cts: CancellationTokenSource
+        mutable closed: bool
+    }
+
+    // Called under gate. A completed channel may still hold an entire unread buffer.
+    member child.Close() =
+        child.closed <- true
+        child.steer.Writer.TryComplete()
+
+[<NoEquality; NoComparison>]
+type private ChildRun =
+    {
+        sessionId: string
+        task: Task<Outcome>
+        control: ChildControl
+        mutable observed: bool
+    }
+
+[<Sealed; NoEquality; NoComparison>]
+type AgentTree
+    (
+        home: string,
+        hostEnv,
+        parent: SessionMeta,
+        depth: int,
+        catalog: CatalogEntry list,
+        run: SessionMeta -> (unit -> string list) -> CancellationToken -> Task<Outcome>,
+        ct: CancellationToken
+    ) =
+    let knownChildren =
+        Journal.listSessions home false
+        |> Result.defaultWith (IOException >> raise)
+        |> List.choose (fun m ->
+            if m.parentId = Some parent.id && m.role = SessionRole.Child then
+                m.childName |> Option.map (fun name -> name, (m.id, m.worktree))
+            else
+                None)
+        |> dict
+        |> Collections.Generic.Dictionary
+
+    let activeRuns = ConcurrentDictionary<string, ChildRun>()
+    let changes = new SemaphoreSlim(1, 1)
+    let completed = ResizeArray<string * ChildRun>()
+    let mutable closed = false
+
+    let serialize f =
+        task {
+            do! changes.WaitAsync()
+
+            try
+                return! f ()
+            finally
+                changes.Release() |> ignore
+        }
+
+    let launch name (meta: SessionMeta) message =
+        let steer = Channel.CreateBounded<string>(64)
+        let cts = CancellationTokenSource.CreateLinkedTokenSource ct
+
+        let child =
+            {
+                gate = Lock()
+                steer = steer
+                cts = cts
+                closed = false
+            }
+
+        steer.Writer.TryWrite message |> ignore
+
+        let drain () =
+            Sync.withLock child.gate (fun () ->
+                let mutable value = ""
+
+                [
+                    while steer.Reader.TryRead(&value) do
+                        yield value
+                ])
+
+        let work =
+            task {
+                do! Task.Yield()
+
+                try
+                    try
+                        let mutable result = Outcome.Cancelled
+                        let mutable again = true
+
+                        while again do
+                            let mutable initial = drain ()
+
+                            let inputs () =
+                                let pending = initial
+                                initial <- []
+                                if pending.IsEmpty then drain () else pending
+
+                            let! response = run meta inputs cts.Token
+                            result <- response
+
+                            again <-
+                                Sync.withLock child.gate (fun () ->
+                                    if not cts.IsCancellationRequested && (steer.Reader.TryPeek() |> fst) then
+                                        true
+                                    else
+                                        child.Close() |> ignore
+                                        false)
+
+                        return result
+                    with
+                    | :? OperationCanceledException when cts.IsCancellationRequested -> return Outcome.Cancelled
+                    // boundary: isolate child failures from the parent and return them through wait.
+                    | ex -> return Outcome.Failed ex.Message
+                finally
+                    Sync.withLock child.gate (fun () ->
+                        child.Close() |> ignore
+                        cts.Dispose())
+            }
+
+        activeRuns[name] <-
+            {
+                sessionId = meta.id
+                task = work
+                control = child
+                observed = false
+            }
+
+    let cancelLocked (child: ChildControl) =
+        if child.Close() then
+            child.cts.Cancel()
+
+    let cancel (child: ChildControl) =
+        Sync.withLock child.gate (fun () -> cancelLocked child)
+
+    member _.Spawn(req: SpawnRequest) =
+        serialize (fun () ->
+            task {
+                let template =
+                    catalog
+                    |> List.tryFind (fun t -> t.kind = CatalogKind.Agent && Some t.name = req.template)
+
+                if closed || ct.IsCancellationRequested then
+                    return Error "Parent stopped."
+                elif depth >= Agents.maxDepth then
+                    return Error "Maximum depth reached."
+                elif not (Agents.valid req.name) then
+                    return Error "Invalid agent name."
+                elif knownChildren.ContainsKey req.name then
+                    return Error "Name already in use. Use send."
+                elif req.template.IsSome && template.IsNone then
+                    return Error "Unknown agent template."
+                elif activeRuns.Count >= 64 then
+                    return Error "Child run limit reached."
+                else
+                    match Agents.directory parent.cwd (defaultArg req.cwd ".") with
+                    | Error e -> return Error e
+                    | Ok cwd ->
+                        let! tree =
+                            task {
+                                if req.worktree || Option.exists (fun (t: CatalogEntry) -> t.worktree) template then
+                                    let! result = Agents.createWorktree home cwd req.name None hostEnv ct
+                                    return Result.map Some result
+                                else
+                                    return Ok None
+                            }
+
+                        match tree with
+                        | Error e -> return Error e
+                        | Ok tree ->
+                            let now = DateTimeOffset.UtcNow
+
+                            let meta =
+                                { parent with
+                                    id = Guid.NewGuid().ToString("N")
+                                    role = SessionRole.Child
+                                    parentId = Some parent.id
+                                    childName = Some req.name
+                                    title = req.name
+                                    template = req.template
+                                    worktree = tree
+                                    cwd = tree |> Option.map _.path |> Option.defaultValue cwd
+                                    readOnly =
+                                        parent.readOnly
+                                        || req.readOnly
+                                        || Option.exists (fun (t: CatalogEntry) -> t.readOnly) template
+                                        || List.exists (fun (dir, ro) -> ro && HostPaths.within dir cwd) parent.addDirs
+                                    autonomy = max parent.autonomy (defaultArg req.autonomy parent.autonomy)
+                                    model =
+                                        req.model
+                                        |> Option.orElse (Option.bind (fun (t: CatalogEntry) -> t.model) template)
+                                        |> Option.defaultValue parent.model
+                                    createdAt = now
+                                    updatedAt = now
+                                }
+
+                            match Agents.persist home parent req.context meta with
+                            | Error e ->
+                                for t in Option.toList tree do
+                                    let! _ = Agents.cleanup home t hostEnv true
+                                    ()
+
+                                return Error e
+                            | Ok() ->
+                                knownChildren[req.name] <- meta.id, tree
+                                launch req.name meta req.task
+                                return Ok meta
+            })
+
+    member _.Send(name: string, message: string) =
+        serialize (fun () ->
+            task {
+                let text = "[from parent]: " + message
+                let mutable delivered = false
+                let mutable full = false
+
+                match activeRuns.TryGetValue name with
+                | true, run ->
+                    let child = run.control
+
+                    Sync.withLock child.gate (fun () ->
+                        delivered <- child.steer.Writer.TryWrite text
+                        full <- not delivered && not child.closed)
+
+                    if not delivered && not full then
+                        let! _ = run.task
+
+                        if not run.observed then
+                            if completed.Count >= 64 then
+                                full <- true
+                            else
+                                completed.Add(name, run)
+                                activeRuns.TryRemove name |> ignore
+                | _ -> ()
+
+                if delivered then
+                    return Ok()
+                elif closed || ct.IsCancellationRequested || full then
+                    return Error "Agent unavailable."
+                else
+                    match knownChildren.TryGetValue name with
+                    | false, _ -> return Error "Unknown child."
+                    | true, (id, _) ->
+                        match Journal.readMeta (Path.Combine(home, "sessions", id)) with
+                        | Error e -> return Error e
+                        | Ok m when
+                            m.id <> id
+                            || m.parentId <> Some parent.id
+                            || m.childName <> Some name
+                            || m.role <> SessionRole.Child
+                            ->
+                            return Error "Child metadata mismatch."
+                        | Ok _ when activeRuns.Count >= 64 -> return Error "Child run limit reached."
+                        | Ok m ->
+                            let! ready = Agents.resume home m hostEnv ct
+
+                            let restricted =
+                                List.exists (fun (root, ro) -> ro && HostPaths.within root m.cwd) parent.addDirs
+
+                            return
+                                ready
+                                |> Result.map (fun () ->
+                                    launch
+                                        name
+                                        { m with
+                                            readOnly = m.readOnly || parent.readOnly || restricted
+                                            addDirs = parent.addDirs
+                                            autonomy = max m.autonomy parent.autonomy
+                                        }
+                                        text)
+            })
+
+    member _.Wait(names: string list option, mode, timeoutMs: int option, ct: CancellationToken) =
+        task {
+            let! runs =
+                serialize (fun () ->
+                    let selected (name, child: ChildRun) =
+                        not child.observed && Option.forall (List.contains name) names
+
+                    [|
+                        yield! completed
+                        for pair in activeRuns do
+                            yield pair.Key, pair.Value
+                    |]
+                    |> Array.filter selected
+                    |> Task.FromResult)
+
+            if runs.Length = 0 then
+                return []
+            else
+                let tasks = runs |> Array.map (fun (_, r) -> r.task)
+
+                let waiting =
+                    match mode with
+                    | WaitMode.Any -> Task.WhenAny tasks :> Task
+                    | WaitMode.All -> Task.WhenAll tasks :> Task
+
+                try
+                    do! waiting.WaitAsync(TimeSpan.FromMilliseconds(float (defaultArg timeoutMs -1)), ct)
+                with :? TimeoutException ->
+                    ()
+
+                return!
+                    serialize (fun () ->
+                        task {
+                            let answers = ResizeArray<_>()
+
+                            for name, r in runs do
+                                if
+                                    not r.observed
+                                    && r.task.IsCompleted
+                                    && (mode = WaitMode.All || answers.Count = 0)
+                                then
+                                    let! outcome = r.task
+                                    r.observed <- true
+                                    answers.Add(name, outcome)
+                                    activeRuns.TryRemove(Collections.Generic.KeyValuePair(name, r)) |> ignore
+
+                            completed.RemoveAll(fun (_, r) -> r.observed) |> ignore
+                            return List.ofSeq answers
+                        })
+        }
+
+    member _.Kill(name: string, cleanupWorktree: bool) =
+        serialize (fun () ->
+            task {
+                match activeRuns.TryGetValue name with
+                | true, child ->
+                    cancel child.control
+                    let! _ = child.task
+                    ()
+                | _ -> ()
+
+                match knownChildren.TryGetValue name with
+                | true, (_, Some tree) -> return! Agents.cleanup home tree hostEnv cleanupWorktree
+                | true, (_, None) -> return Ok()
+                | _ -> return Error "Unknown child."
+            })
+
+    member internal _.TryControl(name, sessionId, guidance) =
+        match activeRuns.TryGetValue name with
+        | true, run when run.sessionId = sessionId ->
+            let child = run.control
+
+            Sync.withLock child.gate (fun () ->
+                if child.closed then
+                    false
+                else
+                    match guidance with
+                    | Some text -> child.steer.Writer.TryWrite("[from user]: " + text)
+                    | None ->
+                        cancelLocked child
+                        true)
+        | _ -> false
+
+    member _.Active() =
+        [
+            for p in activeRuns do
+                if not p.Value.task.IsCompleted then
+                    p.Key, p.Value.sessionId
+        ]
+
+    member _.StopAsync() =
+        serialize (fun () ->
+            task {
+                closed <- true
+
+                for child in activeRuns.Values do
+                    cancel child.control
+
+                let! _ = activeRuns.Values |> Seq.map _.task |> Task.WhenAll
+                activeRuns.Clear()
+                completed.Clear()
+            })
+
+    // A turn owns the controls. Session cleanup owns idle worktrees.
+    member internal this.StopAndDisposeControlsAsync() =
+        task {
+            try
+                do! this.StopAsync()
+            finally
+                changes.Dispose()
+        }
+
+    interface IAsyncDisposable with
+        member this.DisposeAsync() =
+            ValueTask(
+                task {
+                    do! this.StopAndDisposeControlsAsync()
+
+                    for _, tree in knownChildren.Values do
+                        for t in Option.toList tree do
+                            let! _ = Agents.cleanup home t hostEnv false
+                            ()
+                }
+            )

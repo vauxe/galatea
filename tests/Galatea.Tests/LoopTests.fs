@@ -1,0 +1,409 @@
+module Galatea.Tests.LoopTests
+
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Core
+open Galatea.Tests.Fixtures
+
+let private truncated = TurnContent.Truncated [ ContentBlock.Text "partial" ]
+let private limit msg = Error(InferError.ContextLimit msg)
+let private past = [ input "old"; answer; input "now" ]
+let private doneTurn = final "done"
+
+let private driver =
+    testList
+        "unit.loop"
+        [
+            testTask "repair is durable before input and never replays an interrupted call" {
+                let initial = [ model (calls [ read "a"; read "b" ]); reply "b" ]
+                let s = Scenario(initial, [ doneTurn ])
+                let forbidden = tool "read" Parallel (fun _ _ _ -> failtest "replayed")
+                s.Inbox.Add(User, "new", [])
+                let! outcome = s.Run(tools = [ forbidden ])
+                Expect.equal s.Events (History.repair (entries initial) @ [ input "new"; answer ]) "repair then input"
+                Expect.isEmpty s.Lifecycle "no dispatch"
+                Expect.equal outcome (Outcome.Finished "done") "steer"
+            }
+            testTask "repair precedes even the zero-step limit" {
+                let initial = [ model (calls [ read "id" ]) ]
+                let s = Scenario(initial, [])
+                let! outcome = s.Run(maxSteps = 0)
+                Expect.equal outcome Outcome.Exhausted "zero steps"
+                Expect.equal s.Events (History.repair (entries initial)) "repair still persisted"
+            }
+            testTask "idle tails do not infer on reopen" {
+                let saved = Event.Compaction(2L, "summary", None)
+
+                for history, expected in
+                    [
+                        [], Outcome.Finished ""
+                        [ input "q"; answer ], Outcome.Finished "done"
+                        [ model (TurnContent.Refused "no") ], Outcome.Failed "no"
+                        [ model truncated ], Outcome.Failed "Response truncated."
+                        [ input "q"; answer; saved ], Outcome.Finished ""
+                        past @ [ answer; saved ], Outcome.Finished "done"
+                        past @ [ model (TurnContent.Refused "no"); saved ], Outcome.Failed "no"
+                        past @ [ model truncated; saved ], Outcome.Failed "Response truncated."
+                        [ answer; input "discard"; Event.Rewind 1L ], Outcome.Finished "done"
+                    ] do
+                    let s = Scenario(history, [])
+                    let! outcome = s.Run()
+                    Expect.equal outcome expected "last active response"
+                    Expect.isEmpty s.Requests "no model request"
+                    Expect.isEmpty s.Events "no append"
+            }
+            testTask "final drain persists a mid-inference steer and concatenates visible text only" {
+                let finalBlocks =
+                    TurnContent.FinalText [ ContentBlock.Text "a"; opaque; ContentBlock.Text "b" ]
+
+                let s = Scenario([ input "start" ], [ doneTurn; finalBlocks ])
+
+                let infer ctx specs ct =
+                    if s.Requests.IsEmpty then
+                        s.Inbox.Add(User, "steer", [ media ])
+
+                    s.Ports.infer ctx specs ct
+
+                let! outcome = s.Run({ s.Ports with infer = infer })
+                Expect.equal outcome (Outcome.Finished "ab") "text"
+
+                Expect.equal
+                    s.Events
+                    [ answer; Event.Input(User, "steer", [ media ]); model finalBlocks ]
+                    "steer is durable"
+
+                Expect.equal
+                    (List.last s.Requests[1].messages)
+                    (Message.Prompt(User, "steer", [ media ]))
+                    "next request"
+            }
+            testTask "two continuation notices then fail on the third truncation" {
+                let s = Scenario([ input "start" ], List.replicate 3 truncated)
+                let! outcome = s.Run()
+                expectFailed outcome
+                Expect.equal s.Notices.Length 2 "cap"
+                Expect.equal s.Events.Length 5 "three model turns and two notices"
+
+                for i in [ 1; 2 ] do
+                    Expect.equal
+                        (List.last s.Requests[i].messages)
+                        (Message.Prompt(Notice, s.Notices[i - 1], []))
+                        "continue"
+            }
+            testTask "the truncation cap resets after a tool turn" {
+                let s =
+                    Scenario([ input "start" ], [ truncated; truncated; calls [ read "a" ]; truncated; doneTurn ])
+
+                let! outcome = s.Run()
+                Expect.equal outcome (Outcome.Finished "done") "non-consecutive"
+                Expect.equal s.Notices.Length 3 "new streak"
+            }
+            testTask "refusal persists and fails with its reason" {
+                let refused = TurnContent.Refused "no"
+                let s = Scenario([ input "q" ], [ refused ])
+                let! outcome = s.Run()
+                Expect.equal outcome (Outcome.Failed "no") "reason"
+                Expect.equal s.Events [ model refused ] "recorded"
+            }
+            testTask "the step guard stops before the next budget or model call" {
+                let s = Scenario([ input "q" ], [ calls [ read "a" ]; calls [ read "b" ] ])
+                let mutable checks = 0
+
+                let budget () =
+                    checks <- checks + 1
+                    BudgetStatus.Ok
+
+                let! outcome = s.Run({ s.Ports with budgetStatus = budget }, maxSteps = 2)
+                Expect.equal outcome Outcome.Exhausted "maxSteps"
+                Expect.equal (checks, s.Requests.Length, s.Results.Length) (2, 2, 2) "exact bound"
+            }
+            testTask "soft warning occurs once, then exhaustion stops before input admission" {
+                let s = Scenario([ input "q" ], [ truncated; truncated ])
+
+                let budget () =
+                    if s.Requests.Length = 2 then
+                        s.Inbox.Add(User, "pending", [])
+                        BudgetStatus.Exhausted
+                    else
+                        BudgetStatus.SoftWarning "low"
+
+                let! outcome = s.Run({ s.Ports with budgetStatus = budget })
+                Expect.equal outcome Outcome.Exhausted "budget"
+                Expect.equal (List.filter ((=) "low") s.Notices) [ "low" ] "deduplicated"
+                Expect.equal s.Inbox.Count 1 "queued input retained"
+            }
+            testTask "a soft warning on an idle tail leaves the next reopen idle" {
+                let log = [ input "q"; answer ]
+                let s = Scenario(log, [])
+                let budget () = BudgetStatus.SoftWarning "low"
+                let! first = s.Run({ s.Ports with budgetStatus = budget })
+                let reopened = Scenario(log @ s.Events, [])
+                let! second = reopened.Run()
+                Expect.equal first (Outcome.Finished "done") "original answer"
+                Expect.equal second first "still idle"
+                Expect.isEmpty (s.Events @ reopened.Events) "no orphan notice"
+                Expect.isEmpty (s.Requests @ reopened.Requests) "no inference"
+            }
+            testCaseTask "pre-cancelled and in-flight model cancellation return Cancelled"
+            <| fun () ->
+                task {
+                    use stop = new CancellationTokenSource()
+                    let s = Scenario([ input "q" ], [])
+
+                    let infer _ _ _ =
+                        stop.Cancel()
+                        Task.FromCanceled<Result<TurnContent * Usage option, InferError>>(stop.Token)
+
+                    let! outcome = s.Run({ s.Ports with infer = infer }, ct = stop.Token)
+                    Expect.equal outcome Outcome.Cancelled "provider cancellation"
+                    let! again = s.Run(ct = stop.Token)
+                    Expect.equal again Outcome.Cancelled "before inference"
+                    Expect.isEmpty s.Events "no response"
+                }
+            testTask "other provider errors do not cause compaction or retry" {
+                let s = Scenario(past, [])
+
+                let infer _ _ _ =
+                    Task.FromResult(Error(InferError.Other "offline"))
+
+                let! outcome = s.Run({ s.Ports with infer = infer })
+                Expect.equal outcome (Outcome.Failed "offline") "propagate"
+                Expect.isEmpty s.Events "no response"
+            }
+        ]
+
+let private compaction =
+    testList
+        "unit.compaction"
+        [
+            testTask "proactive compaction keeps the latest tool turn intact" {
+                let old = [ input "old"; answer ]
+
+                let current =
+                    [ input "now"; model (calls [ read "a"; read "b" ]); reply "a"; reply "b" ]
+
+                let expected = Context.project "system" (entries current)
+                let s = Scenario(old @ current, [ doneTurn ])
+
+                let summarize ctx _ _ =
+                    Expect.equal ctx (Context.project "system" (entries old)) "only earlier turns"
+                    Task.FromResult(Ok("saved", None))
+
+                let! _ = s.Run({ s.Ports with summarize = summarize }, threshold = 1L)
+                Expect.equal s.Events [ Event.Compaction(2L, "saved", None); answer ] "cut before latest turn"
+                Expect.equal s.Requests [ { expected with summary = Some "saved" } ] "calls and results retained"
+
+                let single = Scenario(current, [ doneTurn ])
+                let! _ = single.Run(threshold = 1L)
+                Expect.equal single.Events [ answer ] "no earlier cut"
+                Expect.equal single.Requests [ expected ] "unmodified tool turn"
+
+                let reopened = Scenario(old @ current @ [ s.Events.Head ], [ doneTurn ])
+                let! _ = reopened.Run(threshold = 1L)
+                Expect.equal reopened.Requests s.Requests "a trailing marker still protects the tool turn"
+            }
+            testTask "summary errors stop before inference without changing history" {
+                let s = Scenario(past, [])
+
+                let summarize _ _ _ =
+                    Task.FromResult(Error(InferError.Other "offline"))
+
+                let! outcome = s.Run({ s.Ports with summarize = summarize }, threshold = 1L)
+                Expect.equal outcome (Outcome.Failed "offline") "summary failure"
+                Expect.isEmpty s.Events "no compaction"
+                Expect.isEmpty s.Requests "no inference"
+            }
+            testCaseTask "cancellation on a context limit prevents a lossy drop"
+            <| fun () ->
+                task {
+                    use stop = new CancellationTokenSource()
+                    let s = Scenario(past, [])
+
+                    let infer _ _ _ =
+                        stop.Cancel()
+                        Task.FromResult(limit "overflow")
+
+                    let! outcome = s.Run({ s.Ports with infer = infer }, ct = stop.Token)
+                    Expect.equal outcome Outcome.Cancelled "cancelled provider"
+                    Expect.isEmpty s.Events "no drop"
+                }
+            testTask "summarize just the resolved prefix, commit shrinking summary and record both spends" {
+                let s = Scenario(past, [])
+                let granted = tool "any" Serial (fun _ _ _ -> failtest "unexpected tool")
+                let charge = { usage with output = 30L }
+
+                let summarize ctx specs _ =
+                    Expect.equal specs [ toolSpec granted ] "reuse tool prefix"
+
+                    Expect.equal
+                        ctx
+                        (Context.project "system" (entries [ input "old"; answer ]))
+                        "exclude pending input"
+
+                    Task.FromResult(Ok("saved", Some usage))
+
+                let infer ctx specs _ =
+                    Expect.equal s.Events [ Event.Compaction(2L, "saved", Some usage) ] "persist before inference"
+                    Expect.equal specs [ toolSpec granted ] "same tools"
+
+                    Expect.equal
+                        ctx
+                        (Context.project "system" (entries (past @ s.Events)))
+                        "request matches committed log"
+
+                    Task.FromResult(Ok(doneTurn, Some charge))
+
+                let! outcome =
+                    s.Run(
+                        { s.Ports with
+                            summarize = summarize
+                            infer = infer
+                        },
+                        threshold = 2L,
+                        tools = [ granted ]
+                    )
+
+                Expect.equal outcome (Outcome.Finished "done") "answer"
+                Expect.equal s.Spend [ usage; charge ] "exact spend order"
+                Expect.equal (List.last s.Events) (Event.ModelTurn(doneTurn, Some charge)) "response usage"
+            }
+            testTask "equal and larger projections skip compaction but account for summary usage" {
+                for extra in [ 0L; 1L ] do
+                    let s = Scenario(past, [ doneTurn ])
+
+                    let estimate (ctx: Context) _ =
+                        if ctx.summary.IsSome then 3L + extra else 3L
+
+                    let summarize _ _ _ = Task.FromResult(Ok("long", Some usage))
+
+                    let! _ =
+                        s.Run(
+                            { s.Ports with
+                                summarize = summarize
+                                estimate = estimate
+                            },
+                            threshold = 2L
+                        )
+
+                    Expect.equal s.Events [ answer ] "skip"
+                    Expect.equal s.Spend [ usage ] "charge uncommitted summary"
+                    Expect.equal s.Requests [ Context.project "system" (entries past) ] "original request"
+            }
+            testTask "threshold is strict and existing compaction markers do not create resolved turns" {
+                for log, threshold in
+                    [
+                        past, 3L
+                        [ input "q" ], 0L
+                        [ input "q"; answer; Event.Compaction(2L, "old", None); input "new" ], 0L
+                    ] do
+                    let s = Scenario(log, [ doneTurn ])
+                    let! _ = s.Run(threshold = threshold)
+                    Expect.equal s.Events [ answer ] "no summarize"
+            }
+            testTask "proactive context limit falls back once and drops at most two oldest halves" {
+                let pastTurns =
+                    [
+                        for i in 1..8 do
+                            input (string i)
+                            answer
+                    ]
+
+                let s = Scenario(pastTurns @ [ input "new" ], [ doneTurn ])
+                let mutable attempts = 0
+
+                let summarize _ _ _ =
+                    attempts <- attempts + 1
+                    Task.FromResult(limit "summary overflow")
+
+                let! outcome = s.Run({ s.Ports with summarize = summarize }, threshold = 1L)
+                Expect.equal outcome (Outcome.Finished "done") "fallback"
+                Expect.equal (attempts, s.Requests.Length) (1, 1) "one attempt"
+
+                Expect.equal
+                    s.Requests.Head.messages
+                    (Context.project "system" (entries ((List.skip 12 pastTurns) @ [ input "new" ]))).messages
+                    "keep last quarter and prompt"
+
+                Expect.equal s.Events.Length 2 "one compaction"
+                Expect.isEmpty s.Spend "no reported usage"
+            }
+            testTask "reactive fallback skips a whole tool group and retries once within the same step" {
+                let log =
+                    [
+                        input "old"
+                        model (calls [ read "a"; read "b" ])
+                        reply "a"
+                        reply "b"
+                        input "new"
+                    ]
+
+                let s = Scenario(log, [])
+                let mutable attempts = 0
+
+                let infer (ctx: Context) _ _ =
+                    attempts <- attempts + 1
+
+                    if attempts = 1 then
+                        Task.FromResult(limit "overflow")
+                    else
+                        Expect.equal ctx.messages [ Message.Prompt(User, "new", []) ] "no orphan results"
+                        Expect.isSome ctx.summary "recorded omission"
+                        Expect.equal s.Events [ Event.Compaction(4L, ctx.summary.Value, None) ] "cut"
+                        Task.FromResult(Ok(doneTurn, Some usage))
+
+                let! outcome = s.Run({ s.Ports with infer = infer }, maxSteps = 1)
+                Expect.equal outcome (Outcome.Finished "done") "retry"
+                Expect.equal attempts 2 "exactly once"
+                Expect.equal s.Spend [ usage ] "retry usage"
+            }
+            testTask "a failed retry is terminal even with further available cutpoints" {
+                let s = Scenario([ input "a"; answer; input "b"; answer; input "c" ], [])
+                let mutable attempts = 0
+
+                let infer _ _ _ =
+                    attempts <- attempts + 1
+                    Task.FromResult(limit (string attempts))
+
+                let! outcome = s.Run({ s.Ports with infer = infer })
+                Expect.equal outcome (Outcome.Failed "2") "retry error"
+                Expect.equal s.Events.Length 1 "one fallback"
+            }
+            testTask "cannot advance past the last compaction or discard an unresolved prompt" {
+                for log in
+                    [
+                        [ input "q" ]
+                        [ input "old"; answer; Event.Compaction(2L, "s", None); input "new" ]
+                    ] do
+                    let s = Scenario(log, [])
+                    let infer _ _ _ = Task.FromResult(limit "no room")
+                    let! outcome = s.Run({ s.Ports with infer = infer })
+                    Expect.equal outcome (Outcome.Failed "no room") "no eligible cut"
+                    Expect.isEmpty s.Events "no empty compaction"
+            }
+            testTask "a proactive commit cannot be repeated or rolled back by reactive fallback" {
+                let s = Scenario(past, [])
+                let summarize _ _ _ = Task.FromResult(Ok("s", None))
+                let infer _ _ _ = Task.FromResult(limit "still too big")
+
+                let! outcome =
+                    s.Run(
+                        { s.Ports with
+                            summarize = summarize
+                            infer = infer
+                        },
+                        threshold = 1L
+                    )
+
+                Expect.equal outcome (Outcome.Failed "still too big") "no further progress"
+                Expect.equal s.Events [ Event.Compaction(2L, "s", None) ] "strict advance"
+
+                let reopened = Scenario(past @ s.Events, [ doneTurn ])
+                let! resumed = reopened.Run()
+                Expect.equal resumed (Outcome.Finished "done") "resume after failed inference"
+                Expect.equal reopened.Requests.Head.summary (Some "s") "reuse committed summary"
+                Expect.equal reopened.Requests.Head.messages [ Message.Prompt(User, "now", []) ] "unanswered prompt"
+            }
+        ]
+
+let tests = testList "driver" [ driver; compaction ]

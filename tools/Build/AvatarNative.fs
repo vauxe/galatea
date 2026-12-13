@@ -105,13 +105,13 @@ let build repo =
         run "install_name_tool" [ "-id"; "@rpath/libwgpu_native.dylib"; library ]
         run "codesign" [ "--force"; "--sign"; "-"; library ]
 
-    let build = Path.Combine(dependencies, "wgpu-build", rid)
+    let build = Path.Combine(dependencies, "gpu-build", rid)
 
     run
         "cmake"
         [
             "-S"
-            Path.Combine(repo, "src/Galatea.App/Avatar/Native")
+            Path.Combine(repo, "src/Galatea/Avatar/Native")
             "-B"
             build
             "-DCMAKE_BUILD_TYPE=Release"

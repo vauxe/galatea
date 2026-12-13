@@ -3,10 +3,13 @@
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="CoreValues.fs" />
-    <Compile Include="ContentLimits.fs" />
-    <Compile Include="GroupHandle.fs" />
-    <Compile Include="TextBoundary.fs" />
-    <Compile Include="JsonSchema.fs" />
+    <Compile Include="Domain.fsi" />
+    <Compile Include="Domain.fs" />
+    <Compile Include="History.fsi" />
+    <Compile Include="History.fs" />
+    <Compile Include="Context.fsi" />
+    <Compile Include="Context.fs" />
+    <Compile Include="Loop.fsi" />
+    <Compile Include="Loop.fs" />
   </ItemGroup>
 </Project>

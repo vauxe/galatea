@@ -159,19 +159,6 @@ let kill pid =
     if UnixPty.kill (pid, 9) < 0 && Marshal.GetLastPInvokeError() <> 3 then
         nativeError "kill"
 
-let gone token pids =
-    until token 3. $"Processes survived their owner: {pids}" (fun () ->
-        for pid in pids do
-            waitPid pid 1 |> ignore
-
-        if pids |> List.exists (fun pid -> Directory.Exists $"/proc/{pid}") then
-            None
-        else
-            Some())
-
-let noChildren () =
-    require (waitPid -1 1 = None) "Children remained after host shutdown."
-
 let private cleanup () =
     let rec sweep () =
         match waitPid -1 1 with
@@ -202,7 +189,7 @@ let withDescendants action =
         use _terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, handle)
         use _hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, handle)
 
-        if prctl (36, 1n, 0n, 0n, 0n) <> 0 then
+        if OperatingSystem.IsLinux() && prctl (36, 1n, 0n, 0n, 0n) <> 0 then
             nativeError "PR_SET_CHILD_SUBREAPER"
 
         try
@@ -213,14 +200,17 @@ let withDescendants action =
                     member _.DisposeAsync() =
                         ValueTask(
                             task {
-                                do! cleanup ()
-                                root.Delete true
+                                try
+                                    if OperatingSystem.IsLinux() then
+                                        do! cleanup ()
+                                finally
+                                    root.Delete true
                             }
                         )
                 }
 
             return! action cancel.Token root.FullName
         finally
-            if prctl (36, 0n, 0n, 0n, 0n) <> 0 then
+            if OperatingSystem.IsLinux() && prctl (36, 0n, 0n, 0n, 0n) <> 0 then
                 nativeError "PR_SET_CHILD_SUBREAPER"
     }

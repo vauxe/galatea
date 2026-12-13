@@ -1,0 +1,202 @@
+namespace Galatea.Engine
+
+open System
+open System.Collections.Generic
+open System.IO
+open System.Text
+open System.Text.RegularExpressions
+open Galatea
+
+[<RequireQualifiedAccess>]
+type CatalogKind =
+    | Skill
+    | Agent
+
+type CatalogEntry =
+    {
+        name: string
+        description: string
+        kind: CatalogKind
+        model: string option
+        readOnly: bool
+        worktree: bool
+        body: string
+        fromRepo: bool
+    }
+
+
+module Catalog =
+    let private slug =
+        Regex(@"\A[a-z0-9][a-z0-9_-]{0,63}\z", RegexOptions.NonBacktracking)
+
+    let private invalid reason = raise (InvalidDataException reason)
+
+    let private scan (markdown: string) =
+        let values = Dictionary<string, string>()
+        let text = markdown.Replace("\r\n", "\n", StringComparison.Ordinal)
+        let mutable pos = 0
+
+        if text.StartsWith("---\n", StringComparison.Ordinal) then
+            pos <- 4
+            let mutable reading = true
+
+            while reading do
+                if pos >= text.Length then
+                    invalid "Unterminated frontmatter."
+
+                let lf = text.IndexOf('\n', pos)
+                let finish = if lf < 0 then text.Length else lf
+                let line = text.Substring(pos, finish - pos)
+                pos <- min text.Length (finish + 1)
+
+                if line = "---" then
+                    reading <- false
+                elif line.Trim() <> "" && not (line.StartsWith("#", StringComparison.Ordinal)) then
+                    let colon = line.IndexOf ':'
+
+                    if colon <= 0 || Char.IsWhiteSpace line[0] then
+                        invalid "Expected a flat scalar."
+
+                    let key = line.Substring(0, colon).TrimEnd()
+                    let raw = line.Substring(colon + 1).Trim()
+
+                    if not (List.contains key [ "name"; "description"; "model"; "readonly"; "worktree" ]) then
+                        invalid "Unknown field."
+
+                    let value =
+                        if raw.Length > 0 && (raw[0] = '"' || raw[0] = '\'') then
+                            if raw.Length < 2 || raw[raw.Length - 1] <> raw[0] then
+                                invalid "Unclosed scalar."
+
+                            raw.Substring(1, raw.Length - 2)
+                        else
+                            raw
+
+                    if not (values.TryAdd(key, value)) then
+                        invalid "Duplicate field."
+
+        values, text.Substring pos
+
+    let parseFrontmatter kind fromRepo name markdown =
+        Storage.protect (fun () ->
+            let fields, body = scan markdown
+
+            let get key =
+                match fields.TryGetValue key with
+                | true, v -> Some v
+                | false, _ -> None
+
+            if
+                not (slug.IsMatch(name: string))
+                || (get "name" |> Option.defaultValue name) <> name
+            then
+                invalid "Invalid or mismatched name."
+
+            let model = get "model"
+
+            if fromRepo && model.IsSome then
+                invalid "Repository entries cannot choose a model."
+
+            let restriction key =
+                match get key with
+                | Some "true" -> true
+                | Some "false" when not fromRepo -> false
+                | None -> false
+                | Some _ -> invalid $"Invalid restriction '{key}'."
+
+            let description = get "description" |> Option.defaultValue ""
+
+            if description.Length > 512 || String.exists Char.IsControl description then
+                invalid "Invalid description."
+
+            {
+                name = name
+                description = description
+                kind = kind
+                model = model
+                readOnly = restriction "readonly"
+                worktree = restriction "worktree"
+                body = body
+                fromRepo = fromRepo
+            })
+
+    let private read root rel kind fromRepo name =
+        Workspace.openNoFollowUnderRoot root rel
+        |> Result.bind (fun file ->
+            use handle = file
+
+            Storage.protect (fun () ->
+                if UnixFileStatus.handleType handle <> 0x8000 then
+                    invalid "Expected a Markdown file."
+
+                use stream = new FileStream(handle, FileAccess.Read)
+                let limit = if fromRepo then 32768 else 262144
+                let text = UTF8Encoding(false, true).GetString(Storage.readBounded stream limit)
+
+                if text.Contains '\000' then
+                    invalid "Binary catalog entry."
+
+                text.TrimStart '\uFEFF'))
+        |> Result.bind (parseFrontmatter kind fromRepo name)
+        |> Result.toOption
+
+    let private sorted entries =
+        entries |> List.sortBy (fun e -> e.kind, e.name)
+
+    let load home workspace =
+        let entries = ResizeArray<CatalogEntry>()
+        let userNames = HashSet<string>()
+        let mutable userOverflow = false
+
+        let collect root fromRepo =
+            // Never use a readdir prefix. Limit repository candidates only after sorting and filtering.
+            let scanLimit = if fromRepo then 1024 else 256
+            let mutable remaining = if fromRepo then 32 else 256
+
+            for kind, dir in [ CatalogKind.Skill, "skills"; CatalogKind.Agent, "agents" ] do
+                let folder = if fromRepo then ".galatea/" + dir else dir
+
+                match Workspace.listDir root folder scanLimit with
+                | Error _ -> ()
+                | Ok listing when listing.truncated ->
+                    if not fromRepo then
+                        userOverflow <- true
+                | Ok listing ->
+                    for item in listing.entries do
+                        let candidate =
+                            match kind with
+                            | CatalogKind.Skill when item.EndsWith("/", StringComparison.Ordinal) ->
+                                Some(item.TrimEnd('/'), item + "SKILL.md")
+                            | CatalogKind.Agent when item.EndsWith(".md", StringComparison.Ordinal) ->
+                                Some(Path.GetFileNameWithoutExtension item, item)
+                            | CatalogKind.Agent
+                            | CatalogKind.Skill -> None
+
+                        match candidate with
+                        | Some(name, file) when slug.IsMatch name && not (fromRepo && userNames.Contains name) ->
+                            // Reserve user names even when the corresponding document is malformed.
+                            if not fromRepo then
+                                userNames.Add name |> ignore
+
+                            if remaining > 0 then
+                                remaining <- remaining - 1
+                                read root (folder + "/" + file) kind fromRepo name |> Option.iter entries.Add
+                        | _ -> ()
+
+        collect home false
+
+        if not userOverflow then
+            workspace |> Option.iter (fun root -> collect root true)
+
+        sorted (List.ofSeq entries)
+
+    let renderCatalogIndex entries =
+        sorted entries
+        |> List.map (fun entry ->
+            let kind =
+                match entry.kind with
+                | CatalogKind.Skill -> "skill"
+                | CatalogKind.Agent -> "agent"
+
+            $"- {kind} ``{entry.name}`` — {entry.description}")
+        |> String.concat "\n"

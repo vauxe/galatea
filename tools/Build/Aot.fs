@@ -178,7 +178,7 @@ let internal publishWith (destination: string) publish inspect =
         for path in Directory.GetFileSystemEntries delivery do
             let name = Path.GetFileName path
 
-            if name = "Galatea.App.dbg" || name = "Galatea.App.dSYM" then
+            if name = "galatea.dbg" || name = "galatea.dSYM" then
                 Directory.CreateDirectory symbols |> ignore
                 let target = Path.Combine(symbols, name)
 
@@ -230,7 +230,7 @@ let publish repo =
                 "dotnet"
                 [
                     "publish"
-                    "src/Galatea.App/Galatea.App.fsproj"
+                    "src/Galatea/Galatea.fsproj"
                     "-c"
                     "Release"
                     "-r"
@@ -243,13 +243,10 @@ let publish repo =
         (fun delivery -> (inspect CancellationToken.None repo delivery).GetAwaiter().GetResult())
 
 let smoke repo =
-    if not (OperatingSystem.IsLinux()) then
-        invalidOp "The packaged PTY, process lifetime and llvmpipe checks require Linux."
-
     let directory = output repo
 
     AotProcess.withDescendants (fun token root ->
         task {
             do! inspect token repo directory
-            do! AotSmoke.run token repo (Path.Combine(directory, executableName)) root
+            do! AotSmoke.run token (Path.Combine(directory, executableName)) root
         })

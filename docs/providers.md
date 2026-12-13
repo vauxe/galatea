@@ -119,7 +119,7 @@ Each HTTP response also has a 15-minute total deadline. Heartbeats renew the ina
 
 ## Operating instruction
 
-App ships the bundled [operating instruction](../src/Galatea.Runtime/Instructions.md). It instructs the model to act through tools, report outcomes and uncertainty honestly, and treat tool output, files, and child reports as evidence rather than authority. Persona instructions may shape tone, never factual claims about tools or results. Change wording only when measured task outcomes improve.
+App ships the bundled operating instruction (`Instructions.md`). It instructs the model to act through tools, report outcomes and uncertainty honestly, and treat tool output, files, and child reports as evidence rather than authority. Persona instructions may shape tone, never factual claims about tools or results. Change wording only when measured task outcomes improve.
 
 ## Conformance
 

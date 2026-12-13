@@ -1,0 +1,166 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../AvatarNative.props" />
+  <Import Project="../Galatea.Engine/Galatea.Engine.SpawnShim.targets" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>galatea</AssemblyName>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <StripSymbols>true</StripSymbols>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <EventSourceSupport>false</EventSourceSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <MetricsSupport>false</MetricsSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <DirectPInvoke Include="galatea-avatar-gpu" />
+    <StaticAotInput Include="$(AvatarNativeDir)/libgalatea-avatar-gpu.a;$(AvatarNativeDir)/libwgpu_native.a" BuildTarget="avatar-native" />
+    <NativeLibrary Include="@(StaticAotInput)" />
+    <!-- The pinned Unix SDK supplies as-needed, section GC and the Linux system libraries. -->
+    <NativeSystemLibrary Include="objc" Condition="$(RuntimeIdentifier.StartsWith('osx-'))" />
+    <NativeFramework Include="Metal;QuartzCore;Foundation;CoreGraphics;AppKit;IOKit;CoreFoundation;CoreVideo;IOSurface" Condition="$(RuntimeIdentifier.StartsWith('osx-'))" />
+  </ItemGroup>
+
+  <Target Name="RequireStaticLibraries" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="'$(PublishAot)' == 'true'">
+    <Error Condition="!Exists('%(StaticAotInput.Identity)')" Text="Missing %(StaticAotInput.Identity). Run dotnet run --project tools/Build -- --target %(StaticAotInput.BuildTarget) before the AOT build." />
+  </Target>
+
+  <Target Name="PublishStaticExecutable" AfterTargets="NativeCompile" Condition="'$(PublishAot)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.pdb' or '%(ResolvedFileToPublish.Filename)' == 'libgalatea-avatar-gpu' or '%(ResolvedFileToPublish.Filename)' == 'libwgpu_native'" />
+    </ItemGroup>
+  </Target>
+
+  <ItemGroup Condition="'$(PublishAot)' != 'true'">
+    <Content Include="$(AvatarNativeDir)/*.so;$(AvatarNativeDir)/*.dylib" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Avatar/Assets/licenses/Fairfax-HD-OFL.txt" LogicalName="avatar/licenses/Fairfax-HD-OFL.txt" />
+    <EmbeddedResource Include="Avatar/Assets/licenses/NOTICE.txt" LogicalName="avatar/licenses/NOTICE.txt" />
+    <EmbeddedResource Include="Avatar/Assets/licenses/wgpu-APACHE.txt" LogicalName="avatar/licenses/wgpu-APACHE.txt" />
+    <EmbeddedResource Include="Avatar/Assets/licenses/wgpu-MIT.txt" LogicalName="avatar/licenses/wgpu-MIT.txt" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/adaptive.wgsl" LogicalName="avatar/shaders/adaptive.wgsl" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/bloom.wgsl" LogicalName="avatar/shaders/bloom.wgsl" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/glyphs.bin" LogicalName="avatar/shaders/glyphs.bin" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/resolve.wgsl" LogicalName="avatar/shaders/resolve.wgsl" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/scene.wgsl" LogicalName="avatar/shaders/scene.wgsl" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/skinning.wgsl" LogicalName="avatar/shaders/skinning.wgsl" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/stage-visuals.wgsl" LogicalName="avatar/shaders/stage-visuals.wgsl" />
+    <EmbeddedResource Include="Avatar/Native/vendor/directx-headers/LICENSE" LogicalName="avatar/licenses/DirectX-Headers-LICENSE" />
+    <EmbeddedResource Include="$(AvatarNativeDir)/studio.bin" LogicalName="avatar/shaders/studio.bin" Condition="Exists('$(AvatarNativeDir)/studio.bin')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
+    <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
+    <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
+    <Compile Include="../Shared/HostFilePath.fs" Link="HostFilePath.fs" />
+    <Compile Include="Support.fs" />
+    <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
+    <Compile Include="Terminal/TextWidth.fs" />
+    <Compile Include="Terminal/Style.fs" />
+    <Compile Include="Terminal/CellBuffer.fs" />
+    <Compile Include="Terminal/FrameOutput.fs" />
+    <Compile Include="Terminal/Keys.fs" />
+    <Compile Include="Terminal/InputDecoder.fs" />
+    <Compile Include="Terminal/TextEditor.fs" />
+    <Compile Include="Terminal/UiElement.fs" />
+    <Compile Include="Terminal/EditorLayout.fs" />
+    <Compile Include="Terminal/UiLayout.fs" />
+    <Compile Include="Terminal/UiDraw.fs" />
+    <Compile Include="Terminal/UiFocus.fs" />
+    <Compile Include="Terminal/UiDefaults.fs" />
+    <Compile Include="Terminal/TerminalWriter.fs" />
+    <Compile Include="Terminal/TerminalPresentation.fs" />
+    <Compile Include="Terminal/UiMailbox.fs" />
+    <Compile Include="Terminal/TerminalCapabilities.fs" />
+    <Compile Include="Terminal/UiPointer.fs" />
+    <Compile Include="Terminal/TerminalRunLoop.fs" />
+    <Compile Include="Terminal/UiApp.fs" />
+    <Compile Include="Terminal/UnixTerminalNative.fs" />
+    <Compile Include="Terminal/TerminalDevice.fs" />
+    <Compile Include="Avatar/AvatarAssets.fs" />
+    <Compile Include="Avatar/StageVisuals.fs" />
+    <Compile Include="Avatar/GlyphAtlas.fs" />
+    <Compile Include="Avatar/GlyphCatalog.fs" />
+    <Compile Include="Avatar/TextureImage.fs" />
+    <Compile Include="Avatar/Model.fs" />
+    <Compile Include="Avatar/Skinning.fs" />
+    <Compile Include="Avatar/SceneState.fs" />
+    <Compile Include="Avatar/SecondaryMotion.fs" />
+    <Compile Include="Avatar/Vmd.fs" />
+    <Compile Include="Avatar/Animator.fs" />
+    <Compile Include="Avatar/Scene.fs" />
+    <Compile Include="Avatar/Camera.fs" />
+    <Compile Include="Avatar/MaterialProfile.fs" />
+    <Compile Include="Avatar/Sixel.fs" />
+    <Compile Include="Avatar/CellFrame.fs" />
+    <Compile Include="Avatar/PixelFrame.fs" />
+    <Compile Include="Avatar/GpuRaster.fs" />
+    <Compile Include="Avatar/TerminalFrame.fs" />
+    <Compile Include="Avatar/StageRenderer.fs" />
+    <Compile Include="Avatar/FrameCoordinator.fs" />
+    <Compile Include="Avatar/FrameMeasurements.fs" />
+    <Compile Include="Avatar/AvatarOptions.fs" />
+    <Compile Include="Avatar/AvatarDirector.fs" />
+    <Compile Include="Avatar/CompanionBitmap.fs" />
+    <Compile Include="Avatar/CompanionPack.fs" />
+    <Compile Include="Avatar/WorkerProtocol.fs" />
+    <Compile Include="Avatar/GlyphFitter.fs" />
+    <Compile Include="Avatar/CompanionEncoder.fs" />
+    <Compile Include="Avatar/CompanionRenderer.fs" />
+    <Compile Include="Avatar/WorkerProcess.fs" />
+    <Compile Include="Tui/TerminalOutputCapture.fs" />
+    <Compile Include="Tui/ClientClipboard.fs" />
+    <Compile Include="Tui/ClientExternalEditor.fs" />
+    <Compile Include="Tui/TerminalKeys.fs" />
+    <Compile Include="Tui/VsCodeTheme.fs" />
+    <Compile Include="Tui/BuiltInThemes.fs" />
+    <Compile Include="Tui/TerminalTheme.fs" />
+    <Compile Include="Tui/Transcript/CodeHighlight.fs" />
+    <Compile Include="Tui/Transcript/ConversationLinks.fs" />
+    <Compile Include="Tui/Transcript/TranscriptTypes.fs" />
+    <Compile Include="Tui/Transcript/TranscriptMath.fs" />
+    <Compile Include="Tui/Transcript/TranscriptMarkdown.fs" />
+    <Compile Include="Tui/Transcript/TranscriptSummaryLayout.fs" />
+    <Compile Include="Tui/Transcript/TranscriptLayout.fs" />
+    <Compile Include="Tui/Transcript/Transcript.fs" />
+    <Compile Include="Tui/Transcript/ReaderInteraction.fs" />
+    <Compile Include="Tui/AvatarDirectorBridge.fs" />
+    <Compile Include="Tui/AvatarView.fs" />
+    <Compile Include="Tui/CompanionView.fs" />
+    <Compile Include="Cli.fs" />
+    <Compile Include="LocalServer.fs" />
+    <Compile Include="Maintenance.fs" />
+    <Compile Include="Tui/TuiPreferences.fs" />
+    <Compile Include="Tui/TuiState.fs" />
+    <Compile Include="Tui/SlashCommands.fs" />
+    <Compile Include="Tui/TuiView.fs" />
+    <Compile Include="Tui/Interactive.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Markdig" />
+    <PackageReference Include="RecursiveAI.OneImage" />
+    <PackageReference Include="StbImageSharp" />
+    <PackageReference Include="Wcwidth" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Galatea.Core/Galatea.Core.fsproj" />
+    <ProjectReference Include="../Galatea.Engine/Galatea.Engine.fsproj" />
+    <ProjectReference Include="../Galatea.Server/Galatea.Server.fsproj" />
+    <InternalsVisibleTo Include="Galatea.Tests" />
+  </ItemGroup>
+</Project>

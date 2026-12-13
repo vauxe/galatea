@@ -1,6 +1,8 @@
-// Build avatar-native and the Debug App before running this opt-in hardware tool.
-#r "Galatea.Protocol.dll"
-#r "Galatea.Client.dll"
+// Build avatar-native and the Debug executable before running this opt-in hardware tool.
+#r "Galatea.Core.dll"
+#r "Galatea.Engine.dll"
+#r "Galatea.Server.dll"
+#r "galatea.dll"
 #r "StbImageSharp.dll"
 #r "Wcwidth.dll"
 
@@ -10,7 +12,6 @@ open System.Numerics
 open System.IO.Compression
 open System.Text
 open System.Text.Json
-open Galatea.App.Common
 open System.Diagnostics
 open System.Security.Cryptography
 open System.Runtime.InteropServices
@@ -102,7 +103,16 @@ let hashFile path =
 let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
 let writeJson name emit =
-    File.WriteAllText(Path.Combine(output, name), JsonCodec.writeString JsonCodec.indented emit)
+    use stream = File.Create(Path.Combine(output, name))
+    use writer = new Utf8JsonWriter(stream, JsonWriterOptions(Indented = true))
+    emit writer
+
+let jsonElement emit =
+    use stream = new MemoryStream()
+    use writer = new Utf8JsonWriter(stream)
+    emit writer
+    writer.Flush()
+    JsonElement.Parse(stream.ToArray().AsSpan())
 
 // Minimal RGB PNG writer using the platform's zlib implementation.
 let png path width height (rgb: byte array) =
@@ -165,13 +175,13 @@ let binaryDirectory =
         |> includePaths
         |> Seq.collect (fun paths -> paths.Split(';', StringSplitOptions.RemoveEmptyEntries))
         |> Seq.map (Path.GetFullPath >> Path.TrimEndingDirectorySeparator)
-        |> Seq.filter (fun path -> File.Exists(Path.Combine(path, "Galatea.Client.dll")))
+        |> Seq.filter (fun path -> File.Exists(Path.Combine(path, "galatea.dll")))
         |> Seq.distinct
         |> Seq.toList
 
     match paths with
     | [ path ] -> path
-    | _ -> failwith "Pass one Galatea.Client output directory to FSI with -I or --lib."
+    | _ -> failwith "Pass one Galatea output directory to FSI with -I or --lib."
 
 let model = Model.load modelPath
 
@@ -236,9 +246,7 @@ let reconstruct coverage fg bg =
 let width, height = columns * 8, rows * 16
 
 let sources =
-    [ "src/Galatea.Client/Avatar"; "src/Galatea.App/Avatar" ]
-    |> Seq.collect (fun path ->
-        Directory.EnumerateFiles(Path.Combine(repository, path), "*", SearchOption.AllDirectories))
+    Directory.EnumerateFiles(Path.Combine(repository, "src/Galatea/Avatar"), "*", SearchOption.AllDirectories)
     |> Seq.filter (fun p ->
         [ ".fs"; ".c"; ".cpp"; ".h"; ".wgsl"; ".bin" ]
         |> List.contains (Path.GetExtension p))
@@ -252,8 +260,10 @@ let binaryFiles =
     [|
         for name in
             [
-                "Galatea.Client.dll"
-                "Galatea.Protocol.dll"
+                "galatea.dll"
+                "Galatea.Core.dll"
+                "Galatea.Engine.dll"
+                "Galatea.Server.dll"
                 "libgalatea-avatar-gpu" + extension
                 "libwgpu_native" + extension
             ] do
@@ -398,7 +408,7 @@ let capture name (state: SceneState) =
         w.WriteEndArray())
 
     reports.Add(
-        JsonCodec.writeElement (fun w ->
+        jsonElement (fun w ->
             w.WriteStartObject()
             w.WriteString("name", name)
             w.WriteNumber("time", state.Time)

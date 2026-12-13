@@ -1,6 +1,6 @@
 # Client protocol
 
-Galatea uses protocol version 9 between the shared host and its clients, sharing pure domain wire value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`) from `Galatea.Core`. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 9 between the shared host and its clients, sharing pure domain wire value types (`PermissionMode`, `EscalationPolicy`, `WorkspaceAccess`, `ExtraDir`) from `Galatea.Core`. The codecs in `FrameCodec.fs` and `ProtocolCodecs.fs` define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 

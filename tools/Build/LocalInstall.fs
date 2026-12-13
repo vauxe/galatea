@@ -69,8 +69,8 @@ let install root bin publish =
     try
         publish staging
 
-        if not (File.Exists(Path.Combine(staging, "Galatea.App"))) then
-            invalidOp "Publish did not produce the Galatea.App executable."
+        if not (File.Exists(Path.Combine(staging, "galatea"))) then
+            invalidOp "Publish did not produce the galatea executable."
 
         let rec syncTree directory =
             for path in Directory.EnumerateFiles directory do
@@ -99,7 +99,7 @@ let install root bin publish =
         try
             Galatea.UnixFileStatus.syncDirectory root
 
-            File.CreateSymbolicLink(temporaryLink, Path.Combine(version, "Galatea.App"))
+            File.CreateSymbolicLink(temporaryLink, Path.Combine(version, "galatea"))
             |> ignore
 
             File.Move(temporaryLink, command, true)
@@ -129,7 +129,7 @@ let run repo =
                 "dotnet"
                 [
                     "publish"
-                    "src/Galatea.App/Galatea.App.fsproj"
+                    "src/Galatea/Galatea.fsproj"
                     "--configuration"
                     "Release"
                     "--no-restore"

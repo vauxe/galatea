@@ -239,34 +239,27 @@ let private filtered repo suite label arguments environment timeout verify =
         reraise ()
 
 let private filteredTerminal repo label filter environment timeout =
-    filtered repo "Galatea.Terminal.Tests" label [ "--filter"; filter ] environment timeout (fun _ _ -> ())
+    filtered repo "Galatea.Tests" label [ "--filter"; filter ] environment timeout (fun _ _ -> ())
 
 let avatarAbi repo =
     let name =
-        "Galatea.App.avatar.unit.native bridge rejects malformed asset tables before adapter selection"
+        "galatea.unit.terminal.native bridge rejects malformed asset tables before adapter selection"
 
-    filtered
-        repo
-        "Galatea.App.Tests"
-        "avatar-abi"
-        [ "--run"; name ]
-        []
-        (TimeSpan.FromSeconds 60.)
-        (fun executed skipped ->
-            if executed <> 1 || skipped <> 0 then
-                failwithf
-                    "Expected the native asset-table ABI case to execute once, got %d executed and %d skipped."
-                    executed
-                    skipped)
+    filtered repo "Galatea.Tests" "avatar-abi" [ "--run"; name ] [] (TimeSpan.FromSeconds 60.) (fun executed skipped ->
+        if executed <> 1 || skipped <> 0 then
+            failwithf
+                "Expected the native asset-table ABI case to execute once, got %d executed and %d skipped."
+                executed
+                skipped)
 
 let terminalDevice repo =
-    filteredTerminal repo "device" "Galatea.Terminal.terminal device" [] (TimeSpan.FromSeconds 60.)
+    filteredTerminal repo "device" "galatea.terminal.terminal device" [] (TimeSpan.FromSeconds 60.)
 
 let terminalLifecycle repo =
     filteredTerminal
         repo
         "single-worker"
-        "Galatea.Terminal.ui app.integration.lifecycle"
+        "galatea.terminal.ui app.integration.lifecycle"
         [
             "DOTNET_PROCESSOR_COUNT", "1"
             "DOTNET_ThreadPool_ForceMinWorkerThreads", "1"

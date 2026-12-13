@@ -29,11 +29,11 @@ let private testProjects = lazy (TestSuites.discover repo (projects "tests/"))
 let private tests kinds =
     TestSuites.run repo testProjects.Value kinds
 
-let private restore freshAudit =
+let private restore (project: string) freshAudit =
     dotnet
         [
             "restore"
-            solution
+            project
             "--locked-mode"
             if freshAudit then
                 "--force"
@@ -60,7 +60,7 @@ let private targets =
             Name = "restore"
             Description = "Locked NuGet restore for the solution"
             Dependencies = []
-            Action = fun () -> restore false
+            Action = fun () -> restore solution false
         }
         {
             Name = "tools"
@@ -90,7 +90,8 @@ let private targets =
             Name = "audit"
             Description = "Check solution and build project packages for vulnerabilities"
             Dependencies = [ "restore" ]
-            Action = ignore
+            // The v2 solution no longer references the build runner via a test project.
+            Action = fun () -> restore "tools/Build/Build.fsproj" true
         }
         {
             Name = "lint"
@@ -117,22 +118,6 @@ let private targets =
             Action = fun () -> AvatarGlyphs.export repo
         }
         {
-            Name = "protocol-codecs"
-            Description = "Regenerate the client wire codecs and check their formatting"
-            Dependencies = [ "tools" ]
-            Action =
-                fun () ->
-                    let path = "src/Galatea.Protocol/Protocol/ProtocolCodecs.fs"
-                    File.WriteAllText(Path.Combine(repo, path), Galatea.Build.ProtocolCodecsGen.render ())
-                    dotnet [ "fantomas"; "check"; path ]
-        }
-        {
-            Name = "sqlite-native"
-            Description = "Build the host static SQLite library"
-            Dependencies = []
-            Action = fun () -> SqliteNative.build repo
-        }
-        {
             Name = "avatar-native"
             Description = "Build the native wgpu avatar renderer"
             Dependencies = []
@@ -147,12 +132,12 @@ let private targets =
         {
             Name = "publish-aot"
             Description = "Publish and inspect the host RID single executable"
-            Dependencies = [ "avatar-native"; "sqlite-native" ]
+            Dependencies = [ "avatar-native" ]
             Action = fun () -> Aot.publish repo
         }
         {
             Name = "aot-smoke"
-            Description = "Exercise the existing Linux NativeAOT executable in a clean directory"
+            Description = "Exercise the published NativeAOT CLI and daemon with a local provider"
             Dependencies = []
             Action = fun () -> (Aot.smoke repo).GetAwaiter().GetResult()
         }
@@ -239,7 +224,7 @@ let private execute names =
         let timer = Stopwatch.StartNew()
 
         if target.Name = "restore" && scheduled.Contains "audit" then
-            restore true
+            restore solution true
         else
             target.Action()
 

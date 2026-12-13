@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <Import Project="../../src/Galatea.Engine/Galatea.Engine.SpawnShim.targets" />
+  <ItemGroup>
+    <ProjectReference Include="../../src/Galatea.Core/Galatea.Core.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Engine/Galatea.Engine.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Server/Galatea.Server.fsproj" />
+    <ProjectReference Include="../../src/Galatea/Galatea.fsproj" />
+    <PackageReference Include="Expecto" />
+    <PackageReference Include="FsCheck" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
+    <Compile Include="../LoopbackHttp.fs" Link="LoopbackHttp.fs" />
+    <Compile Include="../MonitorLockGate.fs" Link="MonitorLockGate.fs" />
+    <Compile Include="../StringComparisonGate.fs" Link="StringComparisonGate.fs" />
+    <Compile Include="../NativeImportGate.fs" Link="NativeImportGate.fs" />
+    <Compile Include="Fixtures.fs" />
+    <Compile Include="HistoryTests.fs" />
+    <Compile Include="LoopTests.fs" />
+    <Compile Include="ToolTests.fs" />
+    <Compile Include="EngineFixture.fs" />
+    <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
+    <Compile Include="ConfigTests.fs" />
+    <Compile Include="JournalTests.fs" />
+    <Compile Include="WorkspaceTests.fs" />
+    <Compile Include="MemoryTests.fs" />
+    <Compile Include="CatalogTests.fs" />
+    <Compile Include="ProcessTests.fs" />
+    <Compile Include="HookTests.fs" />
+    <Compile Include="WebTests.fs" />
+    <Compile Include="ProviderFixture.fs" />
+    <Compile Include="ChatGptAuthTests.fs" />
+    <Compile Include="ProviderTests.fs" />
+    <Compile Include="SafetyReviewTests.fs" />
+    <Compile Include="McpTests.fs" />
+    <Compile Include="AgentsTests.fs" />
+    <Compile Include="EngineTests.fs" />
+    <Compile Include="ServerTests.fs" />
+    <Compile Include="SchedulerTests.fs" />
+    <Content Include="Golden/companion/*" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../TerminalSupport/UnixPty.fs" Link="UnixPty.fs" />
+    <Compile Include="../TerminalSupport/VirtualTerminal.fs" Link="VirtualTerminal.fs" />
+    <Compile Include="../TerminalSupport/TestTerminalDevice.fs" Link="TestTerminalDevice.fs" />
+    <Compile Include="TerminalDeviceTests.fs" />
+    <Compile Include="TerminalLifecycleTests.fs" />
+    <Compile Include="TerminalTests.fs" />
+    <Compile Include="CliTests.fs" />
+    <Compile Include="TuiTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

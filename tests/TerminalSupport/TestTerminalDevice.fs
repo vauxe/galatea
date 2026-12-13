@@ -24,7 +24,7 @@ type TestTerminalDevice
         ?afterWrite: string -> CancellationToken -> unit
     ) =
     let screen = VirtualTerminal(width, height)
-    let gate = obj ()
+    let gate = Lock()
     let input = Channel.CreateUnbounded<byte array>()
     let resized = Event<unit>()
     let log = System.Text.StringBuilder()
@@ -99,12 +99,12 @@ type TestTerminalDevice
     member _.PushBytes(bytes: byte array) = input.Writer.TryWrite bytes |> ignore
 
     member _.SetColors(background: byte * byte * byte, foreground: byte * byte * byte) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             reportedBackground <- Some background
             reportedForeground <- Some foreground)
 
     member _.Resize(columns: int, rows: int) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             lastWriteRepainted <- false
             needsRepaint <- true
             size <- struct (columns, rows)
@@ -116,10 +116,11 @@ type TestTerminalDevice
     member _.Close() = input.Writer.TryComplete() |> ignore
 
     /// Read the screen under the device lock.
-    member _.Read(reader: VirtualTerminal -> 'T) = lock gate (fun () -> reader screen)
+    member _.Read(reader: VirtualTerminal -> 'T) =
+        Galatea.Sync.withLock gate (fun () -> reader screen)
 
     member _.ReadFrame(timing: UiFrameTiming, bounds: Rect, read: VirtualTerminal -> 'T) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             // A resize can discard cells while an earlier diff is in flight. Wait for a full repaint.
             if
                 screen.Width = bounds.Width
@@ -140,7 +141,7 @@ type TestTerminalDevice
         this.Read(fun screen -> screen[column, row])
 
     /// Every byte of output written so far.
-    member _.Output = lock gate (fun () -> log.ToString())
+    member _.Output = Galatea.Sync.withLock gate (fun () -> log.ToString())
 
     /// How many times the terminal was put in raw mode.
     member _.Starts = started
@@ -154,7 +155,7 @@ type TestTerminalDevice
         member this.Variable name = this.Environment.TryFind name
 
     interface ITerminalDevice with
-        member _.Size = lock gate (fun () -> size)
+        member _.Size = Galatea.Sync.withLock gate (fun () -> size)
 
         member _.Start() =
             Interlocked.Increment(&started) |> ignore
@@ -181,7 +182,7 @@ type TestTerminalDevice
             cancellation.ThrowIfCancellationRequested()
             beforeWrite |> Option.iter (fun callback -> callback text cancellation)
 
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 log.Append text |> ignore
                 lastWriteRepainted <- text.Contains("\u001b[0m\u001b[2J", StringComparison.Ordinal)
                 screen.Apply text

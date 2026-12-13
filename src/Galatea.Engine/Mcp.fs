@@ -1,0 +1,492 @@
+namespace Galatea.Engine
+
+open System
+open System.Threading
+open System.Threading.Tasks
+open Galatea.Core
+
+type McpToolInfo =
+    {
+        serverName: string
+        toolName: string
+        qualifiedName: string
+        description: string
+        inputSchema: string
+        readOnly: bool
+    }
+
+open System.Collections.Generic
+open System.IO
+open System.Net.Http
+open System.Runtime.ExceptionServices
+open System.Text
+open System.Text.Json
+open Galatea
+open Galatea.Engine.JsonPrimitives
+open ModelContextProtocol.Client
+open ModelContextProtocol.Protocol
+
+module private Mcp =
+    let limit = 4 * 1024 * 1024
+    let timeout = TimeSpan.FromSeconds 15.
+    let refuse reason = raise (InvalidDataException reason)
+
+    // Enforce the bound before the SDK can buffer an unterminated line or a chunked response.
+    type BoundedStream(source: Stream, perLine: bool, release: unit -> unit) =
+        inherit Stream()
+        let mutable used = 0
+
+        let count (bytes: ReadOnlySpan<byte>) =
+            for value in bytes do
+                used <- if perLine && value = 10uy then 0 else used + 1
+
+                if used > limit then
+                    refuse "MCP message too large."
+
+            bytes.Length
+
+        override _.CanRead = true
+        override _.CanSeek = false
+        override _.CanWrite = false
+        override _.Length = raise (NotSupportedException())
+
+        override _.Position
+            with get () = raise (NotSupportedException())
+            and set _ = raise (NotSupportedException())
+
+        override _.SetLength _ = raise (NotSupportedException())
+        override _.Flush() = ()
+        override _.Write(_, _, _) = raise (NotSupportedException())
+        override _.Seek(_, _) = raise (NotSupportedException())
+
+        override _.Read(buffer, offset, length) =
+            count (ReadOnlySpan(buffer, offset, source.Read(buffer, offset, length)))
+
+        override _.ReadAsync(buffer: Memory<byte>, ct) =
+            ValueTask<int>(
+                task {
+                    let! n = source.ReadAsync(buffer, ct)
+                    return count (Span<byte>.op_Implicit(buffer.Span.Slice(0, n)))
+                }
+            )
+
+        override this.ReadAsync(buffer, offset, length, ct) =
+            this.ReadAsync(buffer.AsMemory(offset, length), ct).AsTask()
+
+        override this.Dispose(disposing) =
+            if disposing then
+                release ()
+
+            base.Dispose disposing
+
+    type Handler(endpoint: Uri, headers: (string * string) list) =
+        inherit
+            DelegatingHandler(new SocketsHttpHandler(AllowAutoRedirect = false, UseCookies = false, UseProxy = false))
+
+        member private _.Send(request, ct) = base.SendAsync(request, ct)
+
+        override this.SendAsync(request, ct) =
+            task {
+                if request.RequestUri <> endpoint then
+                    refuse "Unexpected MCP endpoint."
+
+                for name, value in headers do
+                    request.Headers.Add(name, value)
+
+                let! response = this.Send(request, ct)
+
+                try
+                    let body = response.Content
+
+                    if body.Headers.ContentLength.GetValueOrDefault() > int64 limit then
+                        refuse "MCP response too large."
+
+                    let! stream = body.ReadAsStreamAsync ct
+                    let content = new StreamContent(new BoundedStream(stream, false, body.Dispose))
+
+                    for header in body.Headers do
+                        content.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
+
+                    response.Content <- content
+                    return response
+                with ex ->
+                    response.Dispose()
+                    ExceptionDispatchInfo.Throw ex
+                    return raise ex
+            }
+
+    let http home name url bearer headers =
+        let uri = Uri(url, UriKind.Absolute)
+
+        if
+            (uri.Scheme <> "https" && (uri.Scheme <> "http" || not uri.IsLoopback))
+            || uri.UserInfo <> ""
+            || uri.Fragment <> ""
+        then
+            refuse "Expected HTTPS or loopback HTTP."
+
+        let credential minChar source =
+            let raw = ProviderCommon.readCredential home source
+
+            let value =
+                match source with
+                | CredentialSource.KeyFile _ -> raw.TrimEnd('\r', '\n').Trim(' ')
+                | CredentialSource.Environment _ -> raw.Trim(' ')
+
+            if
+                value.Length = 0
+                || value.Length > 16384
+                || not (String.forall (fun c -> c >= minChar && c <= '~') value)
+            then
+                refuse "Invalid MCP credential."
+
+            value
+
+        let reserved =
+            """host authorization cookie connection transfer-encoding proxy-authorization upgrade te trailer
+               content-type content-length content-encoding accept mcp-session-id mcp-protocol-version"""
+                .Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+
+        let names = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        let values =
+            [
+                match bearer with
+                | Some source -> "Authorization", "Bearer " + credential '!' source
+                | None -> ()
+                for key, source in headers do
+                    if
+                        not (names.Add key)
+                        || names.Count > 32
+                        || key.Length = 0
+                        || key.Length > 128
+                        || not (String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '-' || c = '_') key)
+                        || Array.contains (key.ToLowerInvariant()) reserved
+                    then
+                        refuse "Invalid MCP header."
+
+                    key, credential ' ' source
+            ]
+
+        let settings =
+            HttpClientTransportOptions(
+                Name = name,
+                Endpoint = uri,
+                TransportMode = HttpTransportMode.StreamableHttp,
+                EnableStandaloneGetStream = false,
+                ConnectionTimeout = timeout
+            )
+
+        let http = new HttpClient(new Handler(uri, values), Timeout = timeout)
+        let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
+        transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask())
+
+    let stdio command args ct =
+        task {
+            let! launch = Process.spawnSeparate command args limit ct
+            let stdin, stdout, close = launch |> Result.defaultWith refuse
+            let bounded = new BoundedStream(stdout, true, stdout.Dispose)
+            return StreamClientTransport(stdin, bounded) :> IClientTransport, close
+        }
+
+    let discover (server: McpServerConfig) (client: McpClient) ct =
+        task {
+            let tools = ResizeArray<McpToolInfo>()
+            let cursors, names = HashSet<string>(), HashSet<string>()
+            let mutable cursor = null
+            let mutable more = not (isNull client.ServerCapabilities.Tools)
+            let mutable size = 0
+
+            while more do
+                let! page =
+                    client.ListToolsAsync(ListToolsRequestParams(Cursor = cursor), cancellationToken = ct)
+
+                for tool in page.Tools do
+                    let name = server.ToolPrefix + tool.Name
+                    let schema = tool.InputSchema.GetRawText()
+                    let description = tool.Description |> Option.ofObj |> Option.defaultValue ""
+                    size <- size + schema.Length + description.Length
+
+                    if
+                        name.Length > 64
+                        || not (Config.validMcpName tool.Name && names.Add name)
+                        || tool.InputSchema.ValueKind <> JsonValueKind.Object
+                        || schema.Length > 65536
+                        || size > limit
+                        || tools.Count >= 1024
+                    then
+                        refuse "Invalid or oversized MCP tool catalog."
+
+                    // Apply the same flat-schema contract before publishing a frozen tool.
+                    writeBytes (fun w -> ProviderCommon.schema w "inputSchema" { name = name; schema = schema })
+                    |> ignore
+
+                    tools.Add
+                        {
+                            serverName = server.name
+                            toolName = tool.Name
+                            qualifiedName = name
+                            description = description
+                            inputSchema = schema
+                            readOnly = server.readOnly
+                        }
+
+                cursor <- page.NextCursor
+                more <- not (isNull cursor)
+
+                if more && (cursors.Count >= 64 || not (cursors.Add(nonNull cursor))) then
+                    refuse "MCP pagination limit."
+
+            return tools |> Seq.sortBy _.qualifiedName |> List.ofSeq
+        }
+
+    let arguments (raw: string) =
+        if Encoding.UTF8.GetByteCount raw > limit then
+            Error "MCP arguments too large."
+        else
+            parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes raw)) (fun root ->
+                let args = Dictionary<string, JsonElement>()
+
+                for p in root.EnumerateObject() do
+                    args.Add(p.Name, p.Value.Clone())
+
+                args)
+
+    let output filesDir (response: CallToolResult) =
+        let text, images = ResizeArray<string>(), ResizeArray<MediaRef>()
+
+        for block in response.Content do
+            match block with
+            | :? TextContentBlock as part -> text.Add part.Text
+            | :? ImageContentBlock as image ->
+                match filesDir with
+                | Some dir when images.Count < 8 -> images.Add(Workspace.saveImage dir (image.DecodedData.ToArray()))
+                | _ -> text.Add "[MCP image omitted]"
+            | other -> text.Add $"[MCP {other.Type}]"
+
+        if response.StructuredContent.HasValue then
+            text.Add(response.StructuredContent.Value.GetRawText())
+
+        let bytes = Encoding.UTF8.GetBytes(String.concat "\n" text)
+
+        let spill =
+            match filesDir with
+            | Some dir when bytes.Length > Spill.inlineLimit ->
+                Config.ensurePrivateDir dir
+                let id = $"mcp-{Guid.NewGuid():N}.txt"
+                Storage.atomicWrite (Path.Combine(dir, id)) (fun file -> file.Write bytes)
+                Some id
+            | _ -> None
+
+        let suffix = spill |> Option.map Spill.pointer |> Option.defaultValue ""
+
+        let length =
+            Process.utf8PrefixLength bytes (min bytes.Length (Spill.inlineLimit - suffix.Length))
+
+        {
+            content = Encoding.UTF8.GetString(bytes, 0, length) + suffix
+            images = List.ofSeq images
+            spillId = spill
+            isError = response.IsError.GetValueOrDefault()
+        }
+
+    type Server(home, server: McpServerConfig, stopped: CancellationToken) =
+        let gate = new SemaphoreSlim(1, 1)
+        let mutable session: (McpClient * (unit -> Task)) option = None
+
+        [<VolatileField>]
+        let mutable tools: McpToolInfo list option = None
+
+        let mutable pending = 0
+
+        let connect ct =
+            task {
+                let! transport, release =
+                    match server.transport with
+                    | McpTransport.Stdio(command, args) -> stdio command args ct
+                    | McpTransport.Http url -> Task.FromResult(http home server.name url None [])
+                    | McpTransport.AuthenticatedHttp(url, bearer, headers) ->
+                        Task.FromResult(http home server.name url bearer headers)
+
+                let mutable started = None
+
+                let close () =
+                    task {
+                        let disposeClient () =
+                            match started with
+                            | Some(client: McpClient) -> client.DisposeAsync().AsTask()
+                            | None -> Task.CompletedTask
+
+                        let first, last =
+                            match server.transport with
+                            | McpTransport.Stdio _ -> release, disposeClient
+                            | McpTransport.Http _
+                            | McpTransport.AuthenticatedHttp _ -> disposeClient, release
+
+                        use _cleanup =
+                            { new IAsyncDisposable with
+                                member _.DisposeAsync() = ValueTask(last ())
+                            }
+
+                        do! first ()
+                    }
+
+                try
+                    let options =
+                        McpClientOptions(ProtocolVersion = "2025-11-25", InitializationTimeout = timeout)
+
+                    let! client = McpClient.CreateAsync(transport, options, cancellationToken = ct)
+                    started <- Some client
+
+                    if tools.IsNone then
+                        let! snapshot = discover server client ct
+                        tools <- Some snapshot
+
+                    session <- Some(client, fun () -> close () :> Task)
+                    return client
+                with ex ->
+                    do! close ()
+                    ExceptionDispatchInfo.Throw ex
+                    return raise ex
+            }
+
+        // Only the gate owner can retire a connection. Reconnect never replays a call or changes tools.
+        let disconnect () =
+            match session with
+            | None -> Task.CompletedTask
+            | Some(_, close) ->
+                session <- None
+                close ()
+
+        member _.Name = server.name
+        member _.Tools = tools |> Option.defaultValue []
+
+        member _.Run
+            (
+                ct: CancellationToken,
+                action: McpClient -> McpToolInfo list -> CancellationToken -> Task<Result<'a, string>>
+            ) =
+            task {
+                let admitted = Interlocked.Increment(&pending) <= 32
+
+                try
+                    if stopped.IsCancellationRequested || not admitted then
+                        return Error "MCP server unavailable."
+                    else
+                        use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, stopped)
+                        deadline.CancelAfter timeout
+                        let token = deadline.Token
+
+                        try
+                            do! gate.WaitAsync token
+
+                            try
+                                token.ThrowIfCancellationRequested()
+
+                                let! client =
+                                    match session with
+                                    | Some(client, _) -> Task.FromResult client
+                                    | None -> connect token
+
+                                try
+                                    return! action client tools.Value token
+                                with ex ->
+                                    do! disconnect ()
+                                    ExceptionDispatchInfo.Throw ex
+                                    return raise ex
+                            finally
+                                gate.Release() |> ignore
+                        // boundary: MCP servers and SDK failures can include credentials or untrusted output.
+                        with
+                        | :? OperationCanceledException -> return Error "MCP request cancelled or timed out."
+                        | _ -> return Error "MCP transport or protocol error."
+                finally
+                    Interlocked.Decrement(&pending) |> ignore
+            }
+
+        // The owner cancels admission and all waiters before closing.
+        member _.Close() =
+            task {
+                do! gate.WaitAsync()
+                use _gate = gate
+                tools <- None
+                do! disconnect ()
+            }
+
+[<Sealed; NoEquality; NoComparison>]
+type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
+    let stopped = new CancellationTokenSource()
+
+    let servers =
+        let root = lazy (Option.defaultWith Config.galateaHome home)
+
+        if not (Config.validMcpServers config.mcpServers) then
+            invalidArg "config" "Invalid or duplicate MCP server name."
+
+        config.mcpServers
+        |> List.map (fun s -> Mcp.Server(root.Value, s, stopped.Token))
+
+    let close =
+        lazy
+            (task {
+                use _owner = stopped
+                do! stopped.CancelAsync()
+                let! _ = servers |> List.map _.Close() |> Task.WhenAll
+                return ()
+            }
+            :> Task)
+
+    member _.Discover(ct: CancellationToken) =
+        task {
+            let all = ResizeArray<McpToolInfo>()
+            let mutable error = None
+
+            for server in servers do
+                if error.IsNone then
+                    let! result = server.Run(ct, fun _ tools _ -> Task.FromResult(Ok tools))
+
+                    match result with
+                    | Ok tools -> all.AddRange tools
+                    | Error e -> error <- Some e
+
+            return
+                match error with
+                | Some e -> Error e
+                | None -> Ok(List.ofSeq all)
+        }
+
+    member _.SearchTools(query: string, maxResults: int) =
+        let matches (s: string) =
+            s.Contains(query, StringComparison.OrdinalIgnoreCase)
+
+        servers
+        |> List.collect _.Tools
+        |> List.filter (fun t -> matches t.qualifiedName || matches t.description)
+        |> List.truncate (max 0 maxResults)
+
+    member _.CallTool(qualifiedName: string, rawArgs: string, ct: CancellationToken) =
+        match
+            Config.mcpServerForTool config.mcpServers qualifiedName
+            |> Option.bind (fun target -> servers |> List.tryFind (fun server -> server.Name = target.name)),
+            Mcp.arguments rawArgs
+        with
+        | None, _ -> Task.FromResult(Error "Unknown MCP server.")
+        | _, Error e -> Task.FromResult(Error e)
+        | Some server, Ok args ->
+            server.Run(
+                ct,
+                fun client tools token ->
+                    task {
+                        match List.tryFind (fun t -> t.qualifiedName = qualifiedName) tools with
+                        | None -> return Error "Unknown MCP tool."
+                        | Some tool ->
+                            let request = CallToolRequestParams(Name = tool.toolName, Arguments = args)
+                            let! result = client.CallToolAsync(request, cancellationToken = token)
+                            return Ok(Mcp.output filesDir result)
+                    }
+            )
+
+    member _.DisposeAsync() = ValueTask(close.Value)
+
+    interface IAsyncDisposable with
+        member this.DisposeAsync() = this.DisposeAsync()
