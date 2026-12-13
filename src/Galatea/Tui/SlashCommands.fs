@@ -19,6 +19,7 @@ type internal CommandEffect =
     | Metadata of SessionMeta
     | Preferences of TuiPreferences
     | Search of string
+    | FocusAgent of string option
     | Draft of string
     | Paste of string
     | Attach of MediaRef
@@ -35,13 +36,16 @@ type internal LocalActions =
     }
 
 module internal SlashCommands =
+    let private agentsUsage =
+        "/agents [filter] [page] | steer <target|all> <message> | kill <target> | focus <target|off> | stop <id>"
+
     let private sections =
         [
             "Sessions", "/new /clear /resume [id] /fork [seq] /rewind [seq] /rename title /exit [stop] /quit"
             "Settings",
             "/plan [on|off] /compact [focus] /model [name] /autonomy [auto|full|ask] /add-dir [--ro] path /config /setup"
             "Inspect", "/status /context /note /memory /diff /search query /procs [kill id]"
-            "Agents", "/agents steer <name|all> <message> | kill name | stop id"
+            "Agents", agentsUsage + "\n         target = child name or session ID prefix"
             "Board", "/board [@all|@name ...] [text]"
             "Schedules",
             "/schedules [list | add --id id --once time prompt | add --id id --cron \"expr\" prompt | remove id | run id]"
@@ -57,6 +61,7 @@ module internal SlashCommands =
                     yield name + "   " + commands
                 yield "Enter send or steer · Shift/Alt+Enter newline · Tab complete / or @path · ↑↓ select"
                 yield "PgUp/PgDn, Ctrl+↑↓ or wheel scroll · y/n approve or deny · Ctrl+E editor · Ctrl+V paste"
+                yield "With multiple approvals and an empty draft, a approves the current tool type and d denies all."
                 yield "!cmd local shell · !share or Ctrl+S toggle sharing · Ctrl+C cancel, clear, twice to exit"
             ]
 
@@ -424,6 +429,71 @@ module internal SlashCommands =
         | [] -> Error "Unknown session."
         | _ -> Error "Ambiguous session ID."
 
+    let private resolveChild target (children: ActiveChildSummary list) =
+        match children |> List.tryFind (fun c -> c.sessionId = target) with
+        | Some child -> Ok child
+        | None ->
+            match
+                children
+                |> List.filter (fun c -> c.name = target || c.sessionId.StartsWith(target, StringComparison.Ordinal))
+            with
+            | [ child ] -> Ok child
+            | [] -> Error $"No active child matches '{target}'."
+            | matches ->
+                let short (c: ActiveChildSummary) = c.sessionId[..7]
+                let counts = matches |> List.countBy short |> dict
+
+                let ids =
+                    matches
+                    |> List.truncate 10
+                    |> List.map (fun c -> if counts[short c] = 1 then short c else c.sessionId)
+                    |> String.concat ", "
+
+                let more = if matches.Length > 10 then ", …" else ""
+                Error $"Ambiguous child '{target}' ({ids}{more}). Use a session ID or longer prefix."
+
+    let private agentPage (children: ActiveChildSummary list) (filter: string) page =
+        let size = 25
+        let rows = ResizeArray<string>(size)
+        let mutable total = 0
+
+        for child in children do
+            if
+                filter = ""
+                || child.name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                || child.sessionId.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            then
+                if total / size + 1 = page then
+                    rows.Add $"{child.name} · {child.sessionId}"
+
+                total <- total + 1
+
+        if total = 0 then
+            let message = "No matching active children."
+            if page = 1 then Ok [ message ] else Error message
+        else
+            let pages = 1 + (total - 1) / size
+
+            if page < 1 || page > pages then
+                let hint =
+                    if filter = "" then
+                        " (use /agents <filter> 1 to search by ID)"
+                    else
+                        ""
+
+                Error $"Expected a page from 1 to {pages}{hint}."
+            else
+                let offset = (page - 1) * size
+
+                Ok
+                    [
+                        yield $"Showing {offset + 1}-{offset + rows.Count} of {total} active children"
+                        yield! rows
+                        if page < pages then
+                            let next = if filter = "" then "/agents" else $"/agents {filter}"
+                            yield $"{next} {page + 1} or /agents <filter>"
+                    ]
+
     let private saved home prefs =
         TuiPreferences.save home prefs
         CommandEffect.Preferences prefs
@@ -588,43 +658,56 @@ module internal SlashCommands =
             | "/board", _ -> return! run (boardPost args)
             | "/agents", _ ->
                 let op, tail = split args
-                let name, message = split tail
+                let target, message = split tail
 
                 match op with
-                | "" ->
-                    let! roots = client.listSessions ct
-
-                    return
-                        lines
-                            [
-                                for child in h.activeChildren do
-                                    yield $"{child.name} · {child.sessionId}"
-                                yield!
-                                    roots
-                                    |> List.filter (fun r -> r.meta.id <> m.id && r.status <> SessionStatus.Idle)
-                                    |> sessions
-                            ]
                 | "stop" when tail <> "" ->
                     let! roots = client.listSessions ct
 
                     match resolve tail roots with
                     | Ok root -> return! send root.meta.id SessionCommand.Cancel
                     | Error e -> return Error e
-                | "steer" when name = "all" && message <> "" ->
+                | "steer" when target = "all" && message <> "" ->
                     return! run (SessionCommand.BoardPost([ "all" ], message))
+                | "focus" when tail = "off" -> return Ok(CommandEffect.FocusAgent None)
+                | ("steer" | "kill" | "focus") when target <> "" && (op = "steer") = (message <> "") ->
+                    match resolveChild target h.activeChildren with
+                    | Error e -> return Error e
+                    | Ok child when op = "focus" -> return Ok(CommandEffect.FocusAgent(Some child.name))
+                    | Ok child when op = "kill" -> return! send child.sessionId SessionCommand.Cancel
+                    | Ok child -> return! send child.sessionId (SessionCommand.Steer message)
+                | "stop"
                 | "steer"
-                | "kill" when (op = "steer") = (message <> "") ->
-                    match List.filter (fun (c: ActiveChildSummary) -> c.name = name) h.activeChildren with
-                    | [ child ] ->
-                        return!
-                            send
-                                child.sessionId
-                                (if op = "kill" then
-                                     SessionCommand.Cancel
-                                 else
-                                     SessionCommand.Steer message)
-                    | _ -> return Error "Expected one active child with that name."
-                | _ -> return Error "Use /agents [steer <name|all> <message> | kill name | stop id]."
+                | "kill"
+                | "focus" -> return Error $"Use {agentsUsage}."
+                | _ ->
+                    let text = if tail = "" then op else tail
+
+                    let number =
+                        Int32.TryParse(
+                            text,
+                            Globalization.NumberStyles.None,
+                            Globalization.CultureInfo.InvariantCulture
+                        )
+
+                    let page =
+                        match tail, number with
+                        | "", (true, n) -> agentPage h.activeChildren "" n
+                        | "", (false, _) -> agentPage h.activeChildren op 1
+                        | _, (true, n) -> agentPage h.activeChildren op n
+                        | _, (false, _) -> Error $"Use {agentsUsage}."
+
+                    match page with
+                    | Error e -> return Error e
+                    | Ok rows ->
+                        let! roots = client.listSessions ct
+
+                        let background =
+                            roots
+                            |> List.filter (fun r -> r.meta.id <> m.id && r.status <> SessionStatus.Idle)
+                            |> sessions
+
+                        return lines (List.append rows background)
             | "/schedules", _ ->
                 match schedule env.remote s args with
                 | Error e -> return Error e

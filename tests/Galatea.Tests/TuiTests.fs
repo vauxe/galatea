@@ -202,7 +202,7 @@ let private commands =
                         Expect.equal (Seq.last seen) (s.meta.id, SessionCommand.BoardPost(names, text)) line
 
                     Expect.stringContains SlashCommands.help "/board [@all|@name ...] [text]" "help"
-                    Expect.stringContains SlashCommands.help "/agents steer <name|all> <message>" "alias"
+                    Expect.stringContains SlashCommands.help "steer <target|all> <message>" "alias"
                     let updated = TuiState.advance (ServerEvent.BoardPosted post) s
                     Expect.equal updated.history s.history "no commit or cursor change"
                     let anchor, row = List.exactlyOne updated.notices
@@ -384,6 +384,169 @@ let private commands =
                     | _ -> failtest "Unexpected session operations"
 
                     Expect.equal s.history.entries snapshot.entries "history unchanged"
+                }
+            testCaseTask "agents page and filter children while listing working background roots"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, _, _ = fake tmp
+
+                    let children =
+                        [
+                            for i in 1..52 ->
+                                {
+                                    name = if i <= 27 then $"Runner-{i}" else $"Other-{i}"
+                                    sessionId = $"session-{i}"
+                                    parentId = s.meta.id
+                                }
+                        ]
+
+                    let session = root s.meta.cwd
+
+                    let background =
+                        {
+                            meta = { session.meta with id = "busy" }
+                            status = SessionStatus.Working
+                        }
+
+                    let withBackground =
+                        { client with
+                            listSessions =
+                                fun _ ->
+                                    Task.FromResult
+                                        [
+                                            { session with
+                                                status = SessionStatus.Working
+                                            }
+                                            { session with
+                                                meta = { session.meta with id = "idle" }
+                                            }
+                                            background
+                                        ]
+                        }
+
+                    let state =
+                        TuiState.updateLive
+                            { snapshot with
+                                activeChildren = children
+                            }
+                            s
+
+                    let run = dispatch env withBackground state
+
+                    for args, range, expected, hint in
+                        [
+                            "", "1-25 of 52", children[..24], "/agents 2 or /agents <filter>"
+                            " 2", "26-50 of 52", children[25..49], "/agents 3 or /agents <filter>"
+                            " 3", "51-52 of 52", children[50..], ""
+                            " uNNeR", "1-25 of 27", children[..24], "/agents uNNeR 2 or /agents <filter>"
+                            " runner 2", "26-27 of 27", children[25..26], ""
+                            " ION-52", "1-1 of 1", children[51..], ""
+                            " -1", "1-11 of 11", children[0] :: children[9..18], ""
+                        ] do
+                        let! actual = run ("/agents" + args)
+
+                        let rows =
+                            [
+                                yield $"Showing {range} active children"
+                                for child in expected do
+                                    yield $"{child.name} · {child.sessionId}"
+                                if hint <> "" then
+                                    yield hint
+                                yield $"busy · Working · Sample · {s.meta.cwd}"
+                            ]
+
+                        Expect.equal actual (CommandEffect.Info(String.concat "\n" rows)) args
+
+                    let query args =
+                        SlashCommands.dispatch env client state ("/agents " + args) ct
+
+                    for filter in [ "+2"; "nonexistent"; "nonexistent 1" ] do
+                        let! result = query filter
+                        Expect.equal result (Ok(CommandEffect.Info "No matching active children.")) filter
+
+                    let! missing = query "nonexistent 2"
+                    Expect.equal missing (Error "No matching active children.") "empty filter result has no pages"
+
+                    for page in [ "0"; "4"; "2147483647" ] do
+                        let! result = query page
+
+                        Expect.equal
+                            result
+                            (Error "Expected a page from 1 to 3 (use /agents <filter> 1 to search by ID).")
+                            page
+
+                    for page in [ "runner 3"; "runner bad"; "runner +2"; "nonexistent 0" ] do
+                        let! result = query page
+                        Expect.isError result page
+                }
+            testCaseTask "agents resolve exact IDs before prefixes and disambiguate duplicate names for all controls"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, seen, _ = fake tmp
+
+                    let child name id =
+                        {
+                            name = name
+                            sessionId = id
+                            parentId = s.meta.id
+                        }
+
+                    let children =
+                        [
+                            child "worker" "abcdef11-long"
+                            child "worker" "abcdef22-long"
+                            child "unique" "session"
+                            child "other" "session-longer"
+                        ]
+
+                    let state =
+                        TuiState.updateLive
+                            { snapshot with
+                                activeChildren = children
+                            }
+                            s
+
+                    let run = dispatch env client state
+
+                    for target in [ "worker"; "abc" ] do
+                        for line in
+                            [
+                                $"/agents steer {target} wait"
+                                $"/agents kill {target}"
+                                $"/agents focus {target}"
+                            ] do
+                            match! SlashCommands.dispatch env client state line ct with
+                            | Ok _ -> failtestf "Ambiguous command accepted: %s" line
+                            | Error message ->
+                                for expected in [ "Ambiguous"; "abcdef11"; "abcdef22" ] do
+                                    Expect.stringContains message expected line
+
+                    for target, expected in
+                        [
+                            "abcdef1", Some "worker"
+                            "abcdef22-long", Some "worker"
+                            "session", Some "unique"
+                            "other", Some "other"
+                            "off", None
+                        ] do
+                        let! focus = run ("/agents focus " + target)
+                        Expect.equal focus (CommandEffect.FocusAgent expected) target
+
+                    Expect.isEmpty seen "local focus and ambiguous commands never reach the engine"
+                    let! _ = run "/agents steer abcdef1 keep\ngoing"
+                    let! _ = run "/agents kill abcdef2"
+                    let! _ = run "/agents kill session"
+
+                    Expect.equal
+                        (List.ofSeq seen)
+                        [
+                            "abcdef11-long", SessionCommand.Steer "keep\ngoing"
+                            "abcdef22-long", SessionCommand.Cancel
+                            "session", SessionCommand.Cancel
+                        ]
+                        "resolved session IDs"
                 }
             testCaseTask "local editor, attachments, theme, avatar, search and copy"
             <| fun () ->
@@ -855,6 +1018,25 @@ let private approval key =
         reason = "Needs review"
     }
 
+let private call: ToolCall =
+    {
+        id = "tool"
+        name = "read"
+        args = "args"
+    }
+
+let private result =
+    {
+        callId = call.id
+        output =
+            {
+                content = "contents"
+                images = []
+                spillId = None
+                isError = false
+            }
+    }
+
 let private screen (device: TestTerminalDevice) text =
     task {
         let! shown =
@@ -877,13 +1059,6 @@ let private views =
                 Expect.isTrue (typing.director.IsThinking && typing.director.IsStreaming) "active"
                 Expect.equal (List.last typing.transcript.Entries).text "streaming" "delta"
 
-                let call: ToolCall =
-                    {
-                        id = "tool"
-                        name = "read"
-                        args = "args"
-                    }
-
                 let turn = Event.ModelTurn(TurnContent.ToolCalls [ TurnBlock.Call call ], None)
 
                 let tools =
@@ -895,18 +1070,6 @@ let private views =
                 Expect.equal tools.transcript.Entries.Length 3 "one tool, stream replaced"
                 let waiting = step (ServerEvent.ApprovalRequired(approval "one")) tools
                 Expect.isTrue waiting.director.HasQuestion "question"
-
-                let result =
-                    {
-                        callId = call.id
-                        output =
-                            {
-                                content = "contents"
-                                images = []
-                                spillId = None
-                                isError = false
-                            }
-                    }
 
                 let committed =
                     waiting
@@ -931,6 +1094,203 @@ let private views =
 
                 Expect.equal rewound.history.entries s.history.entries "active path only"
                 Expect.equal rewound.history.snapshotSeq 5L "watermark remains monotonic"
+            }
+            test "1,024 active children stream and run parallel tools without touching the transcript" {
+                use tmp = new TempDir()
+                let _, _, s, _, _ = fake tmp
+
+                let children =
+                    [
+                        for i in 1..1024 ->
+                            {
+                                name = $"worker-{i}"
+                                sessionId = $"child-{i}"
+                                parentId = s.meta.id
+                            }
+                    ]
+
+                let live =
+                    { snapshot with
+                        status = SessionStatus.Working
+                        activeChildren = children
+                    }
+
+                let step = TuiState.advance
+
+                let root =
+                    s
+                    |> step (ServerEvent.Snapshot live)
+                    |> step (ServerEvent.Delta("root", "root only"))
+
+                let unchanged (state: TuiState) =
+                    Expect.isTrue (obj.ReferenceEquals(root.transcript, state.transcript)) "no transcript rebuild"
+                    Expect.equal state.streams root.streams "only the root stream"
+                    Expect.isEmpty state.tools "no projected calls"
+                    Expect.isEmpty state.notices "no result panels"
+                    Expect.equal state.transcript.Entries.Length 3 "two committed entries and root"
+
+                let mutable burst = root
+
+                for child in children do
+                    for _ in 1..3 do
+                        burst <- step (ServerEvent.Delta(child.name, "hidden")) burst
+
+                unchanged burst
+                Expect.equal burst.childStreaming.Count 1024 "one marker per streaming child"
+
+                for child in children do
+                    for tool in [ call; { call with id = "other" } ] do
+                        burst <- step (ServerEvent.ToolEvent(child.name, ToolEvent.Started tool)) burst
+
+                unchanged burst
+                Expect.isEmpty burst.childStreaming "tool start retires the stream"
+                Expect.equal burst.childTools.Count 2048 "agent and call ID distinguish parallel calls"
+
+                for child in children do
+                    burst <- step (ServerEvent.ToolEvent(child.name, ToolEvent.Finished result)) burst
+                    burst <- step (ServerEvent.Delta(child.name, "more")) burst
+
+                unchanged burst
+                Expect.isTrue burst.director.IsRunningTool "other calls still active"
+                Expect.equal (burst.childStreaming.Count, burst.childTools.Count) (1024, 1024) "remaining activity"
+
+                let reduced =
+                    { live with
+                        activeChildren = [ children.Head ]
+                    }
+
+                let polled = TuiState.updateLive reduced burst
+                unchanged polled
+
+                for state in [ polled; step (ServerEvent.Snapshot reduced) burst ] do
+                    Expect.equal state.childStreaming (Set.singleton "worker-1") "pruned streams"
+                    Expect.equal state.childTools (Set.singleton ("worker-1", "other")) "pruned calls"
+
+                let empty = TuiState.updateLive { live with activeChildren = [] } polled
+                unchanged empty
+
+                for state in
+                    [
+                        empty
+                        step (ServerEvent.StatusChanged SessionStatus.Idle) burst
+                        step (ServerEvent.Completed(Outcome.Finished "done")) burst
+                        step (ServerEvent.Snapshot { live with snapshotSeq = 3L }) burst
+                    ] do
+                    Expect.isEmpty state.childTools "tool markers cleared"
+                    Expect.isEmpty state.childStreaming "stream markers cleared"
+                    Expect.isFalse state.director.IsRunningTool "no running tools"
+            }
+            test "changing focus keeps root activity, moves active calls off screen and retires finished tools" {
+                use tmp = new TempDir()
+                let _, _, s, _, _ = fake tmp
+
+                let delta name =
+                    TuiState.advance (ServerEvent.Delta(name, name))
+
+                let start name =
+                    TuiState.advance (ServerEvent.ToolEvent(name, ToolEvent.Started call))
+
+                let finish name =
+                    TuiState.advance (ServerEvent.ToolEvent(name, ToolEvent.Finished result))
+
+                let focus = TuiState.focusAgent
+
+                let first =
+                    s
+                    |> start "root"
+                    |> delta "root"
+                    |> delta "first"
+                    |> start "second"
+                    |> focus (Some "first")
+                    |> start "first"
+                    |> delta "first"
+                    |> focus (Some "first")
+
+                Expect.equal (first.tools.Count, first.streams.Count) (2, 2) "visible root and focused activity"
+                Expect.isEmpty first.childStreaming "focused stream is not counted twice"
+                let switched = focus (Some "second") first
+                Expect.equal switched.streams (Map [ "root", [ "root" ] ]) "root stream retained"
+                Expect.equal switched.tools (Map [ ("root", call.id), call ]) "root call retained"
+                Expect.equal switched.childStreaming (Set.singleton "first") "hidden stream tracked"
+                let finished = switched |> finish "first" |> finish "second"
+                Expect.isEmpty finished.childTools "calls retired across focus changes"
+                Expect.equal (snd (List.exactlyOne finished.notices)).text "contents" "only focused result"
+                let visible = finished |> start "second" |> delta "second"
+                Expect.equal visible.focusedAgent (Some "second") "following child"
+
+                for event in
+                    [
+                        ServerEvent.StatusChanged SessionStatus.Idle
+                        ServerEvent.Completed(Outcome.Finished "done")
+                        ServerEvent.EntryCommitted(entry 3L (Event.Rewind 1L))
+                        ServerEvent.Snapshot
+                            { snapshot with
+                                status = SessionStatus.Working
+                                snapshotSeq = 3L
+                            }
+                    ] do
+                    Expect.isNone (TuiState.advance event visible).focusedAgent $"focus cleared by {event}"
+
+                let off = focus None visible
+                Expect.isEmpty off.notices "old child panels hidden"
+                Expect.equal (off.tools, off.streams) (switched.tools, switched.streams) "root only"
+
+                for pruned in
+                    [
+                        TuiState.updateLive snapshot visible
+                        TuiState.advance
+                            (ServerEvent.Snapshot
+                                { snapshot with
+                                    status = SessionStatus.Working
+                                })
+                            visible
+                    ] do
+                    Expect.equal (pruned.tools, pruned.streams) (off.tools, off.streams) "prune inactive focus"
+
+                    Expect.isFalse
+                        (pruned.transcript.Entries
+                         |> List.exists (fun row -> row.id = "tool-second-tool"))
+                        "removed from cached rows"
+            }
+            test "only the current oversized approval expands in the transcript" {
+                use tmp = new TempDir()
+                let _, _, s, _, _ = fake tmp
+
+                let pending =
+                    [
+                        for i in 1..1024 do
+                            let id = $"request-{i}"
+
+                            yield
+                                id,
+                                { approval id with
+                                    action = $"first line\n{id}"
+                                }
+                    ]
+                    |> Map.ofList
+
+                let waiting =
+                    TuiState.advance
+                        (ServerEvent.Snapshot
+                            { snapshot with
+                                pendingApprovals = pending
+                            })
+                        s
+
+                let checkCard (state: TuiState) expected =
+                    let entries = state.transcript.Entries
+                    Expect.equal entries.Length 3 "one extra card"
+                    Expect.equal (List.last entries).id ("approval-" + expected) "current request"
+
+                checkCard waiting waiting.approvalOrder.Head
+
+                let deciding =
+                    { waiting with
+                        deciding = Set.singleton (s.meta.id, waiting.approvalOrder.Head)
+                    }
+                    |> TuiState.stream
+
+                checkCard deciding waiting.approvalOrder[1]
             }
             test "snapshots retain FIFO focus and live refresh prunes finished child deltas" {
                 use tmp = new TempDir()
@@ -960,13 +1320,16 @@ let private views =
 
                 let restored =
                     pending
+                    |> TuiState.focusAgent (Some "active")
                     |> delta "root"
                     |> delta "active"
                     |> delta "gone"
                     |> TuiState.advance (ServerEvent.Snapshot live)
 
                 Expect.equal restored.approvalOrder [ "z"; "m"; "a" ] "new IDs append once"
+                Expect.equal restored.focusedAgent (Some "active") "continuing snapshot preserves focus"
                 Expect.equal (Map.keys restored.streams |> List.ofSeq) [ "active"; "root" ] "still streaming"
+                Expect.isEmpty restored.childStreaming "inactive hidden child removed"
 
                 let deciding =
                     { restored with
@@ -995,7 +1358,111 @@ let private views =
                     "no stale row"
             }
             testCaseTask
-                "UiApp renders Markdown, completes files and commands, approves and denies without editing, steers and detaches inline"
+                "batch approvals start in FIFO order, limit concurrency and reopen only failures with one notice"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, _, _ = fake tmp
+                    let keys = [ for i in 32..-1..1 -> $"request-{i}" ]
+
+                    let subscribe _ _ token =
+                        let events = Channel.CreateBounded<ServerEvent>(keys.Length + 1)
+
+                        events.Writer.TryWrite(ServerEvent.Snapshot { snapshot with entries = [] })
+                        |> ignore
+
+                        for key in keys do
+                            events.Writer.TryWrite(ServerEvent.ApprovalRequired(approval key)) |> ignore
+
+                        events.Reader.ReadAllAsync token
+
+                    let requests =
+                        Channel.CreateBounded<SessionCommand * int * TaskCompletionSource<CommandReply>> 64
+
+                    let mutable active = 0
+
+                    let send _ command (token: CancellationToken) =
+                        task {
+                            let reply =
+                                TaskCompletionSource<CommandReply>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let count = Interlocked.Increment &active
+
+                            try
+                                do! requests.Writer.WriteAsync((command, count, reply), token)
+                                return! reply.Task.WaitAsync token
+                            finally
+                                Interlocked.Decrement &active |> ignore
+                        }
+
+                    let device = TestTerminalDevice(100, 28)
+                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                    let next key decision =
+                        task {
+                            let! command, count, reply = requests.Reader.ReadAsync(timeout.Token)
+                            Expect.equal command (SessionCommand.Approve(key, decision)) "FIFO dispatch"
+                            Expect.isLessThanOrEqual count 8 "bounded in-flight sends"
+                            return reply
+                        }
+
+                    let run =
+                        Interactive.runTerminal
+                            env.home
+                            false
+                            {
+                                sessionId = s.meta.id
+                                noAltScreen = true
+                            }
+                            { client with
+                                subscribe = subscribe
+                                sendCommand = send
+                            }
+                            device
+                            timeout.Token
+
+                    try
+                        do! screen device "(1/32)"
+                        device.Push "a"
+                        // Keep seven replies outstanding while the remaining slot drains the queue.
+                        let held = ResizeArray<_>()
+
+                        for key in keys do
+                            let! reply = next key Approve
+
+                            if held.Count < 7 then
+                                held.Add reply
+                            elif key = keys[7] then
+                                reply.SetResult(CommandReply.Refused "review failed")
+                            else
+                                reply.SetResult CommandReply.Accepted
+
+                        do! screen device "Deciding"
+                        Expect.isFalse (device.Contains "review failed") "wait for the whole batch"
+                        held[0].SetException(IOException "review failed")
+
+                        for i in 1 .. held.Count - 1 do
+                            held[i].SetResult CommandReply.Accepted
+
+                        do! screen device "2 approvals failed: review failed"
+                        Expect.equal (device.Text.Split("review failed", StringSplitOptions.None).Length) 2 "one notice"
+                        do! screen device "[d] Deny all"
+                        device.Push "d"
+
+                        for key in [ keys[0]; keys[7] ] do
+                            let! reply = next key (Deny None)
+                            reply.SetResult CommandReply.Accepted
+
+                        do! screen device "Deciding"
+                        device.Push "/exit\r"
+                        let! code = run.WaitAsync timeout.Token
+                        Expect.equal code 0 "detached"
+                        Expect.equal requests.Reader.Count 0 "successful requests still await ApprovalResolved"
+                    finally
+                        timeout.Cancel()
+                }
+            testCaseTask
+                "UiApp renders Markdown, completes commands, focuses agents, handles single and batch approvals, steers and detaches"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
@@ -1007,10 +1474,23 @@ let private views =
                     let emit event =
                         Expect.isTrue (events.Writer.TryWrite event) "feed"
 
+                    let live =
+                        { snapshot with
+                            activeChildren =
+                                [
+                                    for name in [ "worker"; "helper" ] ->
+                                        {
+                                            name = name
+                                            sessionId = name + "-id"
+                                            parentId = s.meta.id
+                                        }
+                                ]
+                        }
+
                     let subscribe _ after ct =
                         emit (
                             ServerEvent.Snapshot
-                                { snapshot with
+                                { live with
                                     entries = List.filter (fun e -> e.seq > after) snapshot.entries
                                 }
                         )
@@ -1032,6 +1512,7 @@ let private views =
                         { client with
                             subscribe = subscribe
                             sendCommand = send
+                            getHistory = fun _ _ _ -> Task.FromResult live
                         }
 
                     let device = TestTerminalDevice(100, 28)
@@ -1069,6 +1550,20 @@ let private views =
                         do! screen device "/rename"
                         device.Push "\u0015@exa\t"
                         do! screen device "@example.fs"
+                        emit (ServerEvent.Delta("worker", "hidden delta"))
+                        emit (ServerEvent.ToolEvent("helper", ToolEvent.Started call))
+                        do! screen device "2 agents"
+                        do! screen device "1 streaming"
+                        do! screen device "1 tool"
+                        Expect.isFalse (device.Contains "hidden delta") "unfocused child hidden"
+                        device.Push "\u0015/agents focus worker-id\r"
+                        do! screen device "@worker"
+                        emit (ServerEvent.Delta("worker", "focused delta"))
+                        do! screen device "focused delta"
+                        device.Push "/agents focus off\r"
+                        do! screen device "Following root only."
+                        Expect.isFalse (device.Contains "focused delta") "stream hidden again"
+
                         device.Push "\u0015draft"
                         do! screen device "draft"
                         emit (ServerEvent.StatusChanged SessionStatus.Working)
@@ -1098,10 +1593,22 @@ let private views =
                             ] do
                             do! screen device expected
 
+                        let singleOnly () =
+                            Expect.isFalse (device.Contains "[a]") "batch approve hidden"
+                            Expect.isFalse (device.Contains "[d]") "batch deny hidden"
+
+                        singleOnly ()
                         device.Push "y"
                         let! first = next ()
                         Expect.equal first (SessionCommand.Approve("z", Approve)) "new smaller UUID did not take focus"
                         do! screen device "second action"
+                        device.Push "\u0015"
+                        do! screen device "Steer this turn"
+                        singleOnly ()
+                        device.Push "d"
+                        do! screen device "› d"
+                        device.Push "raft"
+                        do! screen device "draft"
                         device.Push "n"
                         let! second = next ()
 
@@ -1125,10 +1632,66 @@ let private views =
                         emit (ServerEvent.ApprovalResolved "z")
                         do! screen device "Working"
 
+                        for id, tool in
+                            [
+                                "first", "shell"
+                                "second", "shell"
+                                "third", "edit"
+                                "fourth", "shell"
+                                "fifth", "read"
+                            ] do
+                            emit (
+                                ServerEvent.ApprovalRequired
+                                    { approval id with
+                                        toolName = tool
+                                        action = $"check {id}"
+                                    }
+                            )
+
+                        do! screen device "(1/5)"
+                        do! screen device "[a] Approve shell  [d] Deny all"
+                        device.Push "adapt"
+                        do! screen device "adapt"
+                        device.Push "a"
+                        do! screen device "adapta"
+                        device.Push "d"
+                        do! screen device "adaptad"
+                        device.Push "\u0015"
                         do! screen device "Steer this turn"
+                        device.Push "y"
+                        let! single = next ()
+                        Expect.equal single (SessionCommand.Approve("first", Approve)) "only y answered"
+                        do! screen device "check second"
+                        device.Push "a"
+                        let! a1 = next ()
+                        let! a2 = next ()
+
+                        Expect.equal
+                            [ a1; a2 ]
+                            [
+                                SessionCommand.Approve("second", Approve)
+                                SessionCommand.Approve("fourth", Approve)
+                            ]
+                            "approve the remaining shell requests"
+
+                        do! screen device "check third"
+                        device.Push "d"
+                        let! d1 = next ()
+                        let! d2 = next ()
+
+                        Expect.equal
+                            [ d1; d2 ]
+                            [
+                                SessionCommand.Approve("third", Deny None)
+                                SessionCommand.Approve("fifth", Deny None)
+                            ]
+                            "deny every undecided request"
+
+                        do! screen device "Deciding"
                         device.Push "/exit\r"
                         let! code = run.WaitAsync(TimeSpan.FromSeconds 4.)
                         Expect.equal code 0 "detached"
+                        Expect.equal requests.Reader.Count 0 "no duplicate decisions"
 
                         Expect.isFalse
                             (device.Output.Contains("?1049", StringComparison.Ordinal))
@@ -1490,13 +2053,16 @@ let private views =
 
                         let subscribe _ after token =
                             cursors.Add after
-                            let events = Channel.CreateBounded<ServerEvent> 3
+                            let events = Channel.CreateBounded<ServerEvent> 5
                             let emit event = events.Writer.TryWrite event |> ignore
 
                             match cursors.Count with
                             | 1 ->
                                 emit (ServerEvent.Snapshot snapshot)
                                 emit (ServerEvent.EntryCommitted(entry 3L (Event.Input(User, "prompt", []))))
+                                emit (ServerEvent.Delta("root", "root-"))
+                                emit (ServerEvent.Delta("worker", "hidden-child"))
+                                emit (ServerEvent.Delta("root", "answer"))
                             | 2 ->
                                 emit (
                                     ServerEvent.Snapshot
@@ -1507,6 +2073,9 @@ let private views =
                                             pendingApprovals = Map [ "q", approval "q" ]
                                         }
                                 )
+
+                                emit (ServerEvent.Delta("worker", "hidden-child"))
+                                emit (ServerEvent.Completed(Outcome.Finished "final root answer"))
                             | 3 ->
                                 emit (
                                     ServerEvent.Snapshot
@@ -1555,7 +2124,14 @@ let private views =
                             ]
                             "no command replay"
 
-                        Expect.stringContains (output.ToString()) "History changed" "visible rewind"
+                        let text = output.ToString()
+                        Expect.stringContains text "History changed" "visible rewind"
+                        Expect.stringContains text "root-answer" "root stream is contiguous"
+                        Expect.stringContains text "final root answer" "child deltas do not suppress the final answer"
+
+                        Expect.isFalse
+                            (text.Contains("hidden-child", StringComparison.Ordinal))
+                            "line mode hides child deltas"
                     })
         ]
 

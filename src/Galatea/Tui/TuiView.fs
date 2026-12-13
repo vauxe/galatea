@@ -47,6 +47,7 @@ type internal UiAction =
     | Choose of Completion option
     | Scroll of int
     | Decide of string * ApprovalDecision
+    | DecideBatch of toolName: string option * ApprovalDecision
     | Stage of StageAction
 
 module internal TuiView =
@@ -212,7 +213,7 @@ module internal TuiView =
         |> Ui.key "transcript"
         |> Ui.bind (fun b -> b.Wheel <- Some(fun delta _ -> act (UiAction.Scroll delta)))
 
-    let private composer (p: TerminalPalette) (s: TuiState) approval height act =
+    let private composer (p: TerminalPalette) (s: TuiState) approval canBatch height act =
         let edit = UiAction.Edit >> act
         let editor = s.editor
 
@@ -251,18 +252,22 @@ module internal TuiView =
 
             match approval with
             | None -> ()
-            | Some(key, _, deciding) ->
-                let decide text decision =
+            | Some(key, (request: ApprovalRequest), deciding) ->
+                let decide text action =
                     b.Bind(
                         KeyPress.Of(Key.Character text),
                         (fun () ->
                             if not deciding then
-                                act (UiAction.Decide(key, decision))),
+                                act action),
                         BindingRole.StandaloneText
                     )
 
-                decide "Y" Approve
-                decide "N" (Deny None)
+                decide "Y" (UiAction.Decide(key, Approve))
+                decide "N" (UiAction.Decide(key, Deny None))
+
+                if canBatch then
+                    decide "A" (UiAction.DecideBatch(Some request.toolName, Approve))
+                    decide "D" (UiAction.DecideBatch(None, Deny None))
 
         Ui.editor
             {
@@ -307,31 +312,54 @@ module internal TuiView =
             else string h.status
 
         let model = if m.model = "" then "/setup" else m.model
-        let counts = $"  {h.activeChildren.Length} agents  {h.activeProcs.Length} procs"
         let color = if h.pendingApprovals.IsEmpty then p.Accent else p.Attention
+
+        let count n noun =
+            let suffix = if n = 1 then "" else "s"
+            Ui.span $" {n} {noun}{suffix} " (Style.foreground p.Muted)
 
         Ui.spans
             Ellipsis
             [
                 [
                     Ui.span $" {status} " (Style.foreground color |> Style.withAttributes TextAttributes.Bold)
+                    match s.focusedAgent with
+                    | Some agent ->
+                        Ui.span
+                            (Cli.display $" @{TranscriptPresentation.excerpt 22 agent} ")
+                            (Style.foreground p.Accent)
+                    | None -> ()
+                    if not h.activeChildren.IsEmpty then
+                        count h.activeChildren.Length "agent"
+                    if not s.childTools.IsEmpty then
+                        count s.childTools.Count "tool"
+                    if not s.childStreaming.IsEmpty then
+                        Ui.span $" {s.childStreaming.Count} streaming " (Style.foreground p.Muted)
                     Ui.span (Cli.display $" {title} · {id}  {model}  {mode}") (Style.foreground p.Foreground)
-                    if width > 50 then
-                        Ui.span counts (Style.foreground p.Muted)
+                    if width > 50 && not h.activeProcs.IsEmpty then
+                        count h.activeProcs.Length "proc"
                 ]
             ]
         |> Ui.fixedHeight 1
 
-    let private tray (p: TerminalPalette) height (s: TuiState) approval =
+    let private tray (p: TerminalPalette) height (s: TuiState) approval canBatch =
         Ui.vertical
             [
                 match approval with
                 | None -> ()
-                | Some(_, a, deciding) ->
+                | Some(_, (a: ApprovalRequest), deciding) ->
                     let count = s.history.pendingApprovals.Count
                     let depth = if count > 1 then $"(1/{count}) " else ""
-                    let keys = if deciding then "Deciding…" else "[y] Approve  [n] Deny"
-                    yield line p.Attention $" {depth}{a.agentName} · {a.toolName}   {keys}"
+
+                    let heading =
+                        if deciding then
+                            $"{a.agentName} · {a.toolName}   Deciding…"
+                        elif canBatch then
+                            $"{a.agentName}   [y] Approve  [n] Deny  [a] Approve {a.toolName}  [d] Deny all"
+                        else
+                            $"{a.agentName} · {a.toolName}   [y] Approve  [n] Deny"
+
+                    yield line p.Attention $" {depth}{heading}"
 
                     for value in [ a.action; a.reason ] do
                         yield
@@ -377,12 +405,13 @@ module internal TuiView =
                 palette
 
         let approval = TuiState.currentApproval s
+        let canBatch = s.editor.Length = 0 && TuiState.undecidedApprovalCount s > 1
 
         let dock =
             Ui.vertical
                 [
-                    tray p height s approval
-                    composer p s approval (max 1 (height - 5)) act
+                    tray p height s approval canBatch
+                    composer p s approval canBatch (max 1 (height - 5)) act
                     if height >= 10 then
                         line p.Muted " Enter send   Alt+Enter newline   Tab complete   Ctrl+E edit   /help"
                 ]

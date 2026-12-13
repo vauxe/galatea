@@ -983,7 +983,7 @@ let logs (client: EngineClient) id follow ct =
 
             while not ct.IsCancellationRequested do
                 match! nextEvent stream with
-                | ServerEvent.Delta(_, text) ->
+                | ServerEvent.Delta("root", text) ->
                     streaming <- true
                     Console.Write(display text)
                 | ServerEvent.EntryCommitted e ->
@@ -1002,6 +1002,7 @@ let logs (client: EngineClient) id follow ct =
                         streaming <- false
 
                     Console.WriteLine(display (boardTitle entry + " · " + entry.text))
+                | ServerEvent.Delta _
                 | ServerEvent.Snapshot _
                 | ServerEvent.ToolEvent _
                 | ServerEvent.ApprovalResolved _

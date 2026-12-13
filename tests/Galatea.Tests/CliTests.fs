@@ -825,51 +825,63 @@ let private administration =
                     let! healthy = run tmp.Root 0 [ "doctor" ]
                     Expect.stringContains healthy "provider local credentials  ok" "valid key"
                 }
-            testSequenced
-            <| testCaseTask "logs --follow ends a streaming line once for consecutive board posts" (fun () ->
-                task {
-                    use tmp = new TempDir()
-                    use engine = new SessionEngine(tmp.Root, ServerTests.config "http://127.0.0.1/")
-                    let client = InProcessEngineClient.create engine
-                    let ct = CancellationToken.None
-                    let! session = client.createSession (ServerTests.create (tmp.Dir "repo")) ct
-                    let id = session.meta.id
-                    let! snapshot = client.getHistory id 0L ct
+            for scenario, deltas in
+                [
+                    "ends a streaming line once for consecutive board posts", [ ServerEvent.Delta("root", "partial") ]
+                    "keeps interleaved child streams out of root output",
+                    [
+                        ServerEvent.Delta("worker-1", "before")
+                        ServerEvent.Delta("root", "par")
+                        ServerEvent.Delta("worker-2", "between")
+                        ServerEvent.Delta("root", "tial")
+                        ServerEvent.Delta("worker-1", "after")
+                    ]
+                ] do
+                testSequenced
+                <| testCaseTask ("logs --follow " + scenario) (fun () ->
+                    task {
+                        use tmp = new TempDir()
+                        use engine = new SessionEngine(tmp.Root, ServerTests.config "http://127.0.0.1/")
+                        let client = InProcessEngineClient.create engine
+                        let ct = CancellationToken.None
+                        let! session = client.createSession (ServerTests.create (tmp.Dir "repo")) ct
+                        let id = session.meta.id
+                        let! snapshot = client.getHistory id 0L ct
 
-                    for text in [ "one"; "two" ] do
-                        let! _ = client.sendCommand id (SessionCommand.BoardPost([], text)) ct
-                        ()
-
-                    let! posts = client.getBoard id 0L ct
-
-                    let subscribe _ _ _ =
-                        [
-                            ServerEvent.Snapshot snapshot
-                            ServerEvent.Delta("root", "partial")
-                            yield! List.map ServerEvent.BoardPosted posts
-                        ]
-                        |> System.Linq.AsyncEnumerable.ToAsyncEnumerable
-
-                    let follow () =
-                        task {
-                            let! _ = Cli.logs { client with subscribe = subscribe } id true ct
+                        for text in [ "one"; "two" ] do
+                            let! _ = client.sendCommand id (SessionCommand.BoardPost([], text)) ct
                             ()
-                        }
 
-                    use output = new StringWriter()
-                    let original = Console.Out
+                        let! posts = client.getBoard id 0L ct
 
-                    try
-                        Console.SetOut output
-                        do! TestSupport.throwsTask<EndOfStreamException> follow "end of fixture"
-                    finally
-                        Console.SetOut original
+                        let subscribe _ _ _ =
+                            [
+                                ServerEvent.Snapshot snapshot
+                                yield! deltas
+                                yield! List.map ServerEvent.BoardPosted posts
+                            ]
+                            |> System.Linq.AsyncEnumerable.ToAsyncEnumerable
 
-                    Expect.equal
-                        (output.ToString())
-                        "partial\nBoard #1 · user · one\nBoard #2 · user · two\n"
-                        "no blank line"
-                })
+                        let follow () =
+                            task {
+                                let! _ = Cli.logs { client with subscribe = subscribe } id true ct
+                                ()
+                            }
+
+                        use output = new StringWriter()
+                        let original = Console.Out
+
+                        try
+                            Console.SetOut output
+                            do! TestSupport.throwsTask<EndOfStreamException> follow "end of fixture"
+                        finally
+                            Console.SetOut original
+
+                        Expect.equal
+                            (output.ToString())
+                            "partial\nBoard #1 · user · one\nBoard #2 · user · two\n"
+                            "no blank line"
+                    })
             testCaseTask "stream-json returns on pre-start media validation failure"
             <| fun () ->
                 task {

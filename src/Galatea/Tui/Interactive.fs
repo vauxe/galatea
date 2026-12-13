@@ -78,7 +78,7 @@ module Interactive =
                                 pending <- pending.Remove key
                         elif running then
                             match! Cli.nextEvent stream with
-                            | ServerEvent.Delta(_, text) ->
+                            | ServerEvent.Delta("root", text) ->
                                 Console.Write(Cli.display text)
                                 streaming <- true
                             | ServerEvent.Completed outcome ->
@@ -103,6 +103,7 @@ module Interactive =
                             | ServerEvent.BoardPosted entry ->
                                 Console.Error.WriteLine(Cli.display (Cli.boardTitle entry + " · " + entry.text))
                             | ServerEvent.EntryCommitted e -> cursor <- max cursor e.seq
+                            | ServerEvent.Delta _
                             | ServerEvent.Error _
                             | ServerEvent.Snapshot _
                             | ServerEvent.ToolEvent(_, ToolEvent.Finished _)
@@ -337,6 +338,53 @@ module Interactive =
             else
                 true, { cleared with images = [] }
 
+    let private sendControl (client: EngineClient) id command token =
+        task {
+            try
+                match! client.sendCommand id command token with
+                | CommandReply.Refused e -> return Some e
+                | CommandReply.Accepted -> return None
+                | CommandReply.Answer _
+                | CommandReply.BoardPosted _
+                | CommandReply.Forked _ -> return Some "Unexpected reply."
+            // boundary: Return transport failures to the terminal owner.
+            with ex ->
+                return Some ex.Message
+        }
+
+    let private sendBatch client id decision (keys: string list) (token: CancellationToken) =
+        task {
+            // One dispatcher starts requests in FIFO order and collects failures as slots free up.
+            let active = ResizeArray<Task<string * string option>>()
+            let failures = ResizeArray<string * string>()
+
+            let send key =
+                task {
+                    let! problem = sendControl client id (SessionCommand.Approve(key, decision)) token
+                    return key, problem
+                }
+
+            let collect () =
+                task {
+                    let! finished = Task.WhenAny active
+                    active.Remove finished |> ignore
+                    let! key, problem = finished
+                    problem |> Option.iter (fun error -> failures.Add(key, error))
+                }
+
+            for key in keys do
+                if active.Count = 8 then
+                    do! collect ()
+
+                if not token.IsCancellationRequested then
+                    active.Add(send key)
+
+            while active.Count > 0 do
+                do! collect ()
+
+            return failures
+        }
+
     let internal runTerminal
         home
         remote
@@ -369,20 +417,8 @@ module Interactive =
             let token = lifetime.Token
             let tasks = ResizeArray<Task>()
 
-            let track (work: Task) =
-                tasks.RemoveAll(fun t ->
-                    let completed = t.IsCompleted
-
-                    if completed && t.IsFaulted then
-                        ignore t.Exception
-
-                    completed)
-                |> ignore
-
-                tasks.Add work
-
             let start (work: unit -> Task<unit>) =
-                Task.Run(Func<Task>(fun () -> work () :> Task)) |> track
+                Task.Run(Func<Task>(fun () -> work () :> Task)) |> tasks.Add
 
             let runner = AvatarDirectorRunner 120.
             let mutable stage = Backdrop.Off
@@ -405,10 +441,20 @@ module Interactive =
                 frame
 
             let beforeFrame () =
+                // Sweep once per frame, even when one keystroke sends many decisions.
+                tasks.RemoveAll(fun t ->
+                    let completed = t.IsCompleted
+
+                    if completed && t.IsFaulted then
+                        ignore t.Exception
+
+                    completed)
+                |> ignore
+
                 match stage.BeforeFrame() with
                 | Some problem ->
                     tell problem
-                    track (stage.Close())
+                    tasks.Add(stage.Close())
                     stage <- Backdrop.Off
                     true
                 | None -> false
@@ -502,7 +548,7 @@ module Interactive =
                         do!
                             post (fun () ->
                                 if revision = appearance then
-                                    track (stage.Close())
+                                    tasks.Add(stage.Close())
                                     stage <- Backdrop.Off
                                     themes <- catalog
 
@@ -530,32 +576,38 @@ module Interactive =
 
                 start (fun () ->
                     task {
-                        let! problem =
-                            task {
-                                try
-                                    match! client.sendCommand id command token with
-                                    | CommandReply.Refused e -> return Some e
-                                    | CommandReply.Accepted -> return None
-                                    | CommandReply.Answer _
-                                    | CommandReply.BoardPosted _
-                                    | CommandReply.Forked _ -> return Some "Unexpected reply."
-                                // boundary: Return transport failures to the terminal owner.
-                                with ex ->
-                                    return Some ex.Message
-                            }
+                        let! problem = sendControl client id command token
 
-                        do!
-                            post (fun () ->
-                                // An accepted answer can arrive before ApprovalResolved on the SSE stream.
-                                if key = "" || problem.IsSome || state.meta.id <> id then
+                        // Accepted approvals clear via ApprovalResolved on the SSE stream.
+                        if key = "" || problem.IsSome then
+                            do!
+                                post (fun () ->
                                     state <-
                                         { state with
                                             deciding = state.deciding.Remove(id, key)
                                         }
 
-                                if state.meta.id = id then
-                                    problem |> Option.iter tell)
+                                    if state.meta.id = id then
+                                        problem |> Option.iter tell)
                     })
+
+            let reportBatchFailures id (failures: ResizeArray<string * string>) () =
+                if state.meta.id = id then
+                    let mutable deciding = state.deciding
+
+                    for key, _ in failures do
+                        deciding <- deciding.Remove(id, key)
+
+                    state <- { state with deciding = deciding }
+                    let first = snd failures[0]
+
+                    let message =
+                        if failures.Count = 1 then
+                            first
+                        else
+                            $"{failures.Count} approvals failed: {first}"
+
+                    tell message
 
             let execute (line: string) shortcut =
                 if busy then
@@ -596,6 +648,12 @@ module Interactive =
                             | CommandEffect.Info message -> tell message
                             | CommandEffect.Panel(kind, title, text) -> state <- TuiState.panel kind title text state
                             | CommandEffect.Search query -> state <- TuiState.search query state
+                            | CommandEffect.FocusAgent target ->
+                                state <- TuiState.focusAgent target state
+
+                                match target with
+                                | Some agent -> tell $"Following root and {agent}."
+                                | None -> tell "Following root only."
                             | CommandEffect.Draft text -> state <- TuiState.edit (TextEditor text) state
                             | CommandEffect.Paste text -> state <- TuiState.edit (state.editor.Insert text) state
                             | CommandEffect.Attach image ->
@@ -684,9 +742,31 @@ module Interactive =
                             }
                     | UiAction.Decide(key, decision) ->
                         match TuiState.currentApproval state with
-                        | Some(id, _, false) when id = key -> control (SessionCommand.Approve(key, decision)) key
+                        | Some(id, _, false) when id = key ->
+                            control (SessionCommand.Approve(key, decision)) key
+                            state <- TuiState.stream state
                         | Some _
                         | None -> ()
+                    | UiAction.DecideBatch(toolName, decision) ->
+                        let id = state.meta.id
+
+                        let matches key =
+                            TuiState.isUndecided state key
+                            && Option.forall (fun name -> name = state.history.pendingApprovals[key].toolName) toolName
+
+                        let keys = List.filter matches state.approvalOrder
+
+                        if not keys.IsEmpty then
+                            let deciding = List.fold (fun acc key -> Set.add (id, key) acc) state.deciding keys
+                            state <- TuiState.stream { state with deciding = deciding }
+
+                            start (fun () ->
+                                task {
+                                    let! failures = sendBatch client id decision keys token
+
+                                    if failures.Count > 0 then
+                                        do! post (reportBatchFailures id failures)
+                                })
                     | UiAction.Choose popup -> state <- { state with completion = popup }
                     | UiAction.Complete ->
                         match state.completion with
