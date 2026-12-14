@@ -125,6 +125,50 @@ let private io =
     testList
         "integration.journal"
         [
+            testCaseTask "opening a root with missing history never initializes a replacement"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let path = tmp.Path "sessions/root/history.jsonl"
+
+                    do!
+                        task {
+                            use writer = SessionWriter.Create(tmp.Root, meta "root") |> ok
+                            do! writeAll writer [ input "original"; answer ]
+                            writer.AppendBoardPost(2L, "user", [], "post") |> ignore
+                        }
+
+                    File.Delete path
+                    let opened = SessionWriter.OpenExisting(tmp.Root, "root")
+                    Expect.equal (Result.map ignore opened) (Error "File not found.") "missing history"
+                    Expect.isFalse (File.Exists path) "history stays missing"
+
+                    Expect.throwsT<FileNotFoundException>
+                        (fun () -> SessionWriter.OpenExistingOrThrow(tmp.Root, "root") |> ignore)
+                        "lease released and ENOENT preserved"
+                }
+
+            testCaseTask "child append refuses to recreate a deleted history at a later sequence"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+
+                    let child =
+                        { meta "worker" with
+                            role = SessionRole.Child
+                            parentId = Some "root"
+                            childName = Some "worker"
+                        }
+
+                    use writer = SessionWriter.Create(tmp.Root, child) |> ok
+                    let! first = writer.Append(input "original")
+                    let path = Path.Combine(writer.SessionDir, "history.jsonl")
+                    File.Delete path
+                    do! throwsTask<FileNotFoundException> (fun () -> writeAll writer [ answer ]) "missing history"
+                    Expect.isFalse (File.Exists path) "no sequence-two file"
+                    Expect.equal (writer.Entries()) [ first ] "failed append never published"
+                }
+
             testCaseTask "child history releases idle descriptors but retains its lease and recovers appends"
             <| fun () ->
                 task {
@@ -695,7 +739,7 @@ let private io =
                         "file", "Expected a session directory."
                         "link", "Expected a session directory."
                     ] do
-                    Expect.equal (Journal.readRoot tmp.Root id) (Error reason) "reader"
+                    Expect.equal (Storage.protect (fun () -> Journal.readRoot tmp.Root id)) (Error reason) "reader"
                     Expect.equal (SessionWriter.OpenExisting(tmp.Root, id) |> Result.map ignore) (Error reason) "writer"
                     Expect.equal (mode sessions) 0o755 "no partial chmod"
             }
@@ -853,6 +897,24 @@ let private io =
                     File.Delete path
                     do! rejectsFifo path read
                 }
+            testCaseTask "rewind zero clears an unsettled conversation while preserving initial board posts"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
+                    let initial = writer.AppendBoardPost(0L, "user", [], "keep")
+                    do! writeAll writer [ input "failed" ]
+                    writer.AppendBoardPost(1L, "user", [], "drop") |> ignore
+                    Expect.isFalse (History.isSettledCutpoint (writer.Entries()) 0L) "zero is not a cutpoint"
+                    Expect.isError (Journal.forkSession tmp.Root "s" 0L (meta "fork")) "no fork at zero"
+
+                    let! reset = writer.Append(Event.Rewind 0L)
+                    Expect.equal reset.seq 2L "reset is append-only"
+                    Expect.isEmpty (History.activePath (writer.Entries())) "empty conversation"
+                    Expect.equal (writer.ReadBoard()) [ initial ] "live board"
+                    Expect.equal (Journal.readBoard writer.SessionDir) (Ok [ initial ]) "replayed board"
+                }
+
             testCaseTask "rejected rewinds and mismatched metadata leave the writer usable"
             <| fun () ->
                 task {
@@ -864,7 +926,7 @@ let private io =
                     let events = [ input "hello"; answer; model (calls [ read "pending" ]) ]
                     do! writeAll writer events
 
-                    for target in [ 1L; 3L; 99L ] do
+                    for target in [ -1L; 1L; 3L; 99L ] do
                         do!
                             throwsTask<ArgumentException>
                                 (fun () ->

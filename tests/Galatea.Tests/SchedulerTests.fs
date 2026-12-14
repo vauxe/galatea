@@ -478,6 +478,54 @@ let private timers =
                             "reservation released"
                 }
 
+            testSequenced
+            <| testCaseTask "a template change during the Git probe cannot split the launch decision" (fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let home = tmp.Dir "state"
+                    let job = entry tmp future
+                    do! AgentsTests.initRepo job.session.cwd
+                    tmp.Write "state/agents/job.md" "---\nmodel: before\n---\nOriginal" |> ignore
+
+                    tmp.Write "replacement" "---\nmodel: after\nreadonly: true\n---\nReplacement"
+                    |> ignore
+
+                    let git =
+                        tmp.Write
+                            "bin/git"
+                            """#!/bin/sh
+PATH=${PATH#*:}
+case " $* " in
+  *" rev-parse "*) if [ -f ../replacement ]; then mv ../replacement ../state/agents/job.md; fi ;;
+esac
+exec git "$@"
+"""
+
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                    let original = Environment.GetEnvironmentVariable "PATH"
+
+                    try
+                        Environment.SetEnvironmentVariable("PATH", tmp.Path "bin" + ":" + original)
+                        use engine = new SessionEngine(home, Config.parseConfig "{}"B |> ok)
+                        use scheduler = new Scheduler(home, engine)
+
+                        let session =
+                            { job.session with
+                                template = Some "job"
+                                model = None
+                            }
+
+                        do! add scheduler { job with session = session }
+                        let! reply = scheduler.Manage(ScheduleOp.Run job.id, ct)
+                        let! snapshot = engine.GetHistory(started reply, 0L, ct)
+                        Expect.isFalse (File.Exists(tmp.Path "replacement")) "probe changed the template"
+                        Expect.equal snapshot.meta.model "before" "original model"
+                        Expect.isFalse snapshot.meta.readOnly "original permissions"
+                        Expect.isSome snapshot.meta.worktree "writable schedule isolated"
+                    finally
+                        Environment.SetEnvironmentVariable("PATH", original)
+                })
+
             fixture "writable git sessions run in worktrees, read-only sessions stay in place"
             <| fun tmp home engine listener ->
                 task {

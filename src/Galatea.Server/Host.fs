@@ -87,10 +87,6 @@ module private Http =
 
     let middleware (secret: byte[]) (ctx: HttpContext) (next: RequestDelegate) : Task =
         task {
-            let sessionRoute () =
-                ctx.Request.Path.StartsWithSegments(PathString "/v1/sessions")
-                && ctx.Request.RouteValues.ContainsKey "id"
-
             try
                 if tcp ctx then
                     let bound =
@@ -126,12 +122,11 @@ module private Http =
             | :? IOException when ctx.RequestAborted.IsCancellationRequested -> ()
             | :? FileNotFoundException
             | :? DirectoryNotFoundException as e -> do! error ctx 404 e.Message
-            // Session reads report a concurrent deletion as a conflict. After deletion,
-            // the journal carries ENOENT through a string Result.
-            | :? IOException as e when e.Message = "Session is being deleted." && sessionRoute () ->
-                do! error ctx 409 e.Message
-            | :? IOException as e when e.Message = "File not found." && sessionRoute () ->
-                do! error ctx 404 "Session not found."
+            | :? SessionErrorException as e ->
+                match e.Kind with
+                | SessionErrorKind.NotFound -> do! error ctx 404 "Session not found."
+                | SessionErrorKind.Busy
+                | SessionErrorKind.Deleting -> do! error ctx 409 e.Message
             // boundary: never expose internal exception details or write JSON into an open SSE stream.
             | ex ->
                 Console.Error.WriteLine(ex.Message)

@@ -213,6 +213,62 @@ let private compaction =
     testList
         "unit.compaction"
         [
+            testTask "proactive summary spend can exhaust the budget before inference" {
+                for shrinks in [ true; false ] do
+                    let s = Scenario(past, [ doneTurn ])
+
+                    let ports =
+                        { s.Ports with
+                            summarize = fun _ _ _ -> Task.FromResult(Ok("saved", Some usage))
+                            estimate = fun ctx _ -> if shrinks && ctx.summary.IsSome then 1L else 3L
+                            budgetStatus =
+                                fun () ->
+                                    if s.Spend.IsEmpty then
+                                        BudgetStatus.Ok
+                                    else
+                                        BudgetStatus.Exhausted
+                        }
+
+                    let! outcome = s.Run(ports, threshold = 2L)
+                    Expect.equal outcome Outcome.Exhausted "summary consumed the remaining budget"
+                    Expect.equal s.Spend [ usage ] "charged once even if discarded"
+
+                    Expect.equal
+                        s.Events
+                        [
+                            if shrinks then
+                                Event.Compaction(2L, "saved", Some usage)
+                        ]
+                        "durable cut"
+
+                    Expect.isEmpty s.Requests "no main inference"
+            }
+            testTask "reactive compaction rechecks the budget before retrying" {
+                let s = Scenario(past, [])
+                let mutable attempts = 0
+
+                let infer _ _ _ =
+                    attempts <- attempts + 1
+                    Task.FromResult(limit "overflow")
+
+                let budget () =
+                    if s.Events.IsEmpty then
+                        BudgetStatus.Ok
+                    else
+                        BudgetStatus.Exhausted
+
+                let! outcome =
+                    s.Run(
+                        { s.Ports with
+                            infer = infer
+                            budgetStatus = budget
+                        }
+                    )
+
+                Expect.equal outcome Outcome.Exhausted "budget exhausted during the drop"
+                Expect.equal attempts 1 "no retry"
+            }
+
             testTask "proactive compaction keeps the latest tool turn intact" {
                 let old = [ input "old"; answer ]
 
@@ -247,6 +303,33 @@ let private compaction =
 
                 let! outcome = s.Run({ s.Ports with summarize = summarize }, threshold = 1L)
                 Expect.equal outcome (Outcome.Failed "offline") "summary failure"
+                Expect.isEmpty s.Events "no compaction"
+                Expect.isEmpty s.Requests "no inference"
+            }
+            testTask "a failing summary that exhausts the budget still reports the summary failure" {
+                let s = Scenario(past, [])
+                let mutable exhausted = false
+
+                let summarize _ _ _ =
+                    exhausted <- true
+                    Task.FromResult(Error(InferError.Other "summary refused"))
+
+                let budget () =
+                    if exhausted then
+                        BudgetStatus.Exhausted
+                    else
+                        BudgetStatus.Ok
+
+                let! outcome =
+                    s.Run(
+                        { s.Ports with
+                            summarize = summarize
+                            budgetStatus = budget
+                        },
+                        threshold = 1L
+                    )
+
+                Expect.equal outcome (Outcome.Failed "summary refused") "preserve summary error"
                 Expect.isEmpty s.Events "no compaction"
                 Expect.isEmpty s.Requests "no inference"
             }

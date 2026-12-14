@@ -873,6 +873,22 @@ exec /bin/sleep 30
                     let call id name =
                         TurnBlock.Call { id = id; name = name; args = "{}" }
 
+                    let native id name =
+                        let scope =
+                            {
+                                provider = "openai"
+                                model = "m"
+                                accountDigest = "a"
+                                prefixDigest = None
+                            }
+
+                        let payload =
+                            sprintf """{"type":"function_call","call_id":"%s","name":"%s","arguments":"{}"}""" id name
+
+                        TurnBlock.Content(ContentBlock.Opaque(scope, payload))
+
+                    let text = TurnBlock.Content(ContentBlock.Text "visible")
+
                     let turn calls =
                         Event.ModelTurn(TurnContent.ToolCalls calls, None)
 
@@ -886,7 +902,15 @@ exec /bin/sleep 30
                     for event in
                         [
                             Event.Input(User, "earlier", [])
-                            turn [ call "private" "memory"; call "kept" "read"; call "prompt" "ask_user" ]
+                            turn
+                                [
+                                    text
+                                    native "private" "memory"
+                                    call "private" "memory"
+                                    native "kept" "read"
+                                    call "kept" "read"
+                                    call "prompt" "ask_user"
+                                ]
                             result "private"
                             result "kept"
                             result "prompt"
@@ -917,7 +941,12 @@ exec /bin/sleep 30
                     let entries = Journal.readEntries (tmp.Path("sessions/" + child.id)) |> ok
                     Expect.equal entries.Length 5 "settled prefix"
                     Expect.equal (History.repair entries) [] "paired"
-                    Expect.equal entries[3].event (turn [ call "kept" "read" ]) "only shared call"
+
+                    Expect.equal
+                        entries[3].event
+                        (turn [ text; call "kept" "read" ])
+                        "visible text and shared call only"
+
                     Expect.equal entries[4].event (result "kept") "only shared output"
                 }
 
@@ -932,9 +961,90 @@ exec /bin/sleep 30
                     let! created = Agents.createWorktree alias.FullName repo "worker" None env ct
                     let tree = ok created
                     Expect.equal (Path.GetDirectoryName tree.path) (Path.Combine(home, "worktrees")) "real home"
-                    let! removed = Agents.cleanup alias.FullName tree env false
+                    let! removed = Agents.cleanup alias.FullName tree env
                     ignore (ok removed)
                     Expect.isFalse (Directory.Exists tree.path) "managed path recognized"
+                }
+
+            testCaseTask "nested worktrees use the spawning HEAD and survive removal of the parent checkout"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = session tmp
+                    do! initRepo root.cwd
+
+                    let run _ _ _ =
+                        Task.FromResult(Outcome.Finished "done")
+
+                    let checkout (agents: AgentTree) name =
+                        task {
+                            let! child = agents.Spawn { spawn name with worktree = true }
+                            let! _ = wait agents WaitMode.All
+                            return ok child
+                        }
+
+                    use parents = new AgentTree(tmp.Root, env, root, 0, [], run, ct)
+                    let! parent = checkout parents "parent"
+                    do! importRevision root.cwd "main" "from refs/heads/main^0\n"
+                    use children = new AgentTree(tmp.Root, env, parent, 1, [], run, ct)
+                    let! child = checkout children "child"
+                    let tree = child.worktree.Value
+                    Expect.equal tree.baseRepo root.cwd "stable main checkout"
+                    Expect.equal tree.baseCommit parent.worktree.Value.baseCommit "parent HEAD after main advanced"
+
+                    let dirty = Path.Combine(child.cwd, "work")
+                    File.WriteAllText(dirty, "keep")
+                    let! removed = parents.Kill "parent"
+                    ok removed
+                    Expect.isFalse (Directory.Exists parent.cwd) "clean parent removed"
+                    let! kept = children.Kill "child"
+                    ok kept
+                    Expect.equal (File.ReadAllText dirty) "keep" "dirty child retained"
+                    let! sent = children.Send("child", "continue")
+                    ok sent
+                    let! _ = wait children WaitMode.All
+
+                    File.Delete dirty
+                    let! legacy = Agents.cleanup tmp.Root { tree with baseRepo = parent.cwd } env
+                    ok legacy
+                    Expect.isFalse (Directory.Exists child.cwd) "legacy cleanup rediscovers main"
+                    let! resumed = children.Send("child", "resume")
+                    ok resumed
+                    let! _ = wait children WaitMode.All
+                    Expect.isTrue (Directory.Exists child.cwd) "checkout recreated from main"
+                    let! cleaned = children.Kill "child"
+                    ok cleaned
+                    Expect.isFalse (Directory.Exists child.cwd) "clean child removed"
+                }
+
+            testCaseTask "a failed worktree listing only permits fallback to a stable checkout"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let repo = tmp.Dir "repo"
+                    do! initRepo repo
+
+                    let git =
+                        tmp.Write
+                            "bin/git"
+                            """#!/bin/sh
+PATH=${PATH#*:}
+case " $* " in *" worktree list "*) exit 1 ;; esac
+exec git "$@"
+"""
+
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                    let host = env.Add("PATH", tmp.Path "bin" + ":" + env["PATH"])
+                    let! created = Agents.createWorktree tmp.Root repo "parent" None host ct
+                    let parent = ok created
+                    Expect.equal parent.baseRepo repo "original checkout is a usable fallback"
+                    let! nested = Agents.createWorktree tmp.Root parent.path "child" None host ct
+                    Expect.isError nested "temporary parent cannot serve as baseRepo"
+
+                    Expect.equal
+                        (Directory.GetDirectories(tmp.Path "worktrees"))
+                        [| parent.path |]
+                        "no partial checkout"
                 }
 
             testCaseTask "kill and disposal skip busy children and checkouts no longer owned by the child"

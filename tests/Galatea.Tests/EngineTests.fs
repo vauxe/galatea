@@ -226,10 +226,52 @@ let private boardInputs (entries: Entry list) =
             | Event.Compaction _ -> ()
     ]
 
+let private pausedBoardWrite () =
+    let writing =
+        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let release =
+        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let pause file data =
+        ValueTask(
+            task {
+                writing.TrySetResult() |> ignore
+                do! release.Task.WaitAsync limit
+                do! Journal.writeBoard file data
+            }
+            :> Task
+        )
+
+    pause, writing, release
+
 let private boardTests =
     testList
         "e2e.board"
         [
+            testCaseTask "idle drain waits for a board post admitted without an active run"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let pause, writing, release = pausedBoardWrite ()
+
+                    use engine =
+                        new SessionEngine(tmp.Dir "home", Config.parseConfig "{}"B |> ok, Web.fetch, writeBoard = pause)
+
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let post = userPost engine root.meta.id [] "pending"
+
+                    try
+                        do! writing.Task.WaitAsync limit
+                        Expect.isFalse (engine.TryBeginIdleDrain()) "admitted write still in progress"
+                        Expect.equal (engine.ActiveSessionCount()) 1 "one writer"
+                    finally
+                        release.TrySetResult() |> ignore
+
+                    let! _ = post
+                    Expect.isTrue (engine.TryBeginIdleDrain()) "post published"
+                }
+
             testCaseTask "a paused board write leaves deltas, snapshots and child registration live"
             <| fun () ->
                 task {
@@ -237,21 +279,7 @@ let private boardTests =
                     let server, url = LoopbackHttp.listenHttp ()
                     use _listener = server
 
-                    let pending =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let release =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let pause file data =
-                        ValueTask(
-                            task {
-                                pending.TrySetResult() |> ignore
-                                do! release.Task.WaitAsync limit
-                                do! Journal.writeBoard file data
-                            }
-                            :> Task
-                        )
+                    let pause, pending, release = pausedBoardWrite ()
 
                     use engine =
                         new SessionEngine(tmp.Dir "home", full (config url), Web.fetch, writeBoard = pause)
@@ -1313,10 +1341,124 @@ let private schemas =
             }
         ]
 
+let private uploadImage (engine: SessionEngine) id mib =
+    let data = Array.zeroCreate (mib * 1024 * 1024)
+    "GIF89a"B.CopyTo(data, 0)
+    engine.UploadMedia(id, { bytes = data }, ct)
+
+let private refuseImageWindow (engine: SessionEngine) id media =
+    task {
+        match! engine.SendCommand(id, SessionCommand.UserInput("too many", media), ct) with
+        | CommandReply.Refused reason -> has reason "Conversation images exceed 16 MiB."
+        | CommandReply.Started _
+        | CommandReply.Accepted
+        | CommandReply.BoardPosted _
+        | CommandReply.Answer _
+        | CommandReply.Forked _ -> failtest "oversized input admitted"
+    }
+
+let private cancelMcp methodName =
+    testEngine $"caller cancellation during MCP {methodName} settles as cancelled" (fun cfg ->
+        let source =
+            {
+                name = "local"
+                readOnly = true
+                transport = McpTransport.Http cfg.providers.Head.baseUrl.Value
+            }
+
+        { full cfg with
+            mcpServers = [ source ]
+        })
+    <| fun _ server engine id ->
+        task {
+            use caller = new CancellationTokenSource()
+            let run = engine.RunHeadless(prompt id, caller.Token)
+
+            let receive expected =
+                task {
+                    let! request = accept server
+                    let! body = readBody request
+                    let rpc = JsonElement.Parse body
+                    Expect.equal (getString "method" rpc) expected "MCP request in flight"
+                    return request, rpc
+                }
+
+            let respond methodName result =
+                task {
+                    let! request, rpc = receive methodName
+                    let requestId = (property "id" rpc).GetRawText()
+
+                    reply
+                        request
+                        200
+                        "application/json"
+                        (sprintf """{"jsonrpc":"2.0","id":%s,"result":%s}""" requestId result)
+                }
+
+            do!
+                respond
+                    "initialize"
+                    """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}"""
+
+            let! notification, _ = receive "notifications/initialized"
+            reply notification 202 "application/json" ""
+
+            if methodName = "tools/call" then
+                do! respond "tools/list" """{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}"""
+                let! _ = exchange server (calls [ "mcp__local__echo", "{}" ])
+                ()
+
+            let! _ = receive methodName
+            caller.Cancel()
+            let! outcome = run.WaitAsync limit
+            Expect.equal outcome Outcome.Cancelled methodName
+
+            if methodName = "tools/call" then
+                let! ended = history engine id
+                let result = results ended |> List.exactlyOne
+                Expect.equal (result.isError, result.content) (true, "[Interrupted]") "paired interruption"
+        }
+
 let private operations =
     testList
         "e2e.engine"
         [
+            cancelMcp "tools/list"
+            cancelMcp "tools/call"
+
+            testEngine "shell exec rechecks a working directory redirected by a pre-hook" (fun cfg ->
+                { full cfg with
+                    preToolUseHooks = [ hook "shell" "mv current previous && ln -s locked current" ]
+                })
+            <| fun tmp server engine _ ->
+                task {
+                    tmp.Dir "repo/current" |> ignore
+                    let locked = tmp.Dir "repo/locked"
+
+                    let! session =
+                        engine.CreateSession(
+                            { create (tmp.Path "repo") with
+                                addDirs = [ locked, true ]
+                            },
+                            ct
+                        )
+
+                    let id = session.meta.id
+                    let run = engine.RunHeadless(prompt id, ct)
+
+                    let! _ =
+                        exchange server (calls [ "shell", """{"op":"exec","cwd":"current","cmd":"touch ran"}""" ])
+
+                    let! _ = exchange server (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.equal outcome (Outcome.Finished "done") "tool denial returned to model"
+                    let! ended = history engine id
+                    let result = results ended |> List.exactlyOne
+                    Expect.equal (result.isError, result.content) (true, "Read-only directory.") "post-hook scope"
+                    Expect.isTrue (Directory.Exists(tmp.Path "repo/previous")) "hook ran"
+                    Expect.isFalse (File.Exists(tmp.Path "repo/locked/ran")) "shell never launched"
+                }
+
             testEngine "Auto reads spill tails and user skills directly but never serves the audit log" id
             <| fun tmp server engine id ->
                 task {
@@ -2213,6 +2355,87 @@ let private operations =
                         events
                         [ ServerEvent.ProcsChanged [ proc ]; ServerEvent.ProcsChanged [] ]
                         "launch then cleanup before Completed"
+                }
+
+            testEngine "three 6 MiB images are refused before admission and the session stays usable" full
+            <| fun tmp server engine id ->
+                task {
+                    let! image = uploadImage engine id 6
+                    do! refuseImageWindow engine id [ image; image; image ]
+
+                    for invalid in [ { image with bytes = 1L }; { image with mimeType = "text/plain" } ] do
+                        let! reply = engine.SendCommand(id, SessionCommand.UserInput("bad", [ invalid ]), ct)
+                        Expect.isTrue reply.IsRefused "invalid reference"
+
+                    tmp.Write $"home/sessions/{id}/files/{image.fileId}" "" |> ignore
+
+                    let! empty =
+                        engine.SendCommand(id, SessionCommand.UserInput("empty", [ { image with bytes = 0L } ]), ct)
+
+                    Expect.isTrue empty.IsRefused "zero-length file"
+                    let! h = history engine id
+                    Expect.equal (h.entries, h.snapshotSeq) ([], 0L) "no input persisted"
+                    let run = engine.RunHeadless(prompt id, ct)
+                    let! _ = exchange server (answer "ready")
+                    let! outcome = run
+                    Expect.equal outcome (Outcome.Finished "ready") "normal follow-up"
+                }
+
+            testCaseTask "failed turns count toward the image window until rewind zero"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    // A missing model fails inference after the input commits.
+                    use engine = new SessionEngine(tmp.Dir "home", Config.parseConfig "{}"B |> ok)
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let id = root.meta.id
+                    let! image = uploadImage engine id 6
+
+                    let run () =
+                        engine.RunHeadless(
+                            { prompt id with
+                                media = [ image; image ]
+                            },
+                            ct
+                        )
+
+                    let! outcome = run ()
+                    Expect.isTrue outcome.IsFailed "failed inference"
+                    let! before = history engine id
+                    Expect.equal before.entries.Length 1 "unsettled input"
+                    do! refuseImageWindow engine id [ image ]
+                    let! after = history engine id
+                    Expect.equal after.entries before.entries "no follow-up appended"
+                    let! extra = uploadImage engine id 4
+                    do! command engine id (SessionCommand.UserInput("exactly 16", [ extra ]))
+                    let! full = idle engine id
+                    Expect.equal full.entries.Length 2 "limit is inclusive"
+                    do! command engine id (SessionCommand.Rewind 0L)
+                    let! _ = run ()
+                    let! reset = history engine id
+                    Expect.equal (reset.entries.Length, reset.snapshotSeq) (1, 4L) "old images no longer count"
+                }
+
+            testEngine "failed and retried summaries each charge the run exactly once" (fun cfg ->
+                { full cfg with compactAtTokens = 1L })
+            <| fun _ server engine id ->
+                task {
+                    let first = engine.RunHeadless(prompt id, ct)
+                    let! _ = exchange server (answer "initial response")
+                    let! _ = first
+                    let second = engine.RunHeadless(prompt id, ct)
+                    let! body = exchange server finish
+                    has body "tool_choice"
+                    let! failed = second.WaitAsync limit
+                    Expect.equal failed (Outcome.Failed "Empty summary.") "empty summary"
+                    Expect.equal engine.SpentTokens 10L "first turn and failed summary"
+
+                    let retry = engine.RunHeadless({ prompt id with maxTokens = Some 5L }, ct)
+                    let! body = exchange server (answer "saved")
+                    has body "tool_choice"
+                    let! outcome = retry.WaitAsync limit
+                    Expect.equal outcome Outcome.Exhausted "summary used the remaining run budget"
+                    Expect.equal engine.SpentTokens 15L "successful summary charged once"
                 }
 
             testEngine "btw leaves no bytes. Manual compaction, rewind, fork, media, rename and cursor" full
@@ -3539,21 +3762,7 @@ let private concurrency =
                     let home = tmp.Dir "home"
                     let cfg = Config.parseConfig "{}"B |> ok
 
-                    let writing =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let release =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let pause file data =
-                        ValueTask(
-                            task {
-                                writing.TrySetResult() |> ignore
-                                do! release.Task.WaitAsync limit
-                                do! Journal.writeBoard file data
-                            }
-                            :> Task
-                        )
+                    let pause, writing, release = pausedBoardWrite ()
 
                     use owner = new SessionEngine(home, cfg, Web.fetch, writeBoard = pause)
                     use other = new SessionEngine(home, cfg)
@@ -3811,7 +4020,46 @@ exec git "$@"
                     Expect.isEmpty (Directory.GetDirectories(tmp.Path "home/sessions")) "retry removed the family"
                 }
 
-            testEngine "delete cancels waiting tree, removes sessions, shared and dirty worktree" full
+            testCaseTask "delete removes clean worktrees and preserves commits ahead of the base"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let repo = tmp.Dir "repo"
+                    do! AgentsTests.initRepo repo
+                    use engine = new SessionEngine(tmp.Dir "home", Config.parseConfig "{}"B |> ok)
+
+                    for ahead in [ false; true ] do
+                        let! root = engine.CreateSession({ create repo with worktree = true }, ct)
+                        let tree = root.meta.worktree.Value
+
+                        if ahead then
+                            do! AgentsTests.importRevision tree.path tree.branch $"from refs/heads/{tree.branch}^0\n"
+
+                        do! engine.DeleteSession(root.meta.id, ct)
+                        Expect.equal (Directory.Exists tree.path) ahead "only clean, uncommitted checkout removed"
+                }
+
+            testCaseTask "a worktree removal failure does not strand shared or staged session directories"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let repo = tmp.Dir "repo"
+                    do! AgentsTests.initRepo repo
+                    use engine = new SessionEngine(tmp.Dir "home", Config.parseConfig "{}"B |> ok)
+                    let! root = engine.CreateSession({ create repo with worktree = true }, ct)
+                    Galatea.GitFixture.run repo [ "worktree"; "lock"; root.meta.cwd ]
+
+                    do!
+                        Galatea.TestSupport.throwsTask<IOException>
+                            (fun () -> engine.DeleteSession(root.meta.id, ct))
+                            "locked checkout reported"
+
+                    Expect.isTrue (Directory.Exists root.meta.cwd) "locked checkout remains"
+                    Expect.isEmpty (Directory.GetDirectories(tmp.Path "home/sessions")) "no hidden session"
+                    Expect.isFalse (Directory.Exists(tmp.Path $"home/shared/{root.meta.id}")) "shared removed"
+                }
+
+            testEngine "delete cancels a waiting tree and removes sessions and shared while preserving dirty work" full
             <| fun tmp server engine id ->
                 task {
                     do! AgentsTests.initRepo (tmp.Path "repo")
@@ -3834,12 +4082,13 @@ exec git "$@"
                         |> ok
                         |> List.find (fun m -> m.role = SessionRole.Child)
 
-                    File.WriteAllText(Path.Combine(child.cwd, "dirty"), "x")
+                    let dirty = Path.Combine(child.cwd, "dirty")
+                    File.WriteAllText(dirty, "x")
                     do! engine.DeleteSession(id, ct).WaitAsync limit
+                    Expect.equal (File.ReadAllText dirty) "x" "child work preserved"
 
                     for path in
                         [
-                            child.cwd
                             tmp.Path("home/sessions/" + child.id)
                             tmp.Path("home/sessions/" + id)
                             tmp.Path("home/shared/" + id)

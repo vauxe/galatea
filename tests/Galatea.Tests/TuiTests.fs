@@ -283,11 +283,26 @@ let private commands =
                         let! result = run line
                         Expect.isTrue result.IsInfo line
 
-                    for line in [ "/fork 1"; "/rewind 3"; "/fork oops"; "/resume nope" ] do
+                    for line in
+                        [
+                            "/fork 0"
+                            "/fork 1"
+                            "/rewind -1"
+                            "/rewind 3"
+                            "/fork oops"
+                            "/resume nope"
+                        ] do
                         let! result = SlashCommands.dispatch env client s line ct
                         Expect.isError result line
 
-                    for line in [ "/rewind 2"; "/rename Updated name"; "/compact"; "/compact racing tasks" ] do
+                    for line in
+                        [
+                            "/rewind 0"
+                            "/rewind 2"
+                            "/rename Updated name"
+                            "/compact"
+                            "/compact racing tasks"
+                        ] do
                         let! _ = run line
                         ()
 
@@ -300,6 +315,7 @@ let private commands =
                         [
                             SessionCommand.Fork 2L
                             SessionCommand.Fork 2L
+                            SessionCommand.Rewind 0L
                             SessionCommand.Rewind 2L
                             SessionCommand.Rename "Updated name"
                             SessionCommand.Compact None

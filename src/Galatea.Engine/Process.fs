@@ -42,6 +42,7 @@ type ProcessSummary =
 type ProcessContext =
     {
         launchCommand: string
+        cwd: string
         recentStdin: string
         recentOutput: string
     }
@@ -973,6 +974,7 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
         Sync.withLock gate (fun () ->
             {
                 launchCommand = req.cmd
+                cwd = req.cwd
                 recentStdin = fst (recentStdin.Text false)
                 recentOutput = fst (recentOutput.Text false)
             })

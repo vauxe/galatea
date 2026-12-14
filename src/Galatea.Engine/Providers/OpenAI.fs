@@ -219,6 +219,32 @@ let private responses req =
 
         output[index] <- value.Clone()
 
+    let requireCompleteCall value =
+        if tryGetString "status" value = Some "incomplete" then
+            invalid "Incomplete tool call."
+
+    let reconcile (terminalOutput: JsonElement) =
+        let count = terminalOutput.GetArrayLength()
+
+        for KeyValue(i, prior) in output do
+            if (i < 0 || i >= count) && getString "type" prior = "function_call" then
+                invalid "Conflicting completed call."
+
+        let mutable i = 0
+
+        for value in terminalOutput.EnumerateArray() do
+            match output.TryGetValue i with
+            | true, prior when getString "type" prior = "function_call" ->
+                requireCompleteCall value
+
+                for key in [ "type"; "call_id"; "name"; "arguments" ] do
+                    if getString key value <> getString key prior then
+                        invalid "Conflicting completed call."
+            | true, prior when (tryGetString "encrypted_content" prior).IsSome -> ()
+            | _ -> add i value
+
+            i <- i + 1
+
     let receive kind root =
         let index () =
             tryGetInt64 "output_index" root
@@ -265,16 +291,7 @@ let private responses req =
                 )
 
             spend <- tryGetProperty "usage" response |> Option.map (usage false)
-
-            listOrEmpty "output" id response
-            |> List.iteri (fun i value ->
-                match output.TryGetValue i with
-                | true, prior when getString "type" prior = "function_call" ->
-                    for key in [ "call_id"; "name"; "arguments" ] do
-                        if getString key value <> getString key prior then
-                            invalid "Conflicting completed call."
-                | true, prior when (tryGetString "encrypted_content" prior).IsSome -> ()
-                | _ -> add i value)
+            tryGetProperty "output" response |> Option.iter reconcile
         | "response.cancelled" -> invalid "Cancelled response."
         | _ -> ()
 
@@ -298,9 +315,7 @@ let private responses req =
             | "reasoning"
             | "web_search_call" -> native ()
             | "function_call" ->
-                if tryGetString "status" value = Some "incomplete" then
-                    invalid "Incomplete tool call."
-
+                requireCompleteCall value
                 native ()
 
                 blocks.Add(

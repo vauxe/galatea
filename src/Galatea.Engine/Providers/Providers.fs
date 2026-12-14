@@ -234,7 +234,7 @@ module Providers =
     let internal inferWithGate (dispatcher: ProviderDispatcher) gate opts ctx tools ct =
         dispatcher.Dispatch opts false (Some gate) ctx tools ct
 
-    let summarize (dispatcher: ProviderDispatcher) opts ctx tools ct =
+    let summarize (dispatcher: ProviderDispatcher) opts recordSpend ctx tools ct =
         task {
             let prompt =
                 "Summarize for continuation in four sections. Preserve the latest successful note.\nGoal & Verbatim Constraints\nLocked Decisions & Rejected Dead Ends\nModified Files / Git Anchors / Verified Test Refs\nNext Concrete Step"
@@ -249,6 +249,11 @@ module Providers =
             return
                 result
                 |> Result.bind (fun (turn, usage) ->
+                    // Successful summaries return usage to the loop for accounting.
+                    let failed reason =
+                        Option.iter (defaultArg recordSpend ignore) usage
+                        Error(InferError.Other reason)
+
                     match turn with
                     | TurnContent.FinalText parts ->
                         let s =
@@ -259,10 +264,10 @@ module Providers =
                             |> String.concat ""
 
                         if String.IsNullOrWhiteSpace s then
-                            Error(InferError.Other "Empty summary.")
+                            failed "Empty summary."
                         else
                             Ok(s, usage)
-                    | TurnContent.Refused reason -> Error(InferError.Other reason)
+                    | TurnContent.Refused reason -> failed reason
                     | TurnContent.ToolCalls _
-                    | TurnContent.Truncated _ -> Error(InferError.Other "Expected a complete tool-free summary."))
+                    | TurnContent.Truncated _ -> failed "Expected a complete tool-free summary.")
         }

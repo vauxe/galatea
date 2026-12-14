@@ -359,8 +359,11 @@ let private execute b call action approved ct =
             else
                 return Workspace.edit "/" b.tracker change |> result
         | ToolAction.ShellExec req ->
-            let! response = b.processes.Exec(req, ct)
-            return processReply response
+            if SafetyReview.readOnlyPath b.review req.cwd then
+                return error "Read-only directory."
+            else
+                let! response = b.processes.Exec(req, ct)
+                return processReply response
         | ToolAction.ShellSend(id, input, eof, wait, _) ->
             let! response = b.processes.Send(id, input, eof, wait, ct)
             return processReply response
@@ -475,7 +478,9 @@ let private execute b call action approved ct =
             return
                 match response with
                 | Ok output -> ToolExecution.Replied output
-                | Error e -> error e
+                | Error e ->
+                    ct.ThrowIfCancellationRequested()
+                    error e
     }
 
 let private invoke b (call: ToolCall) action (ct: CancellationToken) =

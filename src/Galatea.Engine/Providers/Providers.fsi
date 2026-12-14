@@ -54,9 +54,11 @@ module Providers =
         ct: CancellationToken ->
             Task<Result<TurnContent * Usage option, InferError>>
 
+    /// Failed summaries report usage through recordSpend. Successful summaries return it to the caller.
     val summarize:
         dispatcher: ProviderDispatcher ->
         opts: InferenceOptions ->
+        recordSpend: (Usage -> unit) option ->
         ctx: Context ->
         tools: ToolSpec list ->
         ct: CancellationToken ->

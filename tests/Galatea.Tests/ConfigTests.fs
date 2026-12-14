@@ -15,6 +15,17 @@ let tests =
             testList
                 "unit.config"
                 [
+                    test "autonomy restriction keeps the stricter mode for every parent and child" {
+                        let full, auto, ask = Autonomy.Full, Autonomy.Auto, Autonomy.Ask
+
+                        for parent, expected in
+                            [ full, [ full; auto; ask ]; auto, [ auto; auto; ask ]; ask, [ ask; ask; ask ] ] do
+                            Expect.equal
+                                (List.map (Autonomy.restrict parent) [ full; auto; ask ])
+                                expected
+                                (string parent)
+                    }
+
                     test "round trips all providers, model, hooks, limits and MCP transports" {
                         let provider kind =
                             {

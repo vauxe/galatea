@@ -195,7 +195,7 @@ type SessionEngine =
     new: home: string * config: AppConfig -> SessionEngine
     member ListModels: CancellationToken -> Task<ModelInfo list>
     member ListSessions: CancellationToken -> Task<SessionSummary list>
-    member CreateSession: SessionCreate * CancellationToken -> Task<SessionSummary>
+    member CreateSession: SessionCreate * CancellationToken * ?autoWorktree: bool -> Task<SessionSummary>
     member DeleteSession: SessionId * CancellationToken -> Task<unit>
     member GetBoard: SessionId * afterSeq: int64 * CancellationToken -> Task<BoardEntry list>
     member GetHistory: SessionId * afterSeq: int64 * CancellationToken -> Task<HistorySnapshot>

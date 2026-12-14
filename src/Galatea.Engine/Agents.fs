@@ -157,6 +157,23 @@ module Agents =
             | Ok r -> return Ok((Encoding.UTF8.GetString r.stdout).TrimEnd())
         }
 
+    let internal probeGitWorktree cwd hostEnv ct =
+        task {
+            let run = git cwd (Map.add "LC_ALL" "C" hostEnv)
+
+            let notRepo (message: string) =
+                message.StartsWith("fatal: not a git repository (or any ", StringComparison.Ordinal)
+
+            match! run [ "rev-parse"; "--verify"; "HEAD^{commit}" ] ct with
+            | Ok _ -> return true
+            | Error reason when notRepo reason ->
+                match! run [ "rev-parse"; "--git-dir" ] ct with
+                | Error message when notRepo message -> return false
+                | Ok _
+                | Error _ -> return raise (IOException $"Git probe failed: {reason}")
+            | Error reason -> return raise (IOException $"Git probe failed: {reason}")
+        }
+
     let gitDirtyFiles cwd hostEnv ct =
         task {
             let! status = git cwd hostEnv [ "status"; "--porcelain" ] ct
@@ -278,6 +295,23 @@ module Agents =
                     return Error "Missing workspace."
         }
 
+    let private mainWorktree cwd env ct =
+        task {
+            let! listing = git cwd env [ "worktree"; "list"; "--porcelain"; "-z" ] ct
+
+            return
+                listing
+                |> Result.bind (fun text ->
+                    let first = text.Split('\000', 2)[0]
+                    let prefix = "worktree "
+
+                    if first.StartsWith(prefix, StringComparison.Ordinal) then
+                        HostPaths.resolveRealPath first[prefix.Length ..]
+                        |> Result.bind requireDirectory
+                    else
+                        Error "Missing main Git worktree.")
+        }
+
     let private remove home path (owner: WorktreeInfo option) env force ct =
         task {
             if
@@ -297,7 +331,12 @@ module Agents =
                 if not ready then
                     return Ok false
                 else
-                    let repo = owner |> Option.map _.baseRepo |> Option.defaultValue path
+                    // Legacy children may name a parent checkout that has already been reaped.
+                    let! repo =
+                        match owner with
+                        | Some tree when not (Directory.Exists tree.baseRepo) -> mainWorktree path env ct
+                        | Some tree -> Task.FromResult(Ok tree.baseRepo)
+                        | None -> Task.FromResult(Ok path)
 
                     let args =
                         [
@@ -309,17 +348,20 @@ module Agents =
                             path
                         ]
 
-                    match! git repo env args ct with
+                    match repo with
                     | Error e -> return Error e
-                    | Ok _ when Directory.Exists path -> return Error "Worktree remains."
-                    | Ok _ -> return Ok true
+                    | Ok cwd ->
+                        match! git cwd env args ct with
+                        | Error e -> return Error e
+                        | Ok _ when Directory.Exists path -> return Error "Worktree remains."
+                        | Ok _ -> return Ok true
         }
 
     let pruneWorktree home path owner env ct = remove home path owner env false ct
 
-    let internal cleanup home (tree: WorktreeInfo) env force =
+    let internal cleanup home (tree: WorktreeInfo) env =
         task {
-            let! removed = remove home tree.path (Some tree) env force CancellationToken.None
+            let! removed = pruneWorktree home tree.path (Some tree) env CancellationToken.None
             return Result.map ignore removed
         }
 
@@ -331,7 +373,7 @@ module Agents =
                 use _lease = lease
 
                 if matches current then
-                    return! cleanup home tree hostEnv false
+                    return! cleanup home tree hostEnv
                 else
                     return Ok()
         }
@@ -342,46 +384,54 @@ module Agents =
             | Error reason -> return Error reason
             | Ok _ when not (validSlug slugName) -> return Error "Invalid agent name."
             | Ok home ->
-                let runGit = git repoDir hostEnv
-                let revision = defaultArg baseRef "HEAD" + "^{commit}"
-
-                match! runGit [ "rev-parse"; "--verify"; "--end-of-options"; revision ] ct with
-                | Error e -> return Error e
-                | Ok commit ->
-                    let id = Guid.NewGuid().ToString("N")
+                match directory Environment.CurrentDirectory repoDir with
+                | Error reason -> return Error reason
+                | Ok resolved ->
                     let root = Path.Combine(home, "worktrees")
-                    Config.ensurePrivateDir root
-                    let path = Path.Combine(root, id)
-                    let branch = $"galatea/{slugName}-{id[..7]}"
+                    let runGit = git resolved hostEnv
+                    let revision = defaultArg baseRef "HEAD" + "^{commit}"
 
-                    let tree =
-                        {
-                            path = path
-                            branch = branch
-                            baseRepo = repoDir
-                            baseCommit = commit
-                        }
+                    match! runGit [ "rev-parse"; "--verify"; "--end-of-options"; revision ] ct with
+                    | Error e -> return Error e
+                    | Ok commit ->
+                        // A managed parent can disappear before its child needs to resume.
+                        match! mainWorktree resolved hostEnv ct with
+                        | Error e when HostPaths.within root resolved -> return Error e
+                        | repo ->
+                            let baseRepo = Result.defaultValue resolved repo
+                            let id = Guid.NewGuid().ToString("N")
+                            Config.ensurePrivateDir root
+                            let path = Path.Combine(root, id)
+                            let branch = $"galatea/{slugName}-{id[..7]}"
 
-                    // Only this unpublished GUID can be discarded even if Git left a partial checkout.
-                    let rollback () =
-                        task {
-                            let! removed = cleanup home tree hostEnv true
+                            let tree =
+                                {
+                                    path = path
+                                    branch = branch
+                                    baseRepo = baseRepo
+                                    baseCommit = commit
+                                }
 
-                            if Result.isError removed && managed home path && Directory.Exists path then
-                                Storage.protect (fun () -> Directory.Delete(path, true)) |> ignore
+                            // Only this unpublished GUID can be discarded even if Git left a partial checkout.
+                            let rollback () =
+                                task {
+                                    let! removed = remove home path (Some tree) hostEnv true CancellationToken.None
 
-                            let! _ = runGit [ "worktree"; "prune" ] CancellationToken.None
-                            ()
-                        }
+                                    if Result.isError removed && managed home path && Directory.Exists path then
+                                        Storage.protect (fun () -> Directory.Delete(path, true)) |> ignore
 
-                    let mutable success = false
+                                    let! _ = runGit [ "worktree"; "prune" ] CancellationToken.None
+                                    ()
+                                }
 
-                    use _rollback =
-                        Sync.onDisposeAsync (fun () -> if success then Task.CompletedTask else rollback ())
+                            let mutable success = false
 
-                    let! added = runGit [ "worktree"; "add"; "-b"; branch; "--"; path; commit ] ct
-                    success <- Result.isOk added
-                    return Result.map (fun _ -> tree) added
+                            use _rollback =
+                                Sync.onDisposeAsync (fun () -> if success then Task.CompletedTask else rollback ())
+
+                            let! added = runGit [ "worktree"; "add"; "-b"; branch; "--"; path; commit ] ct
+                            success <- Result.isOk added
+                            return Result.map (fun _ -> tree) added
         }
 
     // Preserve sequence numbers (including compaction cutoffs) and keep each retained call adjacent to its results.
@@ -408,7 +458,8 @@ module Agents =
                         blocks
                         |> List.filter (function
                             | TurnBlock.Call c -> not (hidden.Contains c.id)
-                            | TurnBlock.Content _ -> true)
+                            | TurnBlock.Content(ContentBlock.Text _) -> true
+                            | TurnBlock.Content(ContentBlock.Opaque _) -> false)
 
                     let results =
                         [
@@ -662,7 +713,7 @@ type AgentTree
                             || req.readOnly
                             || (template |> Option.exists _.readOnly)
                             || readOnlyDirectory cwd
-                        autonomy = Some(max parent.autonomy (defaultArg req.autonomy parent.autonomy))
+                        autonomy = Some(Autonomy.restrict parent.autonomy (defaultArg req.autonomy parent.autonomy))
                         model =
                             req.model
                             |> Option.orElse (template |> Option.bind _.model)
@@ -747,7 +798,7 @@ type AgentTree
 
                 match result, created with
                 | Error _, Ok(Some tree) ->
-                    let! _ = Agents.cleanup home tree hostEnv false
+                    let! _ = Agents.cleanup home tree hostEnv
                     ()
                 | Ok _, _
                 | Error _, (Ok None | Error _) -> ()
@@ -816,7 +867,7 @@ type AgentTree
                             { m with
                                 readOnly = m.readOnly || parent.readOnly || restricted
                                 addDirs = parent.addDirs
-                                autonomy = max m.autonomy parent.autonomy
+                                autonomy = Autonomy.restrict parent.autonomy m.autonomy
                             }
 
                         return ready |> Result.map (fun () -> launch name effective text)

@@ -377,7 +377,7 @@ let private summaryTools kind =
                     }
 
                 let! raw, answer =
-                    Providers.summarize dispatch opts empty [] ct
+                    Providers.summarize dispatch opts None empty [] ct
                     |> exchange listener kind (stream kind Text)
 
                 Expect.isOk answer "summary"
@@ -390,6 +390,38 @@ let private summaryTools kind =
                 Expect.equal (has "tools") declared "search tools"
                 Expect.equal (has "tool_choice") (declared && kind <> ProviderKind.Gemini) "search choice"
                 Expect.isFalse (has "toolConfig") "no function declarations"
+        }
+
+let private summarySpend =
+    testCaseTask "unusable summaries charge reported usage once and successful summaries return it"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.OpenAI
+            use dispatch = fixture dir kind url
+            let spend = ResizeArray<Usage>()
+
+            let summarize body =
+                Providers.summarize dispatch (Providers.options dir.Root) (Some spend.Add) empty tools ct
+                |> exchange listener kind body
+
+            for body in
+                [
+                    event "response.refusal.delta" """{"delta":"no"}""" + responseDone
+                    responseDone
+                    responseCall "x" "{}" + responseDone
+                    responseText + responseDone.Replace("response.completed", "response.incomplete")
+                ] do
+                let! _, result = summarize body
+                Expect.isError result "no usable summary"
+                Expect.sequenceEqual spend [ Fixtures.usage ] "charged failed summary"
+                spend.Clear()
+
+            let! _, result = summarize (responseText + responseDone)
+            Expect.equal result (Ok("hello", Some Fixtures.usage)) "caller accounts for success"
+            Expect.isEmpty spend "no double charge"
         }
 
 let private emptyPrompts =
@@ -507,7 +539,7 @@ let private dialect kind =
             | TurnContent.Refused _ -> failtest "expected tools"
 
             let! summary, summarized =
-                Providers.summarize dispatch opts context tools ct
+                Providers.summarize dispatch opts None context tools ct
                 |> exchange listener kind (stream kind Text)
 
             verifyRequest kind true summary
@@ -700,6 +732,45 @@ let private errors =
                 match! ask status body with
                 | Error(InferError.Other _) -> ()
                 | other -> failtestf "expected unretryable error, got %O" other
+        }
+
+let private terminalCalls =
+    testCaseTask "Responses reconciles completed calls against explicit terminal output"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.OpenAI
+            use dispatch = fixture dir kind url
+
+            let infer body =
+                Providers.infer dispatch (Providers.options dir.Root) empty tools ct
+                |> exchange listener kind body
+
+            let call = responseCall "x" "{}"
+
+            let terminal items =
+                event "response.completed" (sprintf """{"response":{"output":[%s]}}""" items)
+
+            let item =
+                """{"type":"function_call","call_id":"x","name":"read","arguments":"{}","status":"completed"}"""
+
+            for body in
+                [
+                    call + terminal (item.Replace("completed", "incomplete"))
+                    call + terminal (item.Replace("function_call", "message"))
+                    call + terminal (item.Replace("read", "other"))
+                    call + terminal ""
+                    call + responseCall "y" "{}" + terminal item
+                ] do
+                let! _, result = infer body
+                Expect.isError result "conflicting or omitted call"
+
+            for ending in [ responseDone; terminal item ] do
+                let! _, result = infer (call + ending)
+                let turn, _ = ok result
+                Expect.isTrue turn.IsToolCalls "absent output or matching call preserves the streamed call"
         }
 
 let private incremental =
@@ -1090,6 +1161,7 @@ let tests =
                 [
                     yield! List.map dialect kinds
                     yield! List.map summaryTools kinds
+                    summarySpend
                     emptyPrompts
                     anthropicUsage
                     imageBudget
@@ -1097,6 +1169,7 @@ let tests =
                     backoff
                     incremental
                     errors
+                    terminalCalls
                     distinct
                     nativeSearch
                     files

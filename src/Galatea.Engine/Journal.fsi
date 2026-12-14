@@ -7,6 +7,18 @@ open Galatea.Core
 
 type SessionId = string
 
+[<RequireQualifiedAccess>]
+type SessionErrorKind =
+    | NotFound
+    | Busy
+    | Deleting
+
+[<Sealed>]
+type SessionErrorException =
+    inherit IO.IOException
+    new: kind: SessionErrorKind * message: string -> SessionErrorException
+    member Kind: SessionErrorKind
+
 type BoardEntry =
     {
         seq: int64
@@ -60,6 +72,8 @@ module internal Spill =
     val pointer: id: string -> string
 
 module MediaRef =
+    val internal maxWindowBytes: int
+    val internal supportedMime: string -> bool
     val write: Utf8JsonWriter -> MediaRef -> unit
     val read: JsonElement -> MediaRef
 
@@ -85,11 +99,13 @@ module Journal =
     val internal writeBoard: IO.FileStream -> ReadOnlyMemory<byte> -> ValueTask
     val internal maxBoardPosts: int
     val internal boardFileName: string
+    val internal readBoardOrThrow: sessionDir: string -> BoardEntry list
     val readBoard: sessionDir: string -> Result<BoardEntry list, string>
+    val internal readEntriesOrThrow: sessionDir: string -> Entry list
     val readEntries: sessionDir: string -> Result<Entry list, string>
     val readAfterSeq: sessionDir: string -> afterSeq: int64 -> Result<Entry list, string>
     val readMeta: sessionDir: string -> Result<SessionMeta, string>
-    val internal readRoot: home: string -> id: SessionId -> Result<string * SessionMeta, string>
+    val internal readRoot: home: string -> id: SessionId -> string * SessionMeta
     val internal lockExisting: home: string -> id: string -> string * Galatea.UnixFileStatus.LockLease * SessionMeta
     val internal scanSessions: home: string -> rootsOnly: bool -> Result<SessionMeta list, string>
     val listSessions: home: string -> rootsOnly: bool -> Result<SessionMeta list, string>
@@ -111,6 +127,10 @@ type SessionWriter =
     static member OpenExisting:
         home: string * sessionId: string * ?strictFsync: bool * ?expectedRole: SessionRole ->
             Result<SessionWriter * SessionMeta, string>
+
+    static member internal OpenExistingOrThrow:
+        home: string * sessionId: string * ?strictFsync: bool * ?expectedRole: SessionRole ->
+            SessionWriter * SessionMeta
 
     member internal Drain: unit -> Task
     member internal StageDelete: home: string * children: SessionMeta list -> string

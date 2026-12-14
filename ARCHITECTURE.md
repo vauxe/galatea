@@ -32,12 +32,13 @@ galatea server (`Galatea.Server`, exclusive server.lock)
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/health`, `GET /v1/models` | Protocol version (`1`), `binaryHash`, active session count, draining state, configured models |
+| `GET /v1/health`, `GET /v1/models` | Protocol version (`2`), `binaryHash`, active session count, draining state, configured models |
 | `POST /v1/shutdown?ifIdle=true` | Graceful shutdown; `ifIdle=true` atomically drains under the registry lock and returns `409 Conflict` if any session is active |
 | `GET /v1/sessions`, `POST /v1/sessions`, `DELETE /v1/sessions/{id}` | List root sessions, create session (stripping client env over TCP), or stop and cascade-delete root + children + `shared/` + clean worktrees |
 | `GET /v1/sessions/{id}/history?afterSeq=N` | Live snapshot (`status`, `pendingApprovals`, `activeChildren`, `activeProcs`, `latestNote`, `snapshotSeq`) + `activePath` entries after `N` |
 | `GET /v1/sessions/{id}/board?afterSeq=N` | Active session blackboard posts after `N` |
-| `POST /v1/sessions/{id}/command` | Dispatches `SessionCommand` (`UserInput`, `NoticeInput`, `Print`, `BoardPost`, `Steer`, `Approve`, `Cancel`, `KillProc`, `Compact`, `Rewind`, `Fork`, `Rename`, `UpdateSettings`, `Btw`; `Steer` and `Cancel` also accept a child session ID directly) |
+| `GET /v1/sessions/{id}/runs/{runId}` | Run state (`Running`, `Completed` with outcome and token spend, or `Unknown`) |
+| `POST /v1/sessions/{id}/command` | Dispatches `SessionCommand` (`UserInput`, `NoticeInput`, `Print`, `BoardPost`, `Steer`, `Approve`, `Cancel`, `CancelRun`, `KillProc`, `Compact`, `Rewind`, `Fork`, `Rename`, `UpdateSettings`, `Btw`). `Steer` and `Cancel` also accept a child session ID directly |
 | `POST /v1/sessions/{id}/media`, `GET /v1/sessions/{id}/media/{fileId}` | Validated image upload/download |
 | `GET /v1/sessions/{id}/events?afterSeq=N` | Lock-minimal snapshot-then-SSE fan-out with coalesced `Delta` buffering and lossless lifecycle/history events |
 | `GET/POST/DELETE /v1/schedules`, `POST /v1/schedules/{id}/run` | Manage and manually trigger user-owned schedules |
@@ -81,7 +82,7 @@ Recovery invariants (`src/Galatea.Engine/Journal.fs`):
 2. **Single-writer JSONL**: `history.jsonl` and `board.jsonl` are opened with `O_NOFOLLOW` under `flock` (explicitly unlocked via `flock LOCK_UN` before close to prevent `fork()`-inherited lease holds). Only the lock-holding writer truncates an unterminated or NUL-padded trailing line on open; corruption in any terminated line fails loudly.
 3. **Object before pointer**: `files/<id>` is published atomically before the referencing JSONL entry is appended.
 4. **Idempotent pairing repair**: `Event.ModelTurn(ToolCalls)` persists before tool execution. On open and on cancel/`kill`, `History.repair` appends synthetic `[Interrupted]` error `ToolResult` entries for any unpaired calls — never auto-replaying side effects.
-5. **Immutable history with `Rewind` and `Fork`**: `Rewind(toSeq)` validates a settled boundary on `activePath`, appends `Event.Rewind`, and records a matching `board.jsonl` rewind marker. `Fork` copies `activePath` up to a settled cutpoint, remaps `Compaction.uptoSeq`, copies/links pre-cutpoint `files/`, and reconciles active `board.jsonl` posts. `latestNote` is projected purely from succeeded `note` calls on `activePath` after the latest compaction (no shadow `note.md`).
+5. **Immutable history with `Rewind` and `Fork`**: `Rewind(toSeq)` validates a settled boundary on `activePath` (or `0` to reset), appends `Event.Rewind`, and rebuilds the active `board.jsonl` projection from history. The journal reads legacy board rewind markers and writes new rewinds only to history. `Fork` copies `activePath` up to a settled cutpoint, remaps `Compaction.uptoSeq`, copies/links pre-cutpoint `files/`, and reconciles active `board.jsonl` posts. `latestNote` is projected purely from succeeded `note` calls on `activePath` after the latest compaction (no shadow `note.md`).
 
 ## 4. Core Execution Model (`Galatea.Core`)
 
@@ -126,9 +127,9 @@ Recovery invariants (`src/Galatea.Engine/Journal.fs`):
 
 ## 7. Safety Review and Autonomy (`src/Galatea.Engine/SafetyReview.fs`)
 
-Three autonomy levels: `Auto` (default), `Ask`, and `Full`. Under `Auto`, every non-fast-path action executes a 4-stage pipeline:
+All three autonomy levels (`Auto` by default, `Ask`, and `Full`) enforce `--add-dir --ro` for `edit` targets and `shell.exec` working directories, including symlink aliases. This check does not analyze writes in shell commands. Under `Auto`, every non-fast-path action executes a 4-stage pipeline:
 
-1. **Stage 1 — Canonical static hard-block**: resolves paths against runtime `HOME`, `XDG_CONFIG_HOME`, and `GALATEA_HOME` before any fast path (`read`, `edit`, `safeCommands`, `shell`, `agent.spawn`, `board`). Always escalates host credentials, `~/.galatea` (outside `shared/` and `worktrees/`), `.git/hooks`, `.git/config`, shell startup/persistence files, system roots, and destructive root/home wipes. Host-side `git` helpers always pass `--no-pager -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.sshCommand=false`.
+1. **Stage 1 — Canonical static hard-block**: resolves paths against runtime `HOME`, `XDG_CONFIG_HOME`, and `GALATEA_HOME` before any fast path (`read`, `edit`, `safeCommands`, `shell`, `agent.spawn`, `board`). Protects both `GALATEA_HOME` and the default `~/.galatea`. Only the active home permits exceptions for `shared/`, `worktrees/`, and scoped reads of skills and session files. Always escalates host credentials, `.git/hooks`, `.git/config`, shell startup/persistence files, system roots, and destructive root/home wipes. Host-side `git` helpers always pass `--no-pager -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.sshCommand=false`.
 2. **Stage 2 — Read-only LLM `SafetyReview`**: runs an ephemeral `Loop.run` on `config.reviewModel` (or active model) with its own `reviewConcurrency` semaphore, capped at 4 read-only inspections (`<= 16 KiB` each, hard-denying Stage 1 paths and `.env`/`*.pem`/`*.key`), grounded strictly in root `InputSource.User` intent (never tainted by `InputSource.Notice` from sub-agents, hooks, `!cmd`, or repo skills), root-tree modified files, `git status` dirty files (cached single-flight), and `shell.send` recent I/O context.
 3. **Stage 3 — Post-hook SHA-256 + canonical anti-TOCTOU**: after `pre_tool_use` hooks finish, re-resolves every file inspected in Stage 2 via `O_NOFOLLOW` and verifies canonical path and SHA-256 are unchanged; any mismatch escalates to `AskUser`.
 4. **Stage 4 — Fail-closed verdict & audit**: `Allow` executes, `Deny` refuses immediately, and `AskUser` (or any timeout/parse/provider error) suspends on a unique `ApprovalId` in interactive mode or settles as `NeedsUser` / child refusal in `-p`. Every verdict appends to `sessions/<id>/files/review.log`.

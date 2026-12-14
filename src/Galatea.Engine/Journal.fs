@@ -11,6 +11,17 @@ open Galatea.Engine.JsonPrimitives
 
 type SessionId = string
 
+[<RequireQualifiedAccess>]
+type SessionErrorKind =
+    | NotFound
+    | Busy
+    | Deleting
+
+[<Sealed>]
+type SessionErrorException(kind: SessionErrorKind, message: string) =
+    inherit IOException(message)
+    member _.Kind = kind
+
 type BoardEntry =
     {
         seq: int64
@@ -88,6 +99,11 @@ module internal Spill =
     let pointer (id: string) = $"\n[read output id={id}]"
 
 module MediaRef =
+    let internal maxWindowBytes = 16 * 1024 * 1024
+
+    let internal supportedMime mime =
+        List.contains mime [ "image/png"; "image/jpeg"; "image/gif"; "image/webp" ]
+
     let write w (media: MediaRef) =
         str w "fileId" media.fileId
         str w "mimeType" media.mimeType
@@ -359,7 +375,7 @@ module Journal =
 
     let private loadMeta sessionDir =
         use stream =
-            Storage.openRegular (Path.Combine(sessionDir, "meta.json")) FileAccess.Read
+            Storage.openRegular (Path.Combine(sessionDir, "meta.json")) FileAccess.Read false
 
         let bytes = UnixFileStatus.readBounded stream 1048576
 
@@ -520,7 +536,7 @@ module Journal =
                 cutoffs[i] <- max cutoffs[i] cutoffs[i - 1]
 
             // The nonblocking descriptor can be sequential even if FileStream accepts a seek.
-            use replay = Storage.openRegular filePath FileAccess.Read
+            use replay = Storage.openRegular filePath FileAccess.Read false
 
             match
                 UnixFileStatus.statusHandle stream.SafeFileHandle, UnixFileStatus.statusHandle replay.SafeFileHandle
@@ -543,28 +559,37 @@ module Journal =
 
         posts, committed, seq
 
+    let private readBoardAtRaw sessionDir path =
+        try
+            let filePath = boardPath sessionDir
+            use file = Storage.openRegular filePath FileAccess.Read false
+            let posts, _, _ = scanBoard filePath file path
+            List.ofSeq posts
+        with :? FileNotFoundException ->
+            []
+
     let private readBoardAt sessionDir path =
-        Storage.protect (fun () ->
-            try
-                let filePath = boardPath sessionDir
-                use file = Storage.openRegular filePath FileAccess.Read
-                let posts, _, _ = scanBoard filePath file path
-                List.ofSeq posts
-            with :? FileNotFoundException ->
-                [])
+        Storage.protect (fun () -> readBoardAtRaw sessionDir path)
+
+    let private readAfterSeqRaw sessionDir afterSeq =
+        use stream =
+            Storage.openRegular (Path.Combine(sessionDir, "history.jsonl")) FileAccess.Read false
+
+        let entries, _, _ = scan stream afterSeq
+        entries
 
     let readAfterSeq sessionDir afterSeq =
-        Storage.protect (fun () ->
-            use stream =
-                Storage.openRegular (Path.Combine(sessionDir, "history.jsonl")) FileAccess.Read
+        Storage.protect (fun () -> readAfterSeqRaw sessionDir afterSeq)
 
-            let entries, _, _ = scan stream afterSeq
-            entries)
+    let internal readEntriesOrThrow sessionDir = readAfterSeqRaw sessionDir 0L
 
     let readEntries sessionDir = readAfterSeq sessionDir 0L
 
+    let internal readBoardOrThrow sessionDir =
+        readEntriesOrThrow sessionDir |> rootPath |> readBoardAtRaw sessionDir
+
     let readBoard sessionDir =
-        readEntries sessionDir |> Result.bind (rootPath >> readBoardAt sessionDir)
+        Storage.protect (fun () -> readBoardOrThrow sessionDir)
 
     let internal latestNoteOnPath (path: Entry list) =
         // Walk backwards so call order wins over completion order. IDs may recur in a later turn.
@@ -620,6 +645,9 @@ module Journal =
 
         Path.Combine(home, "sessions", id)
 
+    let private missingSession () =
+        raise (SessionErrorException(SessionErrorKind.NotFound, "File not found."))
+
     let private existingDir home id writable =
         let home = Storage.directoryPath home
         let dir = sessionDir home id
@@ -632,7 +660,7 @@ module Journal =
                         if writable && int status.mode &&& 0o7777 <> 0o700 then
                             yield path
                     | Some _ -> raise (IOException "Expected a session directory.")
-                    | None -> raise (FileNotFoundException("File not found.", path))
+                    | None -> missingSession ()
             ]
 
         for path in repairs do
@@ -640,17 +668,26 @@ module Journal =
 
         dir
 
+    let private existingMeta dir id =
+        let meta =
+            try
+                loadMeta dir
+            with :? FileNotFoundException ->
+                missingSession ()
+
+        if meta.id <> id then
+            raise (InvalidDataException "Session ID mismatch.")
+
+        meta
+
     let internal readRoot home id =
-        Storage.protect (fun () -> existingDir home id false)
-        |> Result.bind (fun dir ->
-            readMeta dir
-            |> Result.bind (fun meta ->
-                if meta.id <> id then
-                    Error "Session ID mismatch."
-                elif meta.role <> SessionRole.Root || meta.parentId.IsSome || meta.childName.IsSome then
-                    Error "Expected a root session."
-                else
-                    Ok(dir, meta)))
+        let dir = existingDir home id false
+        let meta = existingMeta dir id
+
+        if meta.role <> SessionRole.Root || meta.parentId.IsSome || meta.childName.IsSome then
+            raise (IOException "Expected a root session.")
+
+        dir, meta
 
     let internal lockExisting home id =
         let dir = existingDir home id true
@@ -658,15 +695,13 @@ module Journal =
         let lease =
             match UnixFileStatus.tryAcquireLock (Path.Combine(dir, "lock")) with
             | Ok lease -> lease
-            | Error(UnixFileStatus.FileLockError.Busy _) -> raise (IOException "SessionBusy")
-            | Error _ when not (Directory.Exists dir) -> raise (FileNotFoundException("File not found.", dir))
+            | Error(UnixFileStatus.FileLockError.Busy _) ->
+                raise (SessionErrorException(SessionErrorKind.Busy, "SessionBusy"))
+            | Error _ when not (Directory.Exists dir) -> missingSession ()
             | Error error -> raise (UnixFileStatus.lockException error)
 
         try
-            let meta = loadMeta dir
-
-            if meta.id <> id then
-                raise (InvalidDataException "Session ID mismatch.")
+            let meta = existingMeta dir id
 
             match meta.role, meta.parentId, meta.childName with
             | SessionRole.Root, None, None
@@ -725,7 +760,10 @@ module Journal =
                 for id in references entry.event do
                     if copied.Add id then
                         use input =
-                            Storage.openRegular (Path.Combine(source, "files", Storage.safeName id)) FileAccess.Read
+                            Storage.openRegular
+                                (Path.Combine(source, "files", Storage.safeName id))
+                                FileAccess.Read
+                                false
 
                         UnixFileStatus.atomicWrite (Path.Combine(files, id)) false input.CopyTo
 
@@ -829,7 +867,7 @@ type SessionWriter
         }
 
     let openBoard () =
-        let file = Storage.openRegular boardPath FileAccess.ReadWrite
+        let file = Storage.openRegular boardPath FileAccess.ReadWrite true
 
         try
             File.SetUnixFileMode(file.SafeFileHandle, enum<UnixFileMode> 0o600)
@@ -990,7 +1028,7 @@ type SessionWriter
                     | Event.Rewind target ->
                         let history = this.Entries()
 
-                        if not (History.isSettledCutpoint history target) then
+                        if target <> 0L && not (History.isSettledCutpoint history target) then
                             invalidArg "event" "Unsettled cutpoint."
 
                         // Rebuild before committing history. A rewind can uncover posts
@@ -999,7 +1037,7 @@ type SessionWriter
                             target, None
                         else
                             let path = Journal.rootPath history |> Array.takeWhile (fun seq -> seq <= target)
-                            use file = Storage.openRegular boardPath FileAccess.Read
+                            use file = Storage.openRegular boardPath FileAccess.Read false
                             let posts, committed, seq = Journal.scanBoard boardPath file path
 
                             if seq <> boardSeq || committed <> file.Length then
@@ -1023,7 +1061,7 @@ type SessionWriter
                     match historyStream with
                     | Some stream -> do! writeAndFlush stream bytes
                     | None ->
-                        use file = Storage.openRegular historyPath FileAccess.ReadWrite
+                        use file = Storage.openRegular historyPath FileAccess.ReadWrite false
                         do! writeAndFlush file bytes
 
                 with ex ->
@@ -1127,7 +1165,7 @@ type SessionWriter
         Config.ensurePrivateDir (Path.Combine(source, "files"))
 
         let stream =
-            Storage.openRegular (Path.Combine(source, "history.jsonl")) FileAccess.ReadWrite
+            Storage.openRegular (Path.Combine(source, "history.jsonl")) FileAccess.ReadWrite staging.IsSome
 
         try
             let entries, committed, last = Journal.scan stream 0L
@@ -1205,20 +1243,28 @@ type SessionWriter
 
                 reraise ())
 
+    static member internal OpenExistingOrThrow(home, sessionId, ?strictFsync, ?expectedRole) =
+        let dir, lease, meta = Journal.lockExisting home sessionId
+
+        try
+            match expectedRole with
+            | Some role when role <> meta.role ->
+                match role with
+                | SessionRole.Root -> raise (InvalidDataException "Expected a root session.")
+                | SessionRole.Child -> raise (InvalidDataException "Expected a child session.")
+            | Some _
+            | None -> ()
+
+            SessionWriter.Initialize(dir, lease, meta.role, defaultArg strictFsync false), meta
+        with _ ->
+            (lease :> IDisposable).Dispose()
+            reraise ()
+
     static member OpenExisting(home, sessionId, ?strictFsync, ?expectedRole) =
         Storage.protect (fun () ->
-            let dir, lease, meta = Journal.lockExisting home sessionId
-
-            try
-                match expectedRole with
-                | Some role when role <> meta.role ->
-                    match role with
-                    | SessionRole.Root -> raise (InvalidDataException "Expected a root session.")
-                    | SessionRole.Child -> raise (InvalidDataException "Expected a child session.")
-                | Some _
-                | None -> ()
-
-                SessionWriter.Initialize(dir, lease, meta.role, defaultArg strictFsync false), meta
-            with _ ->
-                (lease :> IDisposable).Dispose()
-                reraise ())
+            SessionWriter.OpenExistingOrThrow(
+                home,
+                sessionId,
+                ?strictFsync = strictFsync,
+                ?expectedRole = expectedRole
+            ))

@@ -11,6 +11,15 @@ type Autonomy =
     | Auto
     | Ask
 
+module Autonomy =
+    let restrict parent child =
+        match parent, child with
+        | Autonomy.Ask, (Autonomy.Ask | Autonomy.Auto | Autonomy.Full)
+        | (Autonomy.Auto | Autonomy.Full), Autonomy.Ask -> Autonomy.Ask
+        | Autonomy.Auto, (Autonomy.Auto | Autonomy.Full)
+        | Autonomy.Full, Autonomy.Auto -> Autonomy.Auto
+        | Autonomy.Full, Autonomy.Full -> Autonomy.Full
+
 [<RequireQualifiedAccess>]
 type ProviderKind =
     | OpenAI
@@ -156,7 +165,7 @@ module internal Storage =
 
             UnixFileStatus.unlinkat (fd, source, 0) |> ignore
 
-    let openRegular (path: string) access =
+    let openRegular (path: string) access create =
         if path.Contains '\000' then
             invalidArg "path" "Invalid file path."
 
@@ -168,7 +177,7 @@ module internal Storage =
             if access = FileAccess.Read then
                 flags.readOnly true
             else
-                flags.readOnly true ||| flags.create ||| 2 ||| append
+                flags.readOnly true ||| 2 ||| append ||| (if create then flags.create else 0)
 
         let fd = UnixFileStatus.openCreate path mode 0o600
 

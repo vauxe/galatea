@@ -256,7 +256,7 @@ module ChatGptAuth =
         Path.Combine(dir, Storage.safeName (Path.GetFileName file))
 
     let private readFile file =
-        use input = Storage.openRegular file FileAccess.Read
+        use input = Storage.openRegular file FileAccess.Read false
         checkPrivate input.SafeFileHandle
         UnixFileStatus.readBounded input 1048576
 

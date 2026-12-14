@@ -580,6 +580,50 @@ let private sessions =
     testList
         "e2e.server"
         [
+            hosted "writer routes distinguish an external lease from a missing session" true
+            <| fun tmp _ host _ ->
+                task {
+                    let home = tmp.Path "home"
+                    use owner = new SessionEngine(home, Config.parseConfig "{}"B |> ok)
+                    let! root = owner.CreateSession(create (tmp.Dir "repo"), ct)
+                    do! owner.DisposeAsync()
+
+                    use http =
+                        new HttpClient(BaseAddress = Uri $"http://{host.TcpEndpoint.Value}", Timeout = limit)
+
+                    let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
+                    http.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", token)
+
+                    let check id expected =
+                        task {
+                            let url = $"/v1/sessions/{id}"
+
+                            use! events =
+                                http.GetAsync(url + "/events", HttpCompletionOption.ResponseHeadersRead)
+
+                            Expect.equal events.StatusCode expected "subscribe"
+                            use body = new ByteArrayContent("GIF89a"B)
+                            use! media = http.PostAsync(url + "/media", body)
+                            Expect.equal media.StatusCode expected "upload"
+                            use! deletion = http.DeleteAsync url
+                            Expect.equal deletion.StatusCode expected "delete"
+                        }
+
+                    use _lease = SessionWriter.OpenExisting(home, root.meta.id) |> ok |> fst
+                    do! check root.meta.id HttpStatusCode.Conflict
+                    do! check "missing" HttpStatusCode.NotFound
+                    tmp.Dir "home/sessions/no-meta" |> ignore
+                    do! check "no-meta" HttpStatusCode.NotFound
+                    use! missing = http.GetAsync "/v1/sessions/no-meta/history"
+                    Expect.equal missing.StatusCode HttpStatusCode.NotFound "cold metadata read"
+
+                    File.Delete(Path.Combine(home, "sessions", root.meta.id, "history.jsonl"))
+                    use! missingHistory = http.GetAsync $"/v1/sessions/{root.meta.id}/history"
+                    Expect.equal missingHistory.StatusCode HttpStatusCode.NotFound "cold missing history"
+                    use! missingBoard = http.GetAsync $"/v1/sessions/{root.meta.id}/board"
+                    Expect.equal missingBoard.StatusCode HttpStatusCode.NotFound "cold missing history for board"
+                }
+
             testCaseTask "history reads return conflict during deletion and not found after deletion"
             <| fun () ->
                 task {

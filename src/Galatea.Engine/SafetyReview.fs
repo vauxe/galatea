@@ -167,9 +167,24 @@ module SafetyReview =
         let path = expand ctx.home ctx.sharedDir ctx.workspaceRoot requested
         check path || check (real path)
 
-    let private readScope (ctx: ReviewContext) roots path =
-        under (Path.Combine(ctx.home, "skills")) path
-        || (List.exists (fun root -> under root path) roots && not (isAudit roots path))
+    let private homeRoots home =
+        let homes = aliases home
+        let defaults = aliases (Path.Combine(userHome (), ".galatea"))
+
+        if
+            defaults
+            |> List.exists (fun root -> List.exists (HostPaths.samePath root) homes)
+        then
+            List.distinct (homes @ defaults), []
+        else
+            homes, defaults
+
+    let private readScope (ctx: ReviewContext) roots =
+        let homes, _ = homeRoots ctx.home
+
+        fun path ->
+            List.exists (fun root -> under (Path.Combine(root, "skills")) path) homes
+            || (List.exists (fun root -> under root path) roots && not (isAudit roots path))
 
     let private clip limit (text: string) =
         if text.Length <= limit && Encoding.UTF8.GetByteCount text <= limit then
@@ -274,6 +289,7 @@ module SafetyReview =
                 flag w "eof" eof
 
             { info "shell.send" [] FastPolicy.Send write with
+                cwd = context |> Option.map _.cwd |> Option.defaultValue ctx.workspaceRoot
                 command = Some input
                 context = context
                 isMutating = true
@@ -318,7 +334,7 @@ module SafetyReview =
 
     // Check both spellings. A protected name cannot opt out by linking out, nor can an alias link in.
     let private sensitive home exempt =
-        let homes = aliases home
+        let homes, defaultHomes = homeRoots home
         let user, config = userHome (), xdg ()
 
         let hostFiles =
@@ -336,6 +352,7 @@ module SafetyReview =
                 yield! [ "/etc"; "/usr"; "/System"; "/proc"; "/dev/fd" ]
             ]
             |> List.collect aliases
+            |> List.append defaultHomes
 
         let protectedPath (path: string) =
             let full = path + "/"
@@ -902,7 +919,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
             ct.ThrowIfCancellationRequested()
 
             use log =
-                Storage.openRegular (Path.Combine(ctx.filesDir, "review.log")) FileAccess.ReadWrite
+                Storage.openRegular (Path.Combine(ctx.filesDir, "review.log")) FileAccess.ReadWrite true
 
             log.Write(Encoding.UTF8.GetBytes(line + "\n")))
 
@@ -938,7 +955,10 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                             return "scope", deny "Root-only tool."
                         elif ctx.readOnly && info.isMutating then
                             return "scope", deny "Read-only session."
-                        elif info.fast.IsEdit && info.targets |> List.exists (readOnlyPath ctx) then
+                        elif
+                            (info.fast.IsEdit || info.fast.IsShell)
+                            && info.targets |> List.exists (readOnlyPath ctx)
+                        then
                             return "scope", deny "Read-only directory."
                         else
                             match autonomy with

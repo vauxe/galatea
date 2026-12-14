@@ -601,6 +601,7 @@ module internal SlashCommands =
                         List.tryLast cuts
                     else
                         match Int64.TryParse args with
+                        | true, 0L when verb = "/rewind" -> Some 0L
                         | true, n when List.contains n cuts -> Some n
                         | _ -> None
 

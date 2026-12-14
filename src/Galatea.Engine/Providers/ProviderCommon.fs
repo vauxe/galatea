@@ -156,13 +156,13 @@ type private ImageWindowExceeded() =
     inherit IOException("Conversation images exceed 16 MiB.")
 
 let loadImages filesDir =
-    let limit = 16 * 1024 * 1024
+    let limit = MediaRef.maxWindowBytes
     let mutable remaining = limit
 
     fun (media: MediaRef) ->
         let name = Storage.safeName media.fileId
 
-        if not (List.contains media.mimeType [ "image/png"; "image/jpeg"; "image/webp"; "image/gif" ]) then
+        if not (MediaRef.supportedMime media.mimeType) then
             raise (InvalidDataException "Unsupported image type.")
 
         use handle =

@@ -154,9 +154,11 @@ let private inferStep config specs append newest (ct: CancellationToken) =
                     return Ok(after n text)
             }
 
+        let proactive = before > config.compactAtTokens && not cuts.Value.IsEmpty
+
         let! prepared =
             task {
-                if before <= config.compactAtTokens || cuts.Value.IsEmpty then
+                if not proactive then
                     return Ok ctx
                 else
                     let n = List.last cuts.Value
@@ -178,20 +180,30 @@ let private inferStep config specs append newest (ct: CancellationToken) =
                             return Ok ctx
             }
 
-        let request prepared =
+        let isExhausted () =
+            match ports.budgetStatus () with
+            | BudgetStatus.Exhausted -> true
+            | BudgetStatus.Ok
+            | BudgetStatus.SoftWarning _ -> false
+
+        let request afterCompaction prepared =
             ct.ThrowIfCancellationRequested()
 
             match prepared with
-            | Error err -> Task.FromResult(Error err)
-            | Ok ready -> ports.infer ready specs ct
+            | Error err -> Task.FromResult(Some(Error err))
+            | Ok _ when afterCompaction && isExhausted () -> Task.FromResult None
+            | Ok ready ->
+                task {
+                    let! result = ports.infer ready specs ct
+                    return Some result
+                }
 
-        let! result = request prepared
-
-        match result with
-        | Error(InferError.ContextLimit msg) ->
+        match! request proactive prepared with
+        | Some(Error(InferError.ContextLimit msg)) ->
             let! reduced = drop msg
-            return! request reduced
-        | (Error(InferError.Other _) | Ok _) -> return result
+            return! request true reduced
+        | Some(Error(InferError.Other _) | Ok _)
+        | None as result -> return result
     }
 
 let run (config: LoopConfig) entries (ct: CancellationToken) =
@@ -261,11 +273,12 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
                     | (BudgetStatus.SoftWarning _ | BudgetStatus.Ok | BudgetStatus.Exhausted) -> ()
 
                     steps <- steps + 1
-                    let! response = inferStep config specs append newest ct
 
-                    match response with
-                    | Error(InferError.ContextLimit msg | InferError.Other msg) -> outcome <- Some(Outcome.Failed msg)
-                    | Ok(turn, usage) ->
+                    match! inferStep config specs append newest ct with
+                    | None -> outcome <- Some Outcome.Exhausted
+                    | Some(Error(InferError.ContextLimit msg | InferError.Other msg)) ->
+                        outcome <- Some(Outcome.Failed msg)
+                    | Some(Ok(turn, usage)) ->
                         Option.iter ports.recordSpend usage
                         let model = Event.ModelTurn(turn, usage)
 

@@ -230,58 +230,6 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
             if stored |> List.exists (fun e -> e.enabled <> (fst entries[e.id]).enabled) then
                 save entries
 
-    let worktree (s: SessionCreate) =
-        task {
-            let readOnlyTemplate name =
-                let cwd =
-                    HostPaths.resolveRealPath s.cwd |> Result.defaultWith (IOException >> raise)
-
-                Catalog.load home (Some cwd)
-                |> List.exists (fun t -> t.kind = CatalogKind.Agent && t.name = name && t.readOnly)
-
-            if s.readOnly || s.worktree || Option.exists readOnlyTemplate s.template then
-                return s
-            else
-                let! head =
-                    Process.runDirect
-                        {
-                            command = "git"
-                            args =
-                                [
-                                    "--no-pager"
-                                    "-c"
-                                    "core.hooksPath=/dev/null"
-                                    "-c"
-                                    "core.fsmonitor=false"
-                                    "-c"
-                                    "core.sshCommand=false"
-                                    "rev-parse"
-                                    "--verify"
-                                    "HEAD^{commit}"
-                                ]
-                            cwd = Path.GetFullPath s.cwd
-                            env = Config.currentLaunchEnv () |> Map.add "LC_ALL" "C"
-                            stdin = [||]
-                            timeoutMs = 5000
-                            maxOutputBytes = 4096
-                        }
-                        ct
-
-                match head with
-                | Ok r when r.exitCode = 0 -> return { s with worktree = true }
-                | Ok r ->
-                    let message = Text.Encoding.UTF8.GetString(r.stderr).Trim()
-
-                    if
-                        r.exitCode = 128
-                        && message.StartsWith("fatal: not a git repository (or any ", StringComparison.Ordinal)
-                    then
-                        return s
-                    else
-                        return raise (IOException $"Git probe failed (exit {r.exitCode}): {message}")
-                | Error reason -> return raise (IOException $"Git probe failed: {reason}")
-        }
-
     let launch (e: ScheduleEntry) timeout =
         let reply =
             TaskCompletionSource<ScheduleReply>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -292,8 +240,7 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
 
                 try
                     try
-                        let! request = worktree e.session
-                        let! s = engine.CreateSession(request, ct)
+                        let! s = engine.CreateSession(e.session, ct, autoWorktree = true)
                         let id = s.meta.id
 
                         match engine.StartRun(id, e.prompt, Some timeout, true, ct) with

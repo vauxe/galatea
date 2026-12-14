@@ -794,6 +794,14 @@ module private Runtime =
         let hasProcesses () =
             procsActive || not (sharedProcs ()).IsEmpty
 
+        let active () =
+            current.IsSome
+            || side.IsSome
+            || not pending.IsEmpty
+            || not children.IsEmpty
+            || hasProcesses ()
+            || writer.HasPendingWrites
+
         let capture subscriber =
             Sync.withLock gate (fun () ->
                 if closing then
@@ -865,8 +873,7 @@ module private Runtime =
         member _.DirtyFiles = dirtyFiles
         member _.Files = files
 
-        member _.Active =
-            Sync.withLock gate (fun () -> current.IsSome || side.IsSome || hasProcesses ())
+        member _.Active = Sync.withLock gate active
 
         member _.Touch() = Sync.withLock gate touch
 
@@ -876,13 +883,8 @@ module private Runtime =
             Sync.withLock gate (fun () ->
                 not closing
                 && tickCount () - lastActivity >= ttl
-                && current.IsNone
-                && side.IsNone
-                && pending.IsEmpty
-                && children.IsEmpty
                 && subscriptions.Count = 0
-                && not (hasProcesses ())
-                && not writer.HasPendingWrites)
+                && not (active ()))
 
         member _.ActiveRunId = Sync.withLock gate (fun () -> current |> Option.map _.runId)
 
@@ -1404,17 +1406,40 @@ module private Runtime =
         if not (Guid.TryParseExact(id, "N") |> fst) then
             invalidArg "fileId" "Invalid image ID."
 
-        Storage.openRegular (Path.Combine(s.Files, Storage.safeName id)) FileAccess.Read
+        Storage.openRegular (Path.Combine(s.Files, Storage.safeName id)) FileAccess.Read false
 
-    let validateMedia s (media: MediaRef list) =
+    let validateMedia (s: Session) (media: MediaRef list) =
+        let mutable total = 0L
+
+        let count (m: MediaRef) =
+            if m.bytes <= 0L then
+                invalidArg "media" "Invalid media reference."
+
+            if m.bytes > int64 MediaRef.maxWindowBytes - total then
+                invalidArg "media" "Conversation images exceed 16 MiB."
+
+            total <- Checked.(+) total m.bytes
+
         for m in media do
             use file = mediaFile s m.fileId
 
-            if
-                file.Length <> m.bytes
-                || not (List.contains m.mimeType [ "image/png"; "image/jpeg"; "image/gif"; "image/webp" ])
-            then
+            if file.Length <> m.bytes || not (MediaRef.supportedMime m.mimeType) then
                 invalidArg "media" "Invalid media reference."
+
+            count m
+
+        // Compaction can drop settled turns, but must retain this entire tail.
+        let path = History.activePath (s.Writer.Entries())
+        let cut = History.settledCutpoints path |> List.tryLast |> Option.defaultValue 0L
+
+        for entry in path do
+            if entry.seq > cut then
+                match entry.event with
+                | Event.Input(_, _, images)
+                | Event.ToolResult { output = { images = images } } -> List.iter count images
+                | Event.ModelTurn _
+                | Event.Compaction _
+                | Event.Rewind _ -> ()
 
     let compact (loop: LoopConfig) history focus ct =
         task {
@@ -1689,8 +1714,7 @@ type SessionEngine
             reraise ()
 
     let load id env =
-        SessionWriter.OpenExisting(home, id, expectedRole = SessionRole.Root)
-        |> get
+        SessionWriter.OpenExistingOrThrow(home, id, expectedRole = SessionRole.Root)
         |> register env
 
     let access id ct recoverFaulted cold action =
@@ -1700,7 +1724,7 @@ type SessionEngine
                     ensure ()
 
                     if deleting.Contains id then
-                        raise (IOException "Session is being deleted.")
+                        raise (SessionErrorException(SessionErrorKind.Deleting, "Session is being deleted."))
 
                     sessions.TryGetValue id)
 
@@ -1733,7 +1757,7 @@ type SessionEngine
         access id ct recoverFaulted (fun () -> run (load id hostEnv)) run
 
     let readSession id ct cold live =
-        access id ct true (fun () -> Journal.readRoot home id |> get |> cold) live
+        access id ct true (fun () -> Journal.readRoot home id |> cold) live
         |> Task.FromResult
 
     let subscribe id afterSeq local ct =
@@ -1853,7 +1877,7 @@ type SessionEngine
                 let child (m: SessionMeta) childControl childToken : Task<Outcome> =
                     task {
                         let w, stored =
-                            SessionWriter.OpenExisting(home, m.id, expectedRole = SessionRole.Child) |> get
+                            SessionWriter.OpenExistingOrThrow(home, m.id, expectedRole = SessionRole.Child)
 
                         use _w = w :> IAsyncDisposable
 
@@ -1867,7 +1891,7 @@ type SessionEngine
                         let childMeta =
                             { stored with
                                 readOnly = stored.readOnly || m.readOnly
-                                autonomy = max stored.autonomy m.autonomy
+                                autonomy = Autonomy.restrict m.autonomy stored.autonomy
                                 addDirs = m.addDirs
                             }
 
@@ -1953,7 +1977,7 @@ type SessionEngine
                         ports =
                             {
                                 infer = Providers.infer dispatcher opts
-                                summarize = Providers.summarize dispatcher opts
+                                summarize = Providers.summarize dispatcher opts (Some record)
                                 estimate = Providers.estimateTokens
                                 append = if depth = 0 then s.Append else writer.Append
                                 drainInputs = drain control
@@ -1998,6 +2022,7 @@ type SessionEngine
                         | Error reason -> return Outcome.Failed reason
                         | Ok() ->
                             let! discovered = s.Mcp.Discover token
+                            token.ThrowIfCancellationRequested()
                             let processes = defaultArg run.scopedProcesses s.Processes
                             return! drive struct (0, root, s.Writer, processes, get discovered, None, token)
                 with
@@ -2180,15 +2205,23 @@ type SessionEngine
             let children = descendants (Journal.listSessions home false |> get) root
             let hidden = s.Writer.StageDelete(home, children)
 
-            for m in List.append children [ root ] do
-                for tree in Option.toList m.worktree do
-                    let! result = Agents.cleanup home tree hostEnv true
-                    get result
+            try
+                let errors = ResizeArray<string>()
 
-            if Directory.Exists(shared root.id) then
-                Directory.Delete(shared root.id, true)
+                for m in List.append children [ root ] do
+                    for tree in Option.toList m.worktree do
+                        match! Agents.cleanup home tree hostEnv with
+                        | Ok() -> ()
+                        | Error reason -> errors.Add reason
 
-            Directory.Delete(hidden, true)
+                if errors.Count > 0 then
+                    raise (IOException(String.concat Environment.NewLine errors))
+            finally
+                try
+                    if Directory.Exists(shared root.id) then
+                        Directory.Delete(shared root.id, true)
+                finally
+                    Directory.Delete(hidden, true)
         }
 
     let cleanupTrees metadata (s: Session) =
@@ -2199,7 +2232,7 @@ type SessionEngine
                     ()
 
             for tree in Option.toList s.Meta.worktree do
-                let! _ = Agents.cleanup home tree hostEnv false
+                let! _ = Agents.cleanup home tree hostEnv
                 ()
         }
 
@@ -2358,7 +2391,7 @@ type SessionEngine
             ])
         |> Task.FromResult
 
-    member _.CreateSession(request: SessionCreate, ct: CancellationToken) =
+    member _.CreateSession(request: SessionCreate, ct: CancellationToken, ?autoWorktree: bool) =
         task {
             ct.ThrowIfCancellationRequested()
 
@@ -2373,6 +2406,8 @@ type SessionEngine
                     Agents.findTemplate (Catalog.load home (Some cwd)) request.template
                     |> Result.defaultWith (invalidArg "template")
 
+                let readOnly = request.readOnly || (template |> Option.exists _.readOnly)
+
                 let addDirs =
                     [ for path, ro in request.addDirs -> get (Agents.directory cwd path), ro ]
 
@@ -2383,9 +2418,17 @@ type SessionEngine
                     |> Option.orElseWith (fun () -> config.models |> List.tryHead |> Option.map _.name)
                     |> Option.defaultValue ""
 
+                let! useWorktree =
+                    if request.worktree || (template |> Option.exists _.worktree) then
+                        Task.FromResult true
+                    elif defaultArg autoWorktree false && not readOnly then
+                        Agents.probeGitWorktree cwd hostEnv ct
+                    else
+                        Task.FromResult false
+
                 let! worktree =
                     task {
-                        if request.worktree || (template |> Option.exists _.worktree) then
+                        if useWorktree then
                             let! result = Agents.createWorktree home cwd "root" None hostEnv ct
                             return Some(get result)
                         else
@@ -2407,7 +2450,7 @@ type SessionEngine
                         addDirs = addDirs
                         model = model
                         autonomy = defaultArg request.autonomy config.autonomy
-                        readOnly = request.readOnly || (template |> Option.exists _.readOnly)
+                        readOnly = readOnly
                         createdAt = now
                         updatedAt = now
                     }
@@ -2423,7 +2466,7 @@ type SessionEngine
                             (register env (writer, m)).Summary)
                 with ex ->
                     for tree in Option.toList worktree do
-                        let! _ = Agents.cleanup home tree hostEnv false
+                        let! _ = Agents.cleanup home tree hostEnv
                         ()
 
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
@@ -2438,12 +2481,12 @@ type SessionEngine
         readSession
             id
             ct
-            (fun (dir, _) -> Journal.readBoard dir |> get |> List.skipWhile (fun e -> e.seq <= afterSeq))
+            (fun (dir, _) -> Journal.readBoardOrThrow dir |> List.skipWhile (fun e -> e.seq <= afterSeq))
             (fun s -> s.ReadBoard afterSeq)
 
     member _.GetHistory(id, afterSeq, ct) =
         let cold (dir, meta) =
-            let entries = Journal.readEntries dir |> get
+            let entries = Journal.readEntriesOrThrow dir
 
             let snapshot =
                 {

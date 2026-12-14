@@ -42,6 +42,7 @@ type ProcessSummary =
 type ProcessContext =
     {
         launchCommand: string
+        cwd: string
         recentStdin: string
         recentOutput: string
     }

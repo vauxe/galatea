@@ -599,6 +599,7 @@ let tests =
                     Expect.equal (ok ctrl).status ProcessStatus.Running "shell survived Ctrl-C"
                     let context = table.TryGetContext(id).Value
                     Expect.equal context.launchCommand req.cmd "review launch command"
+                    Expect.equal context.cwd req.cwd "review launch directory"
                     Expect.stringContains context.recentOutput "cat-started" "review output"
                     Expect.stringContains context.recentStdin "\003" "review raw stdin"
                     let! finish = table.Send(id, "printf 'shell-%s\\n' alive; exit 7\n", false, 2000, ct)
