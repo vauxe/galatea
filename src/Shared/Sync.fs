@@ -12,6 +12,11 @@ module internal Sync =
         finally
             gate.Exit()
 
+    let onDisposeAsync (action: unit -> Task) =
+        { new System.IAsyncDisposable with
+            member _.DisposeAsync() = ValueTask(action ())
+        }
+
     let observeFault (work: Task) =
         work.ContinueWith(
             (fun (failed: Task) -> failed.Exception |> ignore),

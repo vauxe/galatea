@@ -550,41 +550,28 @@ let private jsonLine write =
 let boardTitle (entry: BoardEntry) =
     $"Board #{entry.seq} · {entry.author}{BoardEntry.mentionSuffix entry}"
 
-let private emit (sessionId: string) runId (event: ServerEvent) =
-    let line (agentId: SessionId) (agent: string) (kind: string) body =
-        jsonLine (fun w ->
-            w.WriteString("type", kind)
-            w.WriteString("sessionId", sessionId)
-            w.WriteString("agentId", agentId)
-            w.WriteString("agent", agent)
-            body w)
+let private emit (sessionId: SessionId) (agentId: SessionId) (agent: string) (kind: string) body =
+    jsonLine (fun w ->
+        w.WriteString("type", kind)
+        w.WriteString("sessionId", sessionId)
+        w.WriteString("agentId", agentId)
+        w.WriteString("agent", agent)
+        body w)
 
-    match event with
-    | ServerEvent.Delta(id, agentId, agent, text) when id = runId ->
-        line agentId agent "delta" (fun w -> w.WriteString("text", text))
-    | ServerEvent.ToolEvent(id, agentId, agent, ToolEvent.Started call) when id = runId ->
-        line agentId agent "tool-started" (fun w ->
+let private emitTool sessionId agentId agent tool =
+    let line = emit sessionId agentId agent
+
+    match tool with
+    | ToolEvent.Started call ->
+        line "tool-started" (fun w ->
             w.WriteString("callId", call.id)
             w.WriteString("name", call.name)
             w.WriteString("args", call.args))
-    | ServerEvent.ToolEvent(id, agentId, agent, ToolEvent.Finished reply) when id = runId ->
-        line agentId agent "tool-finished" (fun w ->
+    | ToolEvent.Finished reply ->
+        line "tool-finished" (fun w ->
             w.WriteString("callId", reply.callId)
             w.WriteBoolean("isError", reply.output.isError)
             w.WriteString("text", reply.output.content))
-    | ServerEvent.Delta _
-    | ServerEvent.ToolEvent _
-    | ServerEvent.MetadataChanged _
-    | ServerEvent.ChildrenChanged _
-    | ServerEvent.ProcsChanged _
-    | ServerEvent.BoardPosted _
-    | ServerEvent.Snapshot _
-    | ServerEvent.ApprovalRequired _
-    | ServerEvent.ApprovalResolved _
-    | ServerEvent.StatusChanged _
-    | ServerEvent.EntryCommitted _
-    | ServerEvent.Completed _
-    | ServerEvent.Error _ -> ()
 
 let private finish (format: OutputFormat) (sessionId: string) (spent: int64) outcome =
     let name, code, text =
@@ -621,30 +608,28 @@ let private finish (format: OutputFormat) (sessionId: string) (spent: int64) out
     code
 
 let readPrompt (value: string option) (ct: CancellationToken) =
-    task {
-        let! prompt =
-            task {
-                match value with
-                | Some text when text <> "-" -> return text
-                | None when not Console.IsInputRedirected ->
-                    return raise (InvalidDataException "Expected a prompt or redirected stdin.")
-                | None
-                | Some _ ->
-                    use input = Console.OpenStandardInput()
-
-                    let! bytes =
-                        BoundedIO.readStreamUsing
-                            1048576L
-                            (fun () -> InvalidDataException "Prompt exceeds 1 MiB.")
-                            (fun buffer -> input.ReadAsync(buffer, ct))
-
-                    return Utf8.decode bytes
-            }
-
+    let validate prompt =
         if String.IsNullOrWhiteSpace prompt then
             raise (InvalidDataException "Expected a nonempty prompt.")
 
-        return prompt
+        prompt
+
+    task {
+        match value with
+        | Some text when text <> "-" -> return validate text
+        | None when not Console.IsInputRedirected ->
+            return raise (InvalidDataException "Expected a prompt or redirected stdin.")
+        | None
+        | Some _ ->
+            use input = Console.OpenStandardInput()
+
+            let! bytes =
+                BoundedIO.readStreamUsing
+                    1048576L
+                    (fun () -> InvalidDataException "Prompt exceeds 1 MiB.")
+                    (fun buffer -> input.ReadAsync(buffer, ct))
+
+            return validate (Utf8.decode bytes)
     }
 
 let requireAccepted reply =
@@ -824,9 +809,7 @@ let private runPrint (client: EngineClient) format (request: HeadlessRequest) (c
                         | Some result -> terminal <- Some(Ok(result.outcome, result.spentTokens))
                         | None -> terminal <- Some(Error $"Cannot confirm the outcome of run {runId}.")
                     else
-                        let event = stream.Current
-
-                        match event with
+                        match stream.Current with
                         | ServerEvent.Completed result when result.runId = runId ->
                             terminal <- Some(Ok(result.outcome, result.spentTokens))
                         | ServerEvent.ApprovalRequired req when req.runId = runId ->
@@ -840,10 +823,12 @@ let private runPrint (client: EngineClient) format (request: HeadlessRequest) (c
                                     client.sendCommand id (SessionCommand.Approve(req.approvalId, decision)) token
 
                                 ()
+                        | ServerEvent.Delta(run, agentId, agent, text) when run = runId && format = StreamJson ->
+                            emit id agentId agent "delta" (fun w -> w.WriteString("text", text))
+                        | ServerEvent.ToolEvent(run, agentId, agent, tool) when run = runId && format = StreamJson ->
+                            emitTool id agentId agent tool
                         | ServerEvent.Delta _
-                        | ServerEvent.ToolEvent _ ->
-                            if format = StreamJson then
-                                emit id runId event
+                        | ServerEvent.ToolEvent _
                         | ServerEvent.Completed _
                         | ServerEvent.ApprovalRequired _
                         | ServerEvent.EntryCommitted _

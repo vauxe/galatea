@@ -41,12 +41,6 @@ module Interactive =
             let mutable delay = 200
             Console.Error.WriteLine($"Session {id}  (/exit to detach)")
 
-            let send command =
-                task {
-                    let! reply = client.sendCommand id command ct
-                    Cli.requireAccepted reply
-                }
-
             let interact stream (state: HistorySnapshot) =
                 task {
                     let mutable running = state.status <> SessionStatus.Idle
@@ -119,7 +113,8 @@ module Interactive =
                             | Some "/quit" -> attached <- false
                             | Some line when String.IsNullOrWhiteSpace line -> ()
                             | Some line ->
-                                do! send (SessionCommand.UserInput(line, []))
+                                let! reply = client.sendCommand id (SessionCommand.UserInput(line, [])) ct
+                                Cli.requireAccepted reply
                                 running <- true
                 }
 
@@ -238,9 +233,7 @@ module Interactive =
                     if connected then
                         let! _ =
                             post (fun s ->
-                                { s with
-                                    director = { s.director with Connected = false }
-                                }
+                                { s with director.Connected = false }
                                 |> TuiState.info $"Reconnecting · {ex.Message}")
 
                         connected <- false
@@ -778,21 +771,17 @@ module Interactive =
                             | Backdrop.Companion _ -> ()
 
             use _join =
-                { new IAsyncDisposable with
-                    member _.DisposeAsync() =
-                        ValueTask(
-                            task {
-                                lifetime.Cancel()
+                Sync.onDisposeAsync (fun () ->
+                    task {
+                        lifetime.Cancel()
 
-                                try
-                                    do! Task.WhenAll(tasks).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
-                                finally
-                                    current <- None
+                        try
+                            do! Task.WhenAll(tasks).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+                        finally
+                            current <- None
 
-                                do! stage.Close()
-                            }
-                        )
-                }
+                        do! stage.Close()
+                    })
 
             let running = app.RunAsync ct
 

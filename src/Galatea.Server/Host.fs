@@ -217,10 +217,9 @@ module private Http =
             let query = ctx.Request.Query
 
             let mode =
-                if query.ContainsKey "ifIdle" then
-                    query["ifIdle"].ToString()
-                else
-                    "false"
+                match query.TryGetValue "ifIdle" with
+                | true, value -> value.ToString()
+                | false, _ -> "false"
 
             match mode with
             | "true" when not (scheduler.TryBeginIdleDrain()) -> error ctx 409 "Sessions active."
@@ -292,14 +291,8 @@ module private Http =
         post "schedules" (fun ctx ->
             task {
                 let! entry = input ctx ScheduleJson.entry
-
-                do!
-                    manage
-                        ctx
-                        (ScheduleOp.Add
-                            { entry with
-                                session = local ctx entry.session
-                            })
+                let session = local ctx entry.session
+                do! manage ctx (ScheduleOp.Add { entry with session = session })
             })
 
         delete "schedules/{id}" (fun ctx -> manage ctx (ScheduleOp.Remove(id ctx)))

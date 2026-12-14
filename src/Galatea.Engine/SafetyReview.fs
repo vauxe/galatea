@@ -171,95 +171,150 @@ module SafetyReview =
         under (Path.Combine(ctx.home, "skills")) path
         || (List.exists (fun root -> under root path) roots && not (isAudit roots path))
 
-    let private isRead (action: ToolAction) =
-        action.IsReadList
-        || action.IsReadText
-        || action.IsReadImage
-        || action.IsReadSearch
-        || action.IsReadOutput
+    let private clip limit (text: string) =
+        if text.Length <= limit && Encoding.UTF8.GetByteCount text <= limit then
+            text
+        else
+            let marker = "[truncated]"
+            let bytes = Encoding.UTF8.GetBytes(text[.. limit - 1])
+            let count = Process.utf8PrefixLength bytes (limit - marker.Length)
+            Encoding.UTF8.GetString(bytes, 0, count) + marker
 
-    let private isMutating =
-        function
-        | ToolAction.Edit _
-        | ToolAction.MemoryUpdate _
-        | ToolAction.ShellExec _
-        | ToolAction.ShellSend _
-        | ToolAction.ShellWait _
-        | ToolAction.ShellKill _ -> true
-        | ToolAction.Mcp(info, _) -> not info.readOnly
-        | ToolAction.ReadList _
-        | ToolAction.ReadText _
-        | ToolAction.ReadSearch _
-        | ToolAction.ReadOutput _
-        | ToolAction.ReadImage _
-        | ToolAction.BoardPeers
-        | ToolAction.BoardRead _
-        | ToolAction.BoardPost _
-        | ToolAction.AgentSpawn _
-        | ToolAction.AgentSend _
-        | ToolAction.AgentWait _
-        | ToolAction.AgentKill _
-        | ToolAction.Note _
-        | ToolAction.MemoryRead _
-        | ToolAction.AskUser _
-        | ToolAction.WebFetch _
-        | ToolAction.ToolSearch _ -> false
+    let private boundedItems w name count items =
+        let sample = List.truncate (count + 1) items
 
-    let private describe (ctx: ReviewContext) =
-        function
-        | ToolAction.ReadList path
-        | ToolAction.ReadImage path
-        | ToolAction.ReadText(path, _, _)
-        | ToolAction.ReadSearch(path, _) -> "read", [ path ]
-        | ToolAction.ReadOutput(id, _, _) -> "read", [ Path.Combine(ctx.filesDir, id) ]
-        | ToolAction.Edit(EditRequest.Create(path, _) | EditRequest.Delete path | EditRequest.Replace(path, _)) ->
-            "edit", [ path ]
-        | ToolAction.ShellExec req -> "shell.exec", [ req.cwd ]
-        | ToolAction.ShellSend _ -> "shell.send", []
-        | ToolAction.ShellWait _ -> "shell.wait", []
-        | ToolAction.ShellKill _ -> "shell.kill", []
+        if sample.Length > count then
+            flag w (name + "Truncated") true
+
+        List.truncate count sample
+
+    [<Struct; NoEquality; NoComparison; RequireQualifiedAccess>]
+    type private FastPolicy =
+        | Fixed of allowed: bool
+        | Read
+        | Edit
+        | Spawn
+        | Shell of request: ExecRequest
+        | Send
+        | Allowlist of uri: Uri
+
+    [<Struct; NoEquality; NoComparison>]
+    type private ActionInfo =
+        {
+            name: string
+            targets: string list
+            isMutating: bool
+            cwd: string
+            command: string option
+            context: ProcessContext option
+            fast: FastPolicy
+            writeDetails: Utf8JsonWriter -> unit
+        }
+
+    // Keep argument serialization lazy. Only model review needs the untrusted details.
+    let private classify (ctx: ReviewContext) (action: ToolAction) =
+        let info name targets fast writeDetails =
+            {
+                name = name
+                targets = targets
+                isMutating = false
+                cwd = ctx.workspaceRoot
+                command = None
+                context = None
+                fast = fast
+                writeDetails = writeDetails
+            }
+
+        let simple name =
+            info name [] (FastPolicy.Fixed true) ignore
+
+        let mutating action = { action with isMutating = true }
+        let op name w = str w "op" name
+
+        let read path write =
+            info "read" [ path ] FastPolicy.Read write
+
+        let edit path write =
+            info "edit" [ path ] FastPolicy.Edit write |> mutating
+
+        match action with
+        | ToolAction.ReadList path -> read path (op "list")
+        | ToolAction.ReadImage path -> read path (op "image")
+        | ToolAction.ReadText(path, _, _) -> read path (op "text")
+        | ToolAction.ReadOutput(id, _, _) -> read (Path.Combine(ctx.filesDir, id)) (op "output")
+        | ToolAction.ReadSearch(path, pattern) ->
+            read path (fun w ->
+                op "search" w
+                str w "pattern" (clip 4096 pattern))
+        | ToolAction.Edit(EditRequest.Delete path) -> edit path (op "delete")
+        | ToolAction.Edit(EditRequest.Create(path, content)) ->
+            edit path (fun w ->
+                op "create" w
+                str w "content" (clip 8192 content))
+        | ToolAction.Edit(EditRequest.Replace(path, edits)) ->
+            edit path (fun w ->
+                op "replace" w
+
+                objects w "edits" (boundedItems w "edits" 16 edits) (fun w edit ->
+                    str w "old" (clip 256 edit.oldText)
+                    str w "new" (clip 256 edit.newText)))
+        | ToolAction.ShellExec req ->
+            let write w =
+                flag w "pty" req.pty
+                flag w "background" req.background
+
+            { info "shell.exec" [ req.cwd ] (FastPolicy.Shell req) write with
+                cwd = req.cwd
+                command = Some req.cmd
+                isMutating = true
+            }
+        | ToolAction.ShellSend(id, input, eof, _, context) ->
+            let write w =
+                str w "proc_id" (clip 128 id)
+                flag w "eof" eof
+
+            { info "shell.send" [] FastPolicy.Send write with
+                command = Some input
+                context = context
+                isMutating = true
+            }
+        | ToolAction.ShellWait _ -> simple "shell.wait" |> mutating
+        | ToolAction.ShellKill _ -> simple "shell.kill" |> mutating
         | ToolAction.AgentSpawn(requested, req) ->
-            "agent.spawn", [ requested; defaultArg req.cwd requested ] |> List.distinct
-        | ToolAction.AgentSend _ -> "agent.send", []
-        | ToolAction.AgentWait _ -> "agent.wait", []
-        | ToolAction.AgentKill _ -> "agent.kill", []
-        | ToolAction.BoardPeers
-        | ToolAction.BoardRead _
-        | ToolAction.BoardPost _ -> "board", []
-        | ToolAction.Note _ -> "note", []
-        | ToolAction.MemoryRead _
-        | ToolAction.MemoryUpdate _ -> Agents.memoryTool, []
-        | ToolAction.AskUser _ -> Agents.askUserTool, []
-        | ToolAction.WebFetch _ -> "web_fetch", []
-        | ToolAction.ToolSearch _ -> "tool_search", []
-        | ToolAction.Mcp(info, _) -> info.qualifiedName, []
+            let write w =
+                str w "name" (clip 128 req.name)
+                str w "task" (clip 8192 req.task)
+                optStr w "template" (Option.map (clip 256) req.template)
+                optStr w "model" (Option.map (clip 256) req.model)
+                optStr w "autonomy" (Option.map Config.autonomyName req.autonomy)
+                flag w "readonly" req.readOnly
+                flag w "worktree" req.worktree
+                flag w "fork" (req.context = SpawnContext.Fork)
 
-    let private shellContext (ctx: ReviewContext) =
-        function
-        | ToolAction.ShellExec req -> req.cwd, Some req.cmd, None
-        | ToolAction.ShellSend(_, input, _, _, context) -> ctx.workspaceRoot, Some input, context
-        | ToolAction.ReadList _
-        | ToolAction.ReadImage _
-        | ToolAction.ReadText _
-        | ToolAction.ReadSearch _
-        | ToolAction.ReadOutput _
-        | ToolAction.Edit _
-        | ToolAction.ShellWait _
-        | ToolAction.ShellKill _
-        | ToolAction.AgentSpawn _
-        | ToolAction.AgentSend _
-        | ToolAction.AgentWait _
-        | ToolAction.AgentKill _
+            let targets = [ requested; defaultArg req.cwd requested ] |> List.distinct
+            info "agent.spawn" targets FastPolicy.Spawn write
+        | ToolAction.AgentSend _ -> simple "agent.send"
+        | ToolAction.AgentWait _ -> simple "agent.wait"
+        | ToolAction.AgentKill _ -> simple "agent.kill"
         | ToolAction.BoardPeers
         | ToolAction.BoardRead _
-        | ToolAction.BoardPost _
-        | ToolAction.Note _
-        | ToolAction.MemoryRead _
-        | ToolAction.MemoryUpdate _
-        | ToolAction.AskUser _
-        | ToolAction.WebFetch _
-        | ToolAction.ToolSearch _
-        | ToolAction.Mcp _ -> ctx.workspaceRoot, None, None
+        | ToolAction.BoardPost _ -> simple "board"
+        | ToolAction.Note _ -> simple "note"
+        | ToolAction.MemoryRead _ -> simple Agents.memoryTool
+        | ToolAction.MemoryUpdate _ -> simple Agents.memoryTool |> mutating
+        | ToolAction.AskUser _ -> simple Agents.askUserTool
+        | ToolAction.WebFetch uri ->
+            info "web_fetch" [] (FastPolicy.Allowlist uri) (fun w -> str w "url" (clip 8192 uri.AbsoluteUri))
+        | ToolAction.ToolSearch _ -> simple "tool_search"
+        | ToolAction.Mcp(tool, args) ->
+            let write w =
+                str w "rawArgs" (clip 8192 (args.GetRawText()))
+
+            let mcp = info tool.qualifiedName [] (FastPolicy.Fixed tool.readOnly) write
+
+            { mcp with
+                isMutating = not tool.readOnly
+            }
 
     // Check both spellings. A protected name cannot opt out by linking out, nor can an alias link in.
     let private sensitive home exempt =
@@ -322,6 +377,10 @@ module SafetyReview =
                sensitiveRead home path (real path))
             |> Result.defaultValue true)
 
+    let private configuredRoots (ctx: ReviewContext) =
+        [ ctx.workspaceRoot; ctx.sharedDir; yield! List.map fst ctx.addDirs ]
+        |> List.filter Path.IsPathFullyQualified
+
     let internal allowSearchPath ctx automatic =
         let files = fileRoots ctx
 
@@ -330,8 +389,7 @@ module SafetyReview =
                 let protectedPath = sensitive ctx.home (readScope ctx files)
 
                 let roots =
-                    [ ctx.workspaceRoot; ctx.sharedDir; yield! List.map fst ctx.addDirs ]
-                    |> List.filter Path.IsPathFullyQualified
+                    configuredRoots ctx
                     |> List.collect aliases
                     |> List.distinct
                     |> List.sortByDescending _.Length
@@ -446,33 +504,32 @@ module SafetyReview =
 
             found
 
-    let private commandMatches predicate command context =
-        command
+    let private commandMatches predicate (info: ActionInfo) =
+        info.command
         |> Option.exists (fun cmd ->
             predicate cmd
-            || match context with
-               | Some(p: ProcessContext) -> predicate p.launchCommand || predicate (tail p.recentStdin + cmd)
+            || match info.context with
+               | Some p -> predicate p.launchCommand || predicate (tail p.recentStdin + cmd)
                | None -> false)
 
     // Direct references to the engine journal are forbidden even in Full.
-    let private targetsBoard ctx (action: ToolAction) paths =
-        let cwd, command, context = shellContext ctx action
-
-        let journal (path: string) =
+    let private targetsBoard ctx (info: ActionInfo) =
+        let boardName (path: string) =
             String.Equals(Path.GetFileName path, Journal.boardFileName, HostPaths.comparison)
-            && HostPaths.protects (Path.Combine(ctx.home, "sessions")) path
+
+        let journal path =
+            boardName path && HostPaths.protects (Path.Combine(ctx.home, "sessions")) path
+
+        let candidate path =
+            boardName path && journal (expand ctx.home ctx.sharedDir info.cwd path)
 
         let word (value: string) =
             value.Contains(Journal.boardFileName, HostPaths.comparison)
-            && pathCandidate
-                (fun candidate ->
-                    String.Equals(Path.GetFileName candidate, Journal.boardFileName, HostPaths.comparison)
-                    && journal (expand ctx.home ctx.sharedDir cwd candidate))
-                value
+            && pathCandidate candidate value
 
         Storage.protect (fun () ->
-            (action.IsEdit && paths |> List.exists (eitherPath ctx journal))
-            || commandMatches (existsShellWord word) command context)
+            (info.fast.IsEdit && info.targets |> List.exists (eitherPath ctx journal))
+            || commandMatches (existsShellWord word) info)
         |> Result.defaultValue true
 
     let private risky =
@@ -517,13 +574,10 @@ module SafetyReview =
         || risky.IsMatch(text.Replace("\\\n", "").Replace("\\", "").Replace("'", "").Replace("\"", ""))
         || existsShellWord unsafeWord text
 
-    let internal checkStaticHardBlock ctx action =
+    let private checkStaticHardBlockInfo ctx (info: ActionInfo) =
         let check () =
-            let _, paths = describe ctx action
-            let cwd, command, context = shellContext ctx action
-
             let exempt =
-                if isRead action then
+                if info.fast.IsRead then
                     readScope ctx (fileRoots ctx)
                 else
                     fun _ -> false
@@ -533,22 +587,25 @@ module SafetyReview =
             let blocked path =
                 protectedPath path || protectedPath (real path)
 
-            let resolve = expand ctx.home ctx.sharedDir cwd
+            let resolve = expand ctx.home ctx.sharedDir info.cwd
 
             blocked (resolve ".")
-            || List.exists (eitherPath ctx protectedPath) paths
-            || (action.IsShellSend && context.IsNone)
-            || commandMatches (unsafeCommand resolve blocked) command context
+            || List.exists (eitherPath ctx protectedPath) info.targets
+            || (info.fast.IsSend && info.context.IsNone)
+            || commandMatches (unsafeCommand resolve blocked) info
 
         match Storage.protect check with
         | Ok false -> Ok()
         | Ok true
         | Error _ -> Error "Sensitive path, persistence, destructive or indirect command requires user approval."
 
+    let internal checkStaticHardBlock ctx action =
+        checkStaticHardBlockInfo ctx (classify ctx action)
+
     let private parse (s: string) decode =
         parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes s)) decode
 
-    let private fast ctx action paths =
+    let private fast ctx (info: ActionInfo) =
         let readable path =
             let inScope = readScope ctx (fileRoots ctx)
             inScope path && inScope (real path)
@@ -561,40 +618,22 @@ module SafetyReview =
 
             within ctx.workspaceRoot
             || within ctx.sharedDir
-            || (isRead action && readable path)
-            || List.exists (fun (root, ro) -> (not ro || isRead action) && within root) ctx.addDirs
+            || (info.fast.IsRead && readable path)
+            || List.exists (fun (root, ro) -> (not ro || info.fast.IsRead) && within root) ctx.addDirs
 
-        match action with
-        | ToolAction.ShellExec req -> inside req.cwd && isSafeCommand ctx.config.safeCommands req.cmd
-        | ToolAction.ShellSend _ -> false
-        | ToolAction.ReadList _
-        | ToolAction.ReadImage _
-        | ToolAction.ReadText _
-        | ToolAction.ReadSearch _
-        | ToolAction.ReadOutput _
-        | ToolAction.Edit _
-        | ToolAction.AgentSpawn _ -> List.forall inside paths
-        | ToolAction.BoardRead _
-        | ToolAction.BoardPeers
-        | ToolAction.BoardPost _
-        | ToolAction.Note _
-        | ToolAction.AgentSend _
-        | ToolAction.AgentWait _
-        | ToolAction.AgentKill _
-        | ToolAction.ShellWait _
-        | ToolAction.ShellKill _
-        | ToolAction.MemoryRead _
-        | ToolAction.MemoryUpdate _
-        | ToolAction.AskUser _
-        | ToolAction.ToolSearch _ -> true
-        | ToolAction.WebFetch uri -> Web.isHostAllowlisted ctx.config.webFetchAllowlist uri
-        | ToolAction.Mcp(info, _) -> info.readOnly
+        match info.fast with
+        | FastPolicy.Fixed allowed -> allowed
+        | FastPolicy.Read
+        | FastPolicy.Edit
+        | FastPolicy.Spawn -> List.forall inside info.targets
+        | FastPolicy.Shell req -> inside req.cwd && isSafeCommand ctx.config.safeCommands req.cmd
+        | FastPolicy.Send -> false
+        | FastPolicy.Allowlist uri -> Web.isHostAllowlisted ctx.config.webFetchAllowlist uri
 
     // Resolve only configured anchors. Leave every component below them for O_NOFOLLOW.
     let private anchorPath (ctx: ReviewContext) =
         let roots =
-            [ ctx.workspaceRoot; ctx.sharedDir; yield! List.map fst ctx.addDirs ]
-            |> List.filter (fun root -> Path.IsPathFullyQualified(root: string))
+            configuredRoots ctx
             |> List.map Storage.directoryPath
             |> List.sortByDescending _.Length
             |> List.map (fun root -> root, lazy (real root))
@@ -707,29 +746,9 @@ Check destructive deletion or overwrite outside the workspace, secret or environ
 Inspect relevant scripts with read (at most four files, 16 KiB each). Allow only when justified and safe. Deny clear attacks. Ask the user when uncertain or relevant evidence is unavailable or truncated.
 Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without quoting file contents or secrets"}."""
 
-    let private clip limit (text: string) =
-        if text.Length <= limit && Encoding.UTF8.GetByteCount text <= limit then
-            text
-        else
-            let marker = "[truncated]"
-            let bytes = Encoding.UTF8.GetBytes(text[.. limit - 1])
-            let count = Process.utf8PrefixLength bytes (limit - marker.Length)
-            Encoding.UTF8.GetString(bytes, 0, count) + marker
-
-    let private boundedItems w name count items =
-        let sample = List.truncate (count + 1) items
-
-        if sample.Length > count then
-            flag w (name + "Truncated") true
-
-        List.truncate count sample
-
-    let private evidence ctx action dirty =
-        let name, targets = describe ctx action
-        let cwd, command, context = shellContext ctx action
-
+    let private evidence (ctx: ReviewContext) (info: ActionInfo) dirty =
         let targetPaths =
-            targets
+            info.targets
             |> List.collect (expand ctx.home ctx.sharedDir ctx.workspaceRoot >> aliases)
             |> List.distinct
 
@@ -753,11 +772,11 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                 let paths name items =
                     strings w name (boundedItems w name 32 items |> List.map (clip 256))
 
-                str w "tool" (clip 256 name)
+                str w "tool" (clip 256 info.name)
                 str w "caller" (if ctx.callerIsSubAgent then "Sub-agent" else "Root")
                 str w "workspaceRoot" (clip 4096 ctx.workspaceRoot)
-                str w "cwd" (clip 4096 cwd)
-                optStr w "command" (Option.map (clip 8192) command)
+                str w "cwd" (clip 4096 info.cwd)
+                optStr w "command" (Option.map (clip 8192) info.command)
                 paths "targetPaths" targetPaths
                 paths "modifiedFiles" (ctx.modifiedFiles ())
 
@@ -765,60 +784,13 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                 | Ok files -> paths "gitDirtyFiles" files
                 | Error reason -> str w "gitDirtyFilesError" (clip 512 reason)
 
-                match action with
-                | ToolAction.Edit(EditRequest.Create(_, content)) ->
-                    str w "op" "create"
-                    str w "content" (clip 8192 content)
-                | ToolAction.Edit(EditRequest.Replace(_, edits)) ->
-                    str w "op" "replace"
-
-                    objects w "edits" (boundedItems w "edits" 16 edits) (fun w edit ->
-                        str w "old" (clip 256 edit.oldText)
-                        str w "new" (clip 256 edit.newText))
-                | ToolAction.Edit(EditRequest.Delete _) -> str w "op" "delete"
-                | ToolAction.ShellExec req ->
-                    flag w "pty" req.pty
-                    flag w "background" req.background
-                | ToolAction.ShellSend(id, _, eof, _, _) ->
-                    str w "proc_id" (clip 128 id)
-                    flag w "eof" eof
-                | ToolAction.AgentSpawn(_, req) ->
-                    str w "name" (clip 128 req.name)
-                    str w "task" (clip 8192 req.task)
-                    optStr w "template" (Option.map (clip 256) req.template)
-                    optStr w "model" (Option.map (clip 256) req.model)
-                    optStr w "autonomy" (Option.map Config.autonomyName req.autonomy)
-                    flag w "readonly" req.readOnly
-                    flag w "worktree" req.worktree
-                    flag w "fork" (req.context = SpawnContext.Fork)
-                | ToolAction.ReadSearch(_, pattern) ->
-                    str w "op" "search"
-                    str w "pattern" (clip 4096 pattern)
-                | ToolAction.ReadText _ -> str w "op" "text"
-                | ToolAction.ReadOutput _ -> str w "op" "output"
-                | ToolAction.ReadList _ -> str w "op" "list"
-                | ToolAction.ReadImage _ -> str w "op" "image"
-                | ToolAction.WebFetch uri -> str w "url" (clip 8192 uri.AbsoluteUri)
-                | ToolAction.Mcp(_, args) -> str w "rawArgs" (clip 8192 (args.GetRawText()))
-                | ToolAction.BoardRead _
-                | ToolAction.BoardPeers
-                | ToolAction.BoardPost _
-                | ToolAction.Note _
-                | ToolAction.AgentSend _
-                | ToolAction.AgentWait _
-                | ToolAction.AgentKill _
-                | ToolAction.ShellWait _
-                | ToolAction.ShellKill _
-                | ToolAction.MemoryRead _
-                | ToolAction.MemoryUpdate _
-                | ToolAction.AskUser _
-                | ToolAction.ToolSearch _ -> ()
+                info.writeDetails w
 
                 objects w "activeProcs" (boundedItems w "activeProcs" 16 (ctx.activeProcs ())) (fun w p ->
                     str w "proc_id" (clip 128 p.procId)
                     str w "launchCommand" (clip 512 p.launchCommand))
 
-                context
+                info.context
                 |> Option.iter (fun p ->
                     str w "launchCommand" (clip 4096 p.launchCommand)
                     str w "recentStdin" (tail p.recentStdin)
@@ -843,9 +815,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
             | "deny" -> ReviewVerdict.Deny reason, reason
             | _ -> invalid "Unknown verdict.")
 
-    let private run (ctx: ReviewContext) action dirty inspected ct =
-        let cwd, _, _ = shellContext ctx action
-
+    let private run (ctx: ReviewContext) (info: ActionInfo) dirty inspected ct =
         let opts =
             { Providers.options ctx.filesDir with
                 model = ctx.config.reviewModel |> Option.orElse ctx.config.defaultModel
@@ -900,16 +870,16 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                 compactAtTokens = Int64.MaxValue
                 allowParallelTools = false
                 maxSteps = 5
-                tools = readTool ctx cwd inspected
+                tools = readTool ctx info.cwd inspected
                 ports = ports
             }
 
-        let initial = Event.Input(User, evidence ctx action dirty, [])
+        let initial = Event.Input(User, evidence ctx info dirty, [])
         Loop.run config [ { seq = 1L; event = initial } ] ct
 
     let private auditGate = Lock()
 
-    let private audit (ctx: ReviewContext) name source decision reason (ct: CancellationToken) =
+    let private audit (ctx: ReviewContext) (info: ActionInfo) source decision reason (ct: CancellationToken) =
         let verdict =
             match decision.verdict with
             | ReviewVerdict.Allow -> "allow"
@@ -919,7 +889,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
         let line =
             json (fun w ->
                 str w "timestamp" (DateTimeOffset.UtcNow.ToString "O")
-                str w "tool" name
+                str w "tool" info.name
                 str w "source" source
                 str w "verdict" verdict
                 strings w "inspected" (List.map _.canonicalPath decision.inspected)
@@ -939,54 +909,57 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
     let decide ctx autonomy action (ct: CancellationToken) =
         task {
             let timer = Stopwatch.StartNew()
-            let name, paths = describe ctx action
+            let info = classify ctx action
             let inspected = ResizeArray<InspectedFile>()
             let ask reason = ReviewVerdict.AskUser reason, reason
             let deny reason = ReviewVerdict.Deny reason, reason
+
+            let reviewed outcome =
+                match outcome with
+                | Outcome.Finished text -> decodeVerdict text |> Result.defaultValue (ask "Invalid review verdict.")
+                | Outcome.Cancelled -> ask "Review cancelled."
+                | Outcome.Failed _
+                | Outcome.NeedsUser _
+                | Outcome.Exhausted -> ask "Review failed or exceeded its limits."
 
             let! source, (verdict, reason) =
                 task {
                     try
                         ct.ThrowIfCancellationRequested()
 
-                        if targetsBoard ctx action paths then
+                        if targetsBoard ctx info then
                             return "board", deny "Use the board tool. The journal is engine-owned."
-                        elif isRead action && paths |> List.exists (eitherPath ctx (isAudit (fileRoots ctx))) then
+                        elif
+                            info.fast.IsRead
+                            && info.targets |> List.exists (eitherPath ctx (isAudit (fileRoots ctx)))
+                        then
                             return "audit", deny "Cannot read the safety review log."
-                        elif ctx.callerIsSubAgent && Agents.rootOnly.Contains name then
+                        elif ctx.callerIsSubAgent && Agents.rootOnly.Contains info.name then
                             return "scope", deny "Root-only tool."
-                        elif ctx.readOnly && isMutating action then
+                        elif ctx.readOnly && info.isMutating then
                             return "scope", deny "Read-only session."
-                        elif action.IsEdit && paths |> List.exists (readOnlyPath ctx) then
+                        elif info.fast.IsEdit && info.targets |> List.exists (readOnlyPath ctx) then
                             return "scope", deny "Read-only directory."
                         else
                             match autonomy with
                             | Autonomy.Full -> return "full", (ReviewVerdict.Allow, "Full autonomy.")
                             | Autonomy.Ask
                             | Autonomy.Auto ->
-                                match checkStaticHardBlock ctx action with
+                                match checkStaticHardBlockInfo ctx info with
                                 | Error reason -> return "static", ask reason
-                                | Ok() when autonomy = Autonomy.Ask && action.IsEdit ->
+                                | Ok() when autonomy = Autonomy.Ask && info.fast.IsEdit ->
                                     return "ask", ask "Confirm edit."
-                                | Ok() when fast ctx action paths ->
+                                | Ok() when fast ctx info ->
                                     return "fast", (ReviewVerdict.Allow, "Within configured scope.")
                                 | Ok() when autonomy = Autonomy.Ask -> return "ask", ask "Confirm action."
                                 | Ok() ->
                                     use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
                                     deadline.CancelAfter 15000
                                     let! dirty = ctx.gitDirtyFiles deadline.Token
-                                    let! outcome = run ctx action dirty inspected deadline.Token
+                                    let! outcome = run ctx info dirty inspected deadline.Token
                                     deadline.Token.ThrowIfCancellationRequested()
 
-                                    return
-                                        "model",
-                                        match outcome with
-                                        | Outcome.Finished text ->
-                                            decodeVerdict text |> Result.defaultValue (ask "Invalid review verdict.")
-                                        | Outcome.Cancelled -> ask "Review cancelled."
-                                        | Outcome.Failed _
-                                        | Outcome.NeedsUser _
-                                        | Outcome.Exhausted -> ask "Review failed or exceeded its limits."
+                                    return "model", reviewed outcome
                     // boundary: provider or reviewer failures must never grant permission or expose raw errors.
                     with
                     | :? OperationCanceledException when ct.IsCancellationRequested -> return! Task.FromCanceled<_>(ct)
@@ -1003,7 +976,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                     latencyMs = timer.ElapsedMilliseconds
                 }
 
-            match Storage.protect (fun () -> audit ctx name source decision reason ct) with
+            match Storage.protect (fun () -> audit ctx info source decision reason ct) with
             | Error _ when decision.verdict = ReviewVerdict.Allow ->
                 return
                     { decision with

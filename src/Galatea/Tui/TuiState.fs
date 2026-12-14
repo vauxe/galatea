@@ -405,10 +405,7 @@ module internal TuiState =
             { s with
                 editor = editor
                 completion = None
-                director =
-                    { s.director with
-                        IsTypingComposer = editor.Length > 0
-                    }
+                director.IsTypingComposer = editor.Length > 0
             }
 
     let complete popup s =
@@ -442,7 +439,7 @@ module internal TuiState =
                 s
             else
                 { s with
-                    history = { h with activeRunId = Some runId }
+                    history.activeRunId = Some runId
                 }
 
         let reset state =
@@ -454,11 +451,6 @@ module internal TuiState =
                 childTools = Set.empty
             }
             |> refresh
-
-        let status status =
-            { s with
-                history = { h with status = status }
-            }
 
         let next =
             match event with
@@ -492,17 +484,11 @@ module internal TuiState =
                     activeStreams snapshot.activeChildren restored |> refreshLive s
                 else
                     reset restored
-            | ServerEvent.MetadataChanged meta ->
-                { s with
-                    history = { h with meta = meta }
-                }
-            | ServerEvent.ProcsChanged procs ->
-                { s with
-                    history = { h with activeProcs = procs }
-                }
+            | ServerEvent.MetadataChanged meta -> { s with history.meta = meta }
+            | ServerEvent.ProcsChanged procs -> { s with history.activeProcs = procs }
             | ServerEvent.ChildrenChanged children ->
                 { s with
-                    history = { h with activeChildren = children }
+                    history.activeChildren = children
                 }
                 |> activeStreams children
                 |> refreshLive s
@@ -579,47 +565,34 @@ module internal TuiState =
                     let name = agentLabelOr h.activeChildren agent agentName
                     panel Tool $"{name} · {r.callId}" r.output.content next
             | ServerEvent.ApprovalRequired req ->
-                { s with
+                { track req.runId with
                     approvalOrder =
                         if h.pendingApprovals.ContainsKey req.approvalId then
                             s.approvalOrder
                         else
                             List.append s.approvalOrder [ req.approvalId ]
-                    history =
-                        { (track req.runId).history with
-                            pendingApprovals = h.pendingApprovals.Add(req.approvalId, req)
-                        }
+                    history.pendingApprovals = h.pendingApprovals.Add(req.approvalId, req)
                 }
                 |> stream
             | ServerEvent.ApprovalResolved id ->
                 { s with
                     approvalOrder = List.filter ((<>) id) s.approvalOrder
                     deciding = s.deciding.Remove(s.meta.id, id)
-                    history =
-                        { h with
-                            pendingApprovals = h.pendingApprovals.Remove id
-                        }
+                    history.pendingApprovals = h.pendingApprovals.Remove id
                 }
                 |> stream
             | ServerEvent.StatusChanged SessionStatus.Idle ->
                 reset
                     { s with
-                        history =
-                            { h with
-                                status = SessionStatus.Idle
-                                activeRunId = None
-                                activeChildren = []
-                            }
+                        history.status = SessionStatus.Idle
+                        history.activeRunId = None
+                        history.activeChildren = []
                     }
-            | ServerEvent.StatusChanged value -> status value
+            | ServerEvent.StatusChanged value -> { s with history.status = value }
             | ServerEvent.BoardPosted entry -> panel TranscriptKind.Notice (Cli.boardTitle entry) entry.text s
             | ServerEvent.Error text -> info text s
             | ServerEvent.Completed { outcome = outcome } ->
-                let doneState =
-                    reset
-                        { s with
-                            history = { h with activeRunId = None }
-                        }
+                let doneState = reset { s with history.activeRunId = None }
 
                 match outcome with
                 | Outcome.Finished _ -> doneState

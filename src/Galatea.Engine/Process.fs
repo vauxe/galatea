@@ -987,9 +987,7 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
 
     member _.Send(input: string, eof, token: CancellationToken) =
         task {
-            let! started = ready
-
-            match started with
+            match! ready with
             | Error reason -> return Error reason
             | Ok _ when Interlocked.CompareExchange(&sending, 1, 0) <> 0 -> return Error "Concurrent stdin write."
             | Ok child ->
@@ -1183,9 +1181,7 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessSum
     member _.Send(procId, input, sendEof, waitMs, ct) =
         withSession procId (fun s ->
             task {
-                let! sent = s.Send(input, sendEof, ct)
-
-                match sent with
+                match! s.Send(input, sendEof, ct) with
                 | Error reason -> return Error reason
                 | Ok() -> return! s.Collect(waitMs, Some 100, true, ct)
             })

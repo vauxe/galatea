@@ -194,10 +194,12 @@ module internal Api =
 
     let board e = getList "entries" BoardEntry.read e
 
+    let private taggedString w kind name text =
+        tag w kind
+        str w name text
+
     let writeCommand w command =
-        let value k name s =
-            tag w k
-            str w name s
+        let value = taggedString w
 
         match command with
         | SessionCommand.UserInput(t, ms) ->
@@ -324,15 +326,9 @@ module internal Api =
     let writeReply w =
         function
         | CommandReply.Accepted -> tag w "accepted"
-        | CommandReply.Started id ->
-            tag w "started"
-            str w "runId" id
-        | CommandReply.Refused reason ->
-            tag w "refused"
-            str w "reason" reason
-        | CommandReply.Answer text ->
-            tag w "answer"
-            str w "text" text
+        | CommandReply.Started id -> taggedString w "started" "runId" id
+        | CommandReply.Refused reason -> taggedString w "refused" "reason" reason
+        | CommandReply.Answer text -> taggedString w "answer" "text" text
         | CommandReply.BoardPosted(entry, notified, offline) ->
             tag w "board_posted"
             nested w "entry" BoardEntry.write entry
@@ -362,12 +358,8 @@ module internal Api =
         | ScheduleReply.Entries entries ->
             tag w "entries"
             objects w "entries" entries ScheduleJson.writeEntry
-        | ScheduleReply.Started id ->
-            tag w "started"
-            str w "sessionId" id
-        | ScheduleReply.Refused reason ->
-            tag w "refused"
-            str w "reason" reason
+        | ScheduleReply.Started id -> taggedString w "started" "sessionId" id
+        | ScheduleReply.Refused reason -> taggedString w "refused" "reason" reason
 
     let schedules e =
         match kind e with

@@ -51,6 +51,7 @@ module Agents =
     val internal askUserTool: string
     val internal rootOnly: Set<string>
     val internal valid: name: string -> bool
+    val internal findTemplate: catalog: CatalogEntry list -> name: string option -> Result<CatalogEntry option, string>
 
     val gitDirtyFiles:
         cwd: string -> hostEnv: Map<string, string> -> CancellationToken -> Task<Result<string list, string>>
@@ -82,6 +83,14 @@ module Agents =
 
     val internal cleanup:
         home: string -> WorktreeInfo -> Map<string, string> -> force: bool -> Task<Result<unit, string>>
+
+    val internal cleanupChild:
+        home: string ->
+        hostEnv: Map<string, string> ->
+        childId: SessionId ->
+        matches: (SessionMeta -> bool) ->
+        tree: WorktreeInfo ->
+            Task<Result<unit, string>>
 
     val internal directory: cwd: string -> path: string -> Result<string, string>
 

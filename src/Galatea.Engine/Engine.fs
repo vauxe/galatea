@@ -403,18 +403,16 @@ type internal Subscriber(local: bool) =
             false
         else
             // Keep a valid suffix even if a single local chunk exceeds the whole budget.
-            let text =
+            let struct (text, bytes) =
                 if bytes <= limit then
-                    text
+                    struct (text, bytes)
                 else
                     let start = text.Length - limit / 3
-                    text.Substring(if Char.IsLowSurrogate text[start] then start + 1 else start)
 
-            let bytes =
-                if bytes <= limit then
-                    bytes
-                else
-                    Encoding.UTF8.GetByteCount text
+                    let suffix =
+                        text.Substring(if Char.IsLowSurrogate text[start] then start + 1 else start)
+
+                    struct (suffix, Encoding.UTF8.GetByteCount suffix)
 
             let chunk =
                 match pending.TryGetValue key with
@@ -554,10 +552,15 @@ module private Runtime =
             acceptsBoard: bool
         }
 
-    let repair (writer: SessionWriter) append =
+    // Admission is already closed. Settle outstanding tool calls before appending accepted input.
+    let settleInputs (writer: SessionWriter) append toInput queued =
         task {
             for event in History.repair (writer.Entries()) do
                 let! _ = append event
+                ()
+
+            for value in queued do
+                let! _ = append (Event.Input(toInput value))
                 ()
         }
 
@@ -639,16 +642,14 @@ module private Runtime =
                 | None -> info.sessionId
 
         let peerLabel () =
-            let names = HashSet<string>()
-            let duplicates = HashSet<string>()
+            let counts = Dictionary<string, int>()
 
             for info, _ in children.Values do
-                if not (names.Add info.name) then
-                    duplicates.Add info.name |> ignore
+                counts[info.name] <- counts.GetValueOrDefault(info.name, 0) + 1
 
             fun (info: ActiveChildSummary) ->
                 if
-                    duplicates.Contains info.name
+                    counts[info.name] > 1
                     || info.name = initial.id
                     || children.ContainsKey info.name
                 then
@@ -656,56 +657,58 @@ module private Runtime =
                 else
                     info.name
 
+        let validMention (name: string) qualified =
+            if qualified && name.Length <= 65 then
+                match name.Split '/' with
+                | [| parent; child |] -> (parent = "root" || Agents.valid parent) && Agents.valid child
+                | _ -> false
+            else
+                Agents.valid name
+
         // Resolve against a single live snapshot. Only broadcasts follow later registrations.
         let resolveMentions (authorId: SessionId option) names =
             let resolve (name: string) =
+                let qualified = name.Contains '/'
+
                 if name = "root" || name = initial.id then
                     Ok(Some initial.id)
                 elif children.ContainsKey name then
                     Ok(Some name)
+                elif not (validMention name qualified) then
+                    Error $"Invalid board mention '{name}'."
                 else
-                    let qualified = name.Contains '/'
+                    let label = if qualified then peerPath else _.name
 
-                    let valid =
-                        if qualified && name.Length <= 65 then
-                            match name.Split '/' with
-                            | [| parent; child |] -> (parent = "root" || Agents.valid parent) && Agents.valid child
-                            | _ -> false
-                        else
-                            Agents.valid name
+                    let matches =
+                        [
+                            for info, _ in children.Values do
+                                if label info = name then
+                                    yield info.sessionId
+                        ]
 
-                    if not valid then
-                        Error $"Invalid board mention '{name}'."
-                    else
-                        let matches =
-                            [
-                                for info, _ in children.Values do
-                                    let label = if qualified then peerPath info else info.name
+                    match matches with
+                    | [] -> Ok None
+                    | [ id ] -> Ok(Some id)
+                    | ids ->
+                        let candidates = String.concat ", " ids
+                        Error $"Ambiguous board mention '{name}'. Use a session ID ({candidates})."
 
-                                    if label = name then
-                                        yield info.sessionId
-                            ]
-
-                        match matches with
-                        | [] -> Ok None
-                        | [ id ] -> Ok(Some id)
-                        | ids ->
-                            let candidates = String.concat ", " ids
-                            Error $"Ambiguous board mention '{name}'. Use a session ID ({candidates})."
+            // Preserve the first spelling for delivery and every spelling for offline receipts.
+            let labels = OrderedDictionary<SessionId, string>()
 
             let rec loop acc remaining =
                 match remaining with
-                | [] -> Ok(List.rev acc)
-                | "all" :: rest ->
-                    if authorId.IsSome && authorId <> Some initial.id then
-                        Error "Only root and user may mention @all."
-                    else
-                        loop acc rest
+                | [] -> Ok(List.rev acc, labels)
+                | "all" :: _ when authorId.IsSome && authorId <> Some initial.id ->
+                    Error "Only root and user may mention @all."
+                | "all" :: rest -> loop acc rest
                 | name :: rest ->
                     match resolve name with
                     | Error e -> Error e
                     | Ok(Some id) when Some id = authorId -> Error "Cannot mention yourself."
-                    | Ok target -> loop ((name, target) :: acc) rest
+                    | Ok target ->
+                        target |> Option.iter (fun id -> labels.TryAdd(id, name) |> ignore)
+                        loop ((name, target) :: acc) rest
 
             loop [] names
 
@@ -785,10 +788,7 @@ module private Runtime =
         // Only ProcsChanged can clear the flag and restart the idle clock.
         let sharedProcs () =
             let shared = processes.ListActive()
-
-            if not shared.IsEmpty then
-                procsActive <- true
-
+            procsActive <- procsActive || not shared.IsEmpty
             shared
 
         let hasProcesses () =
@@ -845,18 +845,17 @@ module private Runtime =
         member _.NewProcesses runId =
             createProcesses (fun _ ->
                 change (fun () ->
-                    match current with
-                    | Some run when run.runId = runId -> this.ProcsChanged()
-                    | Some _
-                    | None -> (), []))
+                    if current |> Option.exists (fun run -> run.runId = runId) then
+                        this.ProcsChanged()
+                    else
+                        (), []))
 
         member _.KillProcess id =
+            let owns (table: ProcessTable) =
+                table.ListActive() |> List.exists (fun p -> p.procId = id)
+
             let table =
-                Sync.withLock gate (fun () ->
-                    match scopedProcesses () with
-                    | Some table when table.ListActive() |> List.exists (fun p -> p.procId = id) -> table
-                    | Some _
-                    | None -> processes)
+                Sync.withLock gate (fun () -> scopedProcesses () |> Option.filter owns |> Option.defaultValue processes)
 
             table.Kill(id, 200)
 
@@ -1060,10 +1059,10 @@ module private Runtime =
             let resolve (names, body) =
                 Sync.withLock gate (fun () ->
                     resolveMentions authorId names
-                    |> Result.map (fun targets ->
+                    |> Result.map (fun (resolved, labels) ->
                         let ids =
                             [
-                                yield! targets |> List.choose snd
+                                yield! labels.Keys
                                 if all then
                                     if authorId.IsNone && Option.exists acceptsBoard current then
                                         yield initial.id
@@ -1072,7 +1071,7 @@ module private Runtime =
                             ]
                             |> List.distinct
 
-                        names, body, targets, ids))
+                        names, body, resolved, labels, ids))
 
             let commit (apply: unit -> BoardEntry) () =
                 let entry = apply ()
@@ -1104,7 +1103,7 @@ module private Runtime =
 
                 (entry, targets), [ ServerEvent.BoardPosted entry ]
 
-            let deliver resolved (entry, targets) =
+            let deliver resolved (labels: OrderedDictionary<SessionId, string>) (entry, targets) =
                 let message = boardNotice entry
                 let delivered = HashSet<SessionId>()
 
@@ -1113,12 +1112,7 @@ module private Runtime =
                         for id, label, push in targets do
                             if push message then
                                 delivered.Add id |> ignore
-
-                                yield
-                                    resolved
-                                    |> List.tryFind (fun (_, target) -> target = Some id)
-                                    |> Option.map fst
-                                    |> Option.defaultValue label
+                                yield labels.GetValueOrDefault(id, label)
                     ]
 
                 if all then
@@ -1138,14 +1132,14 @@ module private Runtime =
 
             match validateBoard mentions text |> Result.bind resolve with
             | Error reason -> Task.FromResult(Error reason)
-            | Ok(names, body, resolved, ids) ->
+            | Ok(names, body, resolved, labels, ids) ->
                 writer.AppendBoardPostAsync(
                     writeBoard,
                     (fun () -> Sync.withLock gate (fun () -> activeRootSeq)),
                     author,
                     names,
                     body,
-                    (fun apply -> Ok(changeThen (commit apply) (deliver resolved))),
+                    (fun apply -> Ok(changeThen (commit apply) (deliver resolved labels))),
                     ?authorId = authorId,
                     mentionIds = ids
                 )
@@ -1162,10 +1156,7 @@ module private Runtime =
                 children <- children.Add(m.id, (info, control))
 
                 // Replay only broadcasts from this turn that this child has not seen.
-                let through =
-                    match broadcastsThrough.TryGetValue m.id with
-                    | true, seq -> seq
-                    | _ -> turnBoardStart
+                let through = broadcastsThrough.GetValueOrDefault(m.id, turnBoardStart)
 
                 if writer.LastBoardSeq > through then
                     for entry in writer.ReadBoard() do
@@ -1292,11 +1283,7 @@ module private Runtime =
                 let mutable final = outcome
 
                 try
-                    do! repair writer this.Append
-
-                    for input in queued do
-                        let! _ = this.Append(Event.Input input)
-                        ()
+                    do! settleInputs writer this.Append id queued
                 // boundary: report journal failure and release waiters even if settlement fails.
                 with ex ->
                     final <- Outcome.Failed ex.Message
@@ -1451,9 +1438,7 @@ module private Runtime =
                                 messages = ctx.messages @ [ Message.Prompt(Notice, "Summary focus: " + text, []) ]
                             }
 
-                    let! summary = loop.ports.summarize ctx (List.map toolSpec loop.tools) ct
-
-                    match summary with
+                    match! loop.ports.summarize ctx (List.map toolSpec loop.tools) ct with
                     | Error(InferError.ContextLimit e | InferError.Other e) -> return Outcome.Failed e
                     | Ok(text, usage) ->
                         Option.iter loop.ports.recordSpend usage
@@ -1488,13 +1473,13 @@ module private Runtime =
             let drain mode =
                 loop.ports.drainInputs (if needsCorrection then DrainMode.Continue else mode)
 
-            let ports =
-                { loop.ports with
-                    append = append
-                    drainInputs = drain
+            let first =
+                { loop with
+                    ports.append = append
+                    ports.drainInputs = drain
                 }
 
-            let! outcome = Loop.run { loop with ports = ports } (history ()) ct
+            let! outcome = Loop.run first (history ()) ct
 
             match outcome with
             | Outcome.Finished _ when needsCorrection ->
@@ -1502,15 +1487,17 @@ module private Runtime =
                     "Return only valid JSON satisfying the requested schema. Correct the preceding answer."
 
                 let drain mode =
+                    let inputs = loop.ports.drainInputs mode
+
                     match mode with
-                    | DrainMode.Continue -> (Notice, correction, []) :: loop.ports.drainInputs mode
-                    | DrainMode.FinishIfEmpty -> loop.ports.drainInputs mode
+                    | DrainMode.Continue -> (Notice, correction, []) :: inputs
+                    | DrainMode.FinishIfEmpty -> inputs
 
                 let retry =
                     { loop with
                         tools = []
                         maxSteps = 1
-                        ports = { loop.ports with drainInputs = drain }
+                        ports.drainInputs = drain
                     }
 
                 let! final = Loop.run retry (history ()) ct
@@ -1803,16 +1790,17 @@ type SessionEngine
             else
                 input
 
-        let option get = Option.bind get headless
         let mutable cost = 0L
 
         let record u =
             Interlocked.Add(&cost, charged u) |> ignore
 
+        let maxTokens = headless |> Option.bind _.maxTokens
+
         let budget () =
             if
                 exhausted ()
-                || (option _.maxTokens |> Option.exists (fun cap -> Interlocked.Read(&cost) >= cap))
+                || maxTokens |> Option.exists (fun cap -> Interlocked.Read(&cost) >= cap)
             then
                 BudgetStatus.Exhausted
             else
@@ -1820,7 +1808,7 @@ type SessionEngine
 
         let root = s.Meta
         let sharedDir = shared root.id
-        let schema = option _.jsonSchema
+        let schema = headless |> Option.bind _.jsonSchema
         let validation = schema |> Option.map JsonSchema.compile
 
         let notice text : Input = Notice, text, []
@@ -1903,11 +1891,7 @@ type SessionEngine
                         index = s.ChildIndex
                     )
 
-                use _stop =
-                    { new IAsyncDisposable with
-                        member _.DisposeAsync() =
-                            ValueTask(agents.StopAndDisposeControlsAsync())
-                    }
+                use _stop = Sync.onDisposeAsync (fun () -> agents.StopAndDisposeControlsAsync())
 
                 let emit delta =
                     s.Emit(ServerEvent.Delta(run.runId, meta.id, name, delta))
@@ -1916,7 +1900,7 @@ type SessionEngine
                     { Providers.options files with
                         model = Some meta.model
                         emitDelta = emit
-                        fallbackModels = option (fun r -> Some r.fallbackModels) |> Option.defaultValue []
+                        fallbackModels = headless |> Option.map _.fallbackModels |> Option.defaultValue []
                         jsonSchema = if depth = 0 then schema else None
                     }
 
@@ -1981,21 +1965,9 @@ type SessionEngine
 
                 match control with
                 | Some child ->
-                    let settle () =
-                        task {
-                            let queued = child.CloseAndDrain()
-                            do! repair writer writer.Append
-
-                            for text in queued do
-                                let! _ = writer.Append(Event.Input(notice text))
-                                ()
-                        }
-
                     // Close admission even on exceptions, before joining descendants or disposing processes.
                     use _settle =
-                        { new IAsyncDisposable with
-                            member _.DisposeAsync() = ValueTask(settle ())
-                        }
+                        Sync.onDisposeAsync (fun () -> settleInputs writer writer.Append notice (child.CloseAndDrain()))
 
                     return! Loop.run loop (history ()) ct
                 | None ->
@@ -2009,29 +1981,25 @@ type SessionEngine
                         | None -> return! Loop.run loop (history ()) ct
             }
 
-        let runTurn processes =
-            task {
-                match validation with
-                | Some(Error e) -> return Outcome.Failed e
-                | Some(Ok _)
-                | None ->
-                    let! ready = Agents.resume home root hostEnv token
-
-                    match ready with
-                    | Error reason -> return Outcome.Failed reason
-                    | Ok() ->
-                        let! discovered = s.Mcp.Discover token
-                        return! drive struct (0, root, s.Writer, processes, get discovered, None, token)
-            }
-
         let execute () =
             task {
                 try
-                    match run.scopedProcesses with
-                    | None -> return! runTurn s.Processes
-                    | Some processes ->
-                        use _owner = processes :> IAsyncDisposable
-                        return! runTurn processes
+                    use _scoped =
+                        Sync.onDisposeAsync (fun () ->
+                            match run.scopedProcesses with
+                            | Some table -> table.DisposeAsync().AsTask()
+                            | None -> Task.CompletedTask)
+
+                    match validation with
+                    | Some(Error e) -> return Outcome.Failed e
+                    | Some(Ok _)
+                    | None ->
+                        match! Agents.resume home root hostEnv token with
+                        | Error reason -> return Outcome.Failed reason
+                        | Ok() ->
+                            let! discovered = s.Mcp.Discover token
+                            let processes = defaultArg run.scopedProcesses s.Processes
+                            return! drive struct (0, root, s.Writer, processes, get discovered, None, token)
                 with
                 | :? OperationCanceledException when token.IsCancellationRequested -> return Outcome.Cancelled
                 // boundary: complete the session even on a failed journal, tool or provider.
@@ -2143,12 +2111,9 @@ type SessionEngine
         | SessionCommand.CancelRun runId -> Task.FromResult(s.CancelRun runId)
         | SessionCommand.KillProc id ->
             task {
-                let! result = s.KillProcess id
-
-                return
-                    match result with
-                    | Ok() -> CommandReply.Accepted
-                    | Error e -> CommandReply.Refused e
+                match! s.KillProcess id with
+                | Ok() -> return CommandReply.Accepted
+                | Error e -> return CommandReply.Refused e
             }
         | SessionCommand.Rename title -> idle (fun () -> s.Update(Ok { s.Meta with title = title }) |> Task.FromResult)
         | SessionCommand.UpdateSettings [] -> idle (fun () -> accepted)
@@ -2176,11 +2141,7 @@ type SessionEngine
                     match Journal.forkSession home source.id cut fork with
                     | Error e -> refuse e
                     | Ok _ ->
-                        let next =
-                            SessionWriter.OpenExisting(home, fork.id, expectedRole = SessionRole.Root)
-                            |> get
-                            |> register s.Env
-
+                        let next = load fork.id s.Env
                         Task.FromResult(CommandReply.Forked next.Summary)))
         | SessionCommand.Rewind target ->
             idle (fun () ->
@@ -2234,14 +2195,8 @@ type SessionEngine
         task {
             for m in descendants metadata s.Meta do
                 for tree in Option.toList m.worktree do
-                    match Storage.protect (fun () -> Journal.lockExisting home m.id) with
-                    | Error _ -> ()
-                    | Ok(_, lease, current) ->
-                        use _lease = lease
-
-                        if current = m then
-                            let! _ = Agents.cleanup home tree hostEnv false
-                            ()
+                    let! _ = Agents.cleanupChild home hostEnv m.id ((=) m) tree
+                    ()
 
             for tree in Option.toList s.Meta.worktree do
                 let! _ = Agents.cleanup home tree hostEnv false
@@ -2339,7 +2294,7 @@ type SessionEngine
                 use _gate = gate
                 use _dispatcher = dispatcher
 
-                let closeWriters () =
+                let closeWriters () : Task =
                     task {
                         let failures = ResizeArray<exn>()
 
@@ -2354,10 +2309,7 @@ type SessionEngine
                             raise (AggregateException failures)
                     }
 
-                use _writers =
-                    { new IAsyncDisposable with
-                        member _.DisposeAsync() = ValueTask(closeWriters ())
-                    }
+                use _writers = Sync.onDisposeAsync closeWriters
 
                 for s in all do
                     s.Cancel()
@@ -2418,25 +2370,22 @@ type SessionEngine
                 let cwd = Agents.directory Environment.CurrentDirectory request.cwd |> get
 
                 let template =
-                    Catalog.load home (Some cwd)
-                    |> List.tryFind (fun t -> t.kind = CatalogKind.Agent && Some t.name = request.template)
-
-                if request.template.IsSome && template.IsNone then
-                    invalidArg "template" "Unknown agent template."
+                    Agents.findTemplate (Catalog.load home (Some cwd)) request.template
+                    |> Result.defaultWith (invalidArg "template")
 
                 let addDirs =
                     [ for path, ro in request.addDirs -> get (Agents.directory cwd path), ro ]
 
                 let model =
                     request.model
-                    |> Option.orElse (template |> Option.bind (fun t -> t.model))
+                    |> Option.orElse (template |> Option.bind _.model)
                     |> Option.orElse config.defaultModel
                     |> Option.orElseWith (fun () -> config.models |> List.tryHead |> Option.map _.name)
                     |> Option.defaultValue ""
 
                 let! worktree =
                     task {
-                        if request.worktree || (template |> Option.exists (fun t -> t.worktree)) then
+                        if request.worktree || (template |> Option.exists _.worktree) then
                             let! result = Agents.createWorktree home cwd "root" None hostEnv ct
                             return Some(get result)
                         else
@@ -2458,7 +2407,7 @@ type SessionEngine
                         addDirs = addDirs
                         model = model
                         autonomy = defaultArg request.autonomy config.autonomy
-                        readOnly = request.readOnly || (template |> Option.exists (fun t -> t.readOnly))
+                        readOnly = request.readOnly || (template |> Option.exists _.readOnly)
                         createdAt = now
                         updatedAt = now
                     }
@@ -2525,11 +2474,9 @@ type SessionEngine
             | _ ->
                 trimResults (tickCount ())
 
-                let index = completedRuns.IndexOf(struct (id, runId))
-
-                if index < 0 then
-                    RunState.Unknown
-                else
+                match completedRuns.IndexOf(struct (id, runId)) with
+                | -1 -> RunState.Unknown
+                | index ->
                     let struct (_, _, result) = completedRuns.GetAt(index).Value
                     RunState.Completed result)
         |> Task.FromResult

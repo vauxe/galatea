@@ -819,6 +819,15 @@ type SessionWriter
     [<VolatileField>]
     let mutable boardFaulted = false
 
+    let writeAndFlush (file: FileStream) (bytes: byte[]) =
+        task {
+            do! file.WriteAsync(ReadOnlyMemory bytes)
+            do! file.FlushAsync()
+
+            if strict then
+                file.Flush true
+        }
+
     let openBoard () =
         let file = Storage.openRegular boardPath FileAccess.ReadWrite
 
@@ -1010,21 +1019,12 @@ type SessionWriter
 
                 let bytes = Journal.line entry
 
-                let write (file: FileStream) =
-                    task {
-                        do! file.WriteAsync(ReadOnlyMemory bytes)
-                        do! file.FlushAsync()
-
-                        if strict then
-                            file.Flush true
-                    }
-
                 try
                     match historyStream with
-                    | Some stream -> do! write stream
+                    | Some stream -> do! writeAndFlush stream bytes
                     | None ->
                         use file = Storage.openRegular historyPath FileAccess.ReadWrite
-                        do! write file
+                        do! writeAndFlush file bytes
 
                 with ex ->
                     faulted <- true
@@ -1070,12 +1070,7 @@ type SessionWriter
                 let mutable published = false
 
                 try
-                    do! file.WriteAsync(ReadOnlyMemory bytes)
-                    do! file.FlushAsync()
-
-                    if strict then
-                        file.Flush true
-
+                    do! writeAndFlush file bytes
                     Storage.publishNew Storage.atFdcwd temp path
                     published <- true
 
