@@ -96,7 +96,7 @@ let private noServers =
             let! discovered = manager.Discover ct
             Expect.equal discovered (Ok []) "no tools"
             Expect.isEmpty (manager.SearchTools("", 10)) "no search hits"
-            let! unknown = manager.CallTool(echo, "{}", ct)
+            let! unknown = manager.CallTool(echo, JsonElement.Parse("{}"), ct)
             Expect.isError unknown "no server"
         }
 
@@ -124,8 +124,6 @@ let private local =
             let cfg = settings (stdio marker "normal")
             use manager = new McpManager(cfg, filesDir = files)
             Expect.isEmpty (manager.SearchTools("echo", 1)) "search never starts a server"
-            let! bad = manager.CallTool(echo, """{"a":1,"a":2}""", ct)
-            Expect.isError bad "duplicate argument"
             Expect.isFalse (File.Exists marker) "no startup before first use"
             let! snapshots = [ manager.Discover ct; manager.Discover ct ] |> Task.WhenAll
             let info = snapshots[0] |> ok |> List.exactlyOne
@@ -135,11 +133,14 @@ let private local =
             Expect.stringContains info.inputSchema "properties" "schema"
             Expect.equal (manager.SearchTools("REPEAT", 1)) [ info ] "search description"
             Expect.isEmpty (manager.SearchTools("echo", 0)) "search cap"
-            let! roundTrip = manager.CallTool(echo, """{"text":"hi there!"}""", ct)
+
+            let! roundTrip =
+                manager.CallTool(echo, JsonElement.Parse("""{"text":"hi there!"}"""), ct)
+
             Expect.equal (ok roundTrip).content "hi there!" "echo"
-            let! env = manager.CallTool(echo, """{"text":"env"}""", ct)
+            let! env = manager.CallTool(echo, JsonElement.Parse("""{"text":"env"}"""), ct)
             Expect.equal (ok env).content "clean" "secret stripped"
-            let! large = manager.CallTool(echo, """{"text":"large"}""", ct)
+            let! large = manager.CallTool(echo, JsonElement.Parse("""{"text":"large"}"""), ct)
             let output = ok large
             let pointer = $"\n[read output id={output.spillId.Value}]"
             let preview = String.replicate ((32768 - pointer.Length) / 3) "猫"
@@ -153,14 +154,14 @@ let private local =
             let image = List.exactlyOne output.images
             Expect.equal (image.mimeType, image.bytes) ("image/png", 8L) "image metadata"
             Expect.equal (FileInfo(Path.Combine(files, image.fileId)).Length) 8L "image persisted"
-            let! failure = manager.CallTool(echo, """{"text":"error"}""", ct)
+            let! failure = manager.CallTool(echo, JsonElement.Parse("""{"text":"error"}"""), ct)
             Expect.isTrue (ok failure).isError "tool error"
-            let! missing = manager.CallTool("mcp__local__invented", "{}", ct)
+            let! missing = manager.CallTool("mcp__local__invented", JsonElement.Parse("{}"), ct)
             Expect.isError missing "only frozen tools may be invoked"
             let lines = File.ReadAllLines marker
             Expect.equal lines.Length 2 "one process and one discovery"
             use child = Diagnostics.Process.GetProcessById(int lines[0])
-            let hanging = manager.CallTool(echo, """{"text":"hang"}""", ct)
+            let hanging = manager.CallTool(echo, JsonElement.Parse("""{"text":"hang"}"""), ct)
             do! manager.DisposeAsync().AsTask().WaitAsync(Fixtures.timeout)
             let! interrupted = hanging
             Expect.isError interrupted "dispose cancels pending call"
@@ -193,7 +194,10 @@ let private http =
                 "credential refs round trip"
 
             use manager = new McpManager(config, home = dir.Root)
-            let pending = manager.CallTool(echo, """{"text":"request"}""", ct)
+
+            let pending =
+                use source = JsonDocument.Parse """{"text":"request","items":[{"a":1},{"a":2}]}"""
+                manager.CallTool(echo, source.RootElement, ct)
 
             for methodName, result in
                 [
@@ -208,6 +212,12 @@ let private http =
                 let! body = readBody request
                 use doc = JsonDocument.Parse body
                 Expect.equal (getString "method" doc.RootElement) methodName "method"
+
+                if methodName = "tools/call" then
+                    let args = doc.RootElement |> property "params" |> property "arguments"
+                    Expect.equal (getString "text" args) "request" "source disposed before initialization"
+                    Expect.equal (getList "items" (getInt64 "a") args) [ 1L; 2L ] "independent nested objects"
+
                 equalHeader request "Authorization" "Bearer test-value"
                 equalHeader request "X-Api-Key" "Token secret"
                 Expect.isNull request.Request.Headers["Cookie"] "cookies disabled"
@@ -233,7 +243,29 @@ let tests =
     testList
         "Mcp"
         [
-            testList "unit.mcp" [ noServers ]
+            testList
+                "unit.mcp"
+                [
+                    noServers
+                    testCaseTask "duplicate MCP arguments are rejected at every depth before startup"
+                    <| fun () ->
+                        task {
+                            use dir = new TempDir()
+                            let marker = dir.Path "started"
+                            use manager = new McpManager(settings (stdio marker "normal"))
+
+                            for json in
+                                [
+                                    """{"a":1,"a":2}"""
+                                    """{"text":"echo","obj":{"a":1,"a":2}}"""
+                                    """{"text":"echo","items":[[{"a":1,"\u0061":2}]]}"""
+                                ] do
+                                let! result = manager.CallTool(echo, JsonElement.Parse json, ct)
+                                Expect.equal result (Error "Duplicate MCP argument.") json
+
+                            Expect.isFalse (File.Exists marker) "no server started"
+                        }
+                ]
             testList
                 "integration.mcp"
                 [
@@ -247,10 +279,14 @@ let tests =
                             use manager = new McpManager(settings (stdio marker "normal"))
                             let! _ = manager.Discover ct
                             use stop = new CancellationTokenSource()
-                            let waiting = manager.CallTool(echo, """{"text":"hang"}""", stop.Token)
+
+                            let waiting =
+                                manager.CallTool(echo, JsonElement.Parse("""{"text":"hang"}"""), stop.Token)
 
                             let! first =
-                                manager.CallTool(echo, """{"text":"first"}""", ct).WaitAsync(Fixtures.timeout)
+                                manager
+                                    .CallTool(echo, JsonElement.Parse("""{"text":"first"}"""), ct)
+                                    .WaitAsync(Fixtures.timeout)
 
                             Expect.equal (ok first).content "first" "sibling passes outstanding call"
                             stop.Cancel()
@@ -258,7 +294,9 @@ let tests =
                             Expect.isError cancelled "caller cancelled"
 
                             let! second =
-                                manager.CallTool(echo, """{"text":"second"}""", ct).WaitAsync(Fixtures.timeout)
+                                manager
+                                    .CallTool(echo, JsonElement.Parse("""{"text":"second"}"""), ct)
+                                    .WaitAsync(Fixtures.timeout)
 
                             Expect.equal (ok second).content "second" "remaining client is usable"
                             Expect.equal (File.ReadAllLines marker).Length 2 "same server"
@@ -271,7 +309,9 @@ let tests =
                             use manager = new McpManager(settings (stdio marker "2"))
 
                             let call text =
-                                manager.CallTool(echo, sprintf """{"text":"%s"}""" text, ct).WaitAsync(Fixtures.timeout)
+                                manager
+                                    .CallTool(echo, JsonElement.Parse(sprintf """{"text":"%s"}""" text), ct)
+                                    .WaitAsync(Fixtures.timeout)
 
                             let! _ = manager.Discover ct
                             let pid = File.ReadLines marker |> Seq.head
@@ -293,7 +333,8 @@ let tests =
                             use manager = new McpManager(settings (stdio marker "72"))
 
                             let calls =
-                                Array.init 72 (fun i -> manager.CallTool(echo, sprintf """{"text":"%d"}""" i, ct))
+                                Array.init 72 (fun i ->
+                                    manager.CallTool(echo, JsonElement.Parse(sprintf """{"text":"%d"}""" i), ct))
 
                             let! replies = (Task.WhenAll calls).WaitAsync(Fixtures.timeout)
 
@@ -311,7 +352,7 @@ let tests =
 
                             let call value =
                                 manager
-                                    .CallTool(echo, sprintf """{"text":"%s"}""" value, ct)
+                                    .CallTool(echo, JsonElement.Parse(sprintf """{"text":"%s"}""" value), ct)
                                     .WaitAsync(Fixtures.timeout)
 
                             let! started = call "descendant"
@@ -391,7 +432,9 @@ let tests =
                                     }
                                 )
 
-                            let! result = manager.CallTool(echo, "{}", ct).WaitAsync(Fixtures.timeout)
+                            let! result =
+                                manager.CallTool(echo, JsonElement.Parse("{}"), ct).WaitAsync(Fixtures.timeout)
+
                             Expect.isError result "limit before newline"
                             Expect.isTrue (File.Exists(dir.Path "first")) "first started"
                             Expect.isFalse (File.Exists(dir.Path "second")) "second untouched"

@@ -14,10 +14,17 @@ type internal Completion =
         index: int
     }
 
+type internal ApprovalFrame =
+    {
+        sessionId: SessionId
+        approvalId: string
+        approveIds: string list
+        denyIds: string list
+    }
+
 [<NoEquality; NoComparison>]
 type internal TuiState =
     {
-        meta: SessionMeta
         history: HistorySnapshot
         prefs: TuiPreferences
         editor: TextEditor
@@ -25,11 +32,11 @@ type internal TuiState =
         completion: Completion option
         approvalOrder: string list
         deciding: Set<SessionId * string>
-        focusedAgent: string option
-        childStreaming: Set<string>
-        childTools: Set<string * string>
-        streams: Map<string, string list>
-        tools: Map<string * string, ToolCall>
+        focusedAgent: SessionId option
+        childStreaming: Set<SessionId>
+        childTools: Set<SessionId * string>
+        streams: Map<SessionId, string list>
+        tools: Map<SessionId * string, ToolCall>
         notices: (int64 * TranscriptEntry) list
         revision: int64
         stable: Lazy<TranscriptEntry list>
@@ -39,6 +46,8 @@ type internal TuiState =
         avatar: AvatarInteraction
         director: DirectorInput
     }
+
+    member s.meta = s.history.meta
 
 module internal TuiState =
     let private director =
@@ -91,7 +100,24 @@ module internal TuiState =
         |> List.map (fun (m: MediaRef) -> $"  [{m.mimeType} · {m.fileId}]")
         |> String.concat ""
 
-    let private project (entries: Entry list) (tools: Map<_, ToolCall>) notices =
+    let private agentLabelOr (children: ActiveChildSummary list) id fallback =
+        match children |> List.tryFind (fun child -> child.sessionId = id) with
+        | None -> fallback
+        | Some info ->
+            if
+                children
+                |> List.exists (fun other -> other.name = info.name && other.sessionId <> id)
+            then
+                $"{info.name}·{id[..7]}"
+            else
+                info.name
+
+    let agentLabel children (id: SessionId) = agentLabelOr children id id[..7]
+
+    let approvalAgent children (a: ApprovalRequest) =
+        agentLabelOr children a.sessionId a.agentName
+
+    let private project rootId children (entries: Entry list) (tools: Map<_, ToolCall>) notices =
         let rows = ResizeArray<TranscriptEntry>()
         let calls = Collections.Generic.Dictionary<string, int * string>()
         let mutable local = List.rev notices
@@ -158,16 +184,14 @@ module internal TuiState =
         flush Int64.MaxValue
 
         for KeyValue((agent, key), call) in tools do
-            if agent <> "root" || not (calls.ContainsKey key) then
-                rows.Add(item $"tool-{agent}-{key}" Tool $"{agent} · {call.name}" call.args ItemState.Running)
+            if agent <> rootId || not (calls.ContainsKey key) then
+                let name = if agent = rootId then "root" else agentLabel children agent
+                rows.Add(item $"tool-{agent}-{key}" Tool $"{name} · {call.name}" call.args ItemState.Running)
 
         List.ofSeq rows
 
-    let isUndecided (s: TuiState) id =
+    let private isUndecided (s: TuiState) id =
         not (s.deciding.Contains(s.meta.id, id))
-
-    let undecidedApprovalCount (s: TuiState) : int =
-        s.approvalOrder |> List.sumBy (fun id -> if isUndecided s id then 1 else 0)
 
     let currentApproval (s: TuiState) : (string * ApprovalRequest * bool) option =
         s.approvalOrder
@@ -175,8 +199,38 @@ module internal TuiState =
         |> Option.orElseWith (fun () -> List.tryHead s.approvalOrder)
         |> Option.map (fun id -> id, s.history.pendingApprovals[id], not (isUndecided s id))
 
+    let approvalFrame (s: TuiState) (request: ApprovalRequest) =
+        let ids = List.filter (isUndecided s) s.approvalOrder
+
+        {
+            sessionId = s.meta.id
+            approvalId = request.approvalId
+            approveIds =
+                ids
+                |> List.filter (fun id -> s.history.pendingApprovals[id].toolName = request.toolName)
+            denyIds = ids
+        }
+
+    let actionable (s: TuiState) (frame: ApprovalFrame option) =
+        match frame, currentApproval s with
+        | Some shown, Some(id, _, false) when
+            s.editor.Length = 0 && shown.sessionId = s.meta.id && shown.approvalId = id
+            ->
+            Some shown
+        | _ -> None
+
+    let batchIds (s: TuiState) (shown: ApprovalFrame) decision =
+        let ids =
+            match decision with
+            | Approve -> shown.approveIds
+            | Deny _ -> shown.denyIds
+
+        ids
+        |> List.filter (fun id -> s.history.pendingApprovals.ContainsKey id && isUndecided s id)
+
     // Reuse the committed rows across streaming frames. Only project the last revision of a burst.
-    let stream s =
+    let stream (s: TuiState) =
+        let rootId, children = s.meta.id, s.history.activeChildren
         let stable, streams, approval = s.stable, s.streams, currentApproval s
 
         let entries =
@@ -195,11 +249,15 @@ module internal TuiState =
                                     item
                                         $"approval-{a.approvalId}"
                                         TranscriptKind.Notice
-                                        $"{a.agentName} · {a.toolName}"
+                                        $"{approvalAgent children a} · {a.toolName}"
                                         (a.action + "\n" + a.reason)
                                         ItemState.Complete
                         for KeyValue(agent, chunks) in streams do
-                            let name = if agent = "root" then "Galatea" else agent
+                            let name =
+                                if agent = rootId then
+                                    "Galatea"
+                                else
+                                    agentLabel children agent
 
                             yield
                                 item
@@ -219,17 +277,17 @@ module internal TuiState =
             transcript = s.transcript.SetEntriesDeferred entries
         }
 
-    let private refresh s =
+    let private refresh (s: TuiState) =
+        let rootId, children = s.meta.id, s.history.activeChildren
         let entries, tools, notices = s.history.entries, s.tools, s.notices
 
         stream
             { s with
-                stable = lazy (project entries tools notices)
+                stable = lazy (project rootId children entries tools notices)
             }
 
-    let create meta history prefs : TuiState =
+    let create history prefs : TuiState =
         {
-            meta = meta
             history = history
             prefs = prefs
             editor = TextEditor()
@@ -253,11 +311,11 @@ module internal TuiState =
         }
         |> refresh
 
-    let private visible focus agent =
-        agent = "root" || Option.contains agent focus
+    let private visible rootId focus agent =
+        agent = rootId || Option.contains agent focus
 
-    let focusAgent (target: string option) (s: TuiState) : TuiState =
-        let show = visible target
+    let focusAgent (target: SessionId option) (s: TuiState) : TuiState =
+        let show = visible s.meta.id target
         let streams, hiddenStreams = Map.partition (fun agent _ -> show agent) s.streams
         let tools, hiddenTools = Map.partition (fun (agent, _) _ -> show agent) s.tools
 
@@ -283,14 +341,13 @@ module internal TuiState =
         |> refresh
 
     let private activeStreams (children: ActiveChildSummary list) (s: TuiState) =
-        let names = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+        let ids = Collections.Generic.HashSet<SessionId>(StringComparer.Ordinal)
 
         for child in children do
-            names.Add child.name |> ignore
+            ids.Add child.sessionId |> ignore
 
-        let active agent = agent = "root" || names.Contains agent
+        let active agent = agent = s.meta.id || ids.Contains agent
 
-        // Most polls keep every live marker. Reuse the sets in that case.
         let retain keep items =
             if Set.forall keep items then
                 items
@@ -300,30 +357,33 @@ module internal TuiState =
         { s with
             streams = s.streams |> Map.filter (fun agent _ -> active agent)
             tools = s.tools |> Map.filter (fun (agent, _) _ -> active agent)
-            childStreaming = s.childStreaming |> retain names.Contains
-            childTools = s.childTools |> retain (fun (agent, _) -> names.Contains agent)
+            childStreaming = s.childStreaming |> retain ids.Contains
+            childTools = s.childTools |> retain (fun (agent, _) -> ids.Contains agent)
         }
 
-    let updateLive (live: HistorySnapshot) (s: TuiState) : TuiState =
-        let active = activeStreams live.activeChildren s
+    let private refreshLive (s: TuiState) (next: TuiState) =
+        let before, after = s.history.activeChildren, next.history.activeChildren
 
-        let next =
-            { active with
-                history =
-                    { s.history with
-                        latestNote = live.latestNote
-                        activeChildren = live.activeChildren
-                        activeProcs = live.activeProcs
-                    }
-                director =
-                    { s.director with
-                        IsRunningTool = not active.tools.IsEmpty || not active.childTools.IsEmpty
-                    }
-            }
+        let relabel =
+            s.focusedAgent
+            |> Option.exists (fun id -> agentLabel before id <> agentLabel after id)
 
-        if next.tools.Count <> s.tools.Count then refresh next
-        elif next.streams.Count <> s.streams.Count then stream next
-        else next
+        if
+            next.tools.Count <> s.tools.Count
+            || not (obj.ReferenceEquals(s.history.entries, next.history.entries))
+            || (relabel && Map.exists (fun (id, _) _ -> id <> s.meta.id) next.tools)
+        then
+            refresh next
+        elif
+            next.streams.Count <> s.streams.Count
+            || (relabel && Map.exists (fun id _ -> id <> s.meta.id) next.streams)
+            || not (obj.ReferenceEquals(s.history.pendingApprovals, next.history.pendingApprovals))
+            || (currentApproval next
+                |> Option.exists (fun (_, a, _) -> approvalAgent before a <> approvalAgent after a))
+        then
+            stream next
+        else
+            next
 
     let panel kind title text s =
         let n = s.revision + 1L
@@ -356,9 +416,9 @@ module internal TuiState =
         let editor = s.editor.SetCursor(popup.start, true).Insert choice
         edit editor s
 
-    let search (query: string) s =
+    let search (query: string) (s: TuiState) =
         let matches =
-            project s.history.entries Map.empty []
+            project s.meta.id s.history.activeChildren s.history.entries Map.empty []
             |> List.filter (fun row -> query <> "" && row.text.Contains(query, StringComparison.OrdinalIgnoreCase))
 
         let lines =
@@ -376,6 +436,14 @@ module internal TuiState =
 
     let advance (event: ServerEvent) s : TuiState =
         let h = s.history
+
+        let track runId =
+            if h.activeRunId.IsSome then
+                s
+            else
+                { s with
+                    history = { h with activeRunId = Some runId }
+                }
 
         let reset state =
             { state with
@@ -406,7 +474,9 @@ module internal TuiState =
                     ]
 
                 let continuing =
-                    snapshot.status <> SessionStatus.Idle && snapshot.snapshotSeq = h.snapshotSeq
+                    snapshot.status <> SessionStatus.Idle
+                    && snapshot.snapshotSeq = h.snapshotSeq
+                    && snapshot.activeRunId = h.activeRunId
 
                 let restored =
                     { s with
@@ -419,23 +489,37 @@ module internal TuiState =
                     }
 
                 if continuing then
-                    let active = activeStreams snapshot.activeChildren restored
-
-                    if
-                        active.tools.Count = s.tools.Count
-                        && obj.ReferenceEquals(snapshot.entries, h.entries)
-                    then
-                        stream active
-                    else
-                        refresh active
+                    activeStreams snapshot.activeChildren restored |> refreshLive s
                 else
                     reset restored
+            | ServerEvent.MetadataChanged meta ->
+                { s with
+                    history = { h with meta = meta }
+                }
+            | ServerEvent.ProcsChanged procs ->
+                { s with
+                    history = { h with activeProcs = procs }
+                }
+            | ServerEvent.ChildrenChanged children ->
+                { s with
+                    history = { h with activeChildren = children }
+                }
+                |> activeStreams children
+                |> refreshLive s
             | ServerEvent.EntryCommitted e when e.seq <= h.snapshotSeq -> s
             | ServerEvent.EntryCommitted e ->
                 let history entries =
                     { h with
                         entries = entries
                         snapshotSeq = e.seq
+                        latestNote =
+                            match e.event with
+                            | Event.Rewind _
+                            | Event.Compaction _
+                            | Event.ToolResult { output = { isError = false } } -> Journal.latestNote entries
+                            | Event.ToolResult _
+                            | Event.Input _
+                            | Event.ModelTurn _ -> h.latestNote
                     }
 
                 let append streams tools =
@@ -450,45 +534,50 @@ module internal TuiState =
                 | Event.Rewind target ->
                     let kept = h.entries |> List.takeWhile (fun x -> x.seq <= target)
                     reset { s with history = history kept }
-                | Event.ModelTurn _ -> append (s.streams.Remove "root") s.tools
-                | Event.ToolResult r -> append s.streams (s.tools.Remove("root", r.callId))
+                | Event.ModelTurn _ -> append (s.streams.Remove s.meta.id) s.tools
+                | Event.ToolResult r -> append s.streams (s.tools.Remove(s.meta.id, r.callId))
                 | Event.Input _
                 | Event.Compaction _ -> append s.streams s.tools
-            | ServerEvent.Delta(agent, _) when not (visible s.focusedAgent agent) ->
-                { s with
+            | ServerEvent.Delta(runId, agent, _, _) when not (visible s.meta.id s.focusedAgent agent) ->
+                { track runId with
                     childStreaming = s.childStreaming.Add agent
                 }
-            | ServerEvent.Delta(agent, text) ->
+            | ServerEvent.Delta(runId, agent, _, text) ->
                 let chunks =
                     s.streams.Change(agent, fun prev -> Some(text :: Option.defaultValue [] prev))
 
-                { s with streams = chunks } |> stream
-            | ServerEvent.ToolEvent(agent, ToolEvent.Started call) when not (visible s.focusedAgent agent) ->
-                { s with
+                { track runId with streams = chunks } |> stream
+            | ServerEvent.ToolEvent(runId, agent, _, ToolEvent.Started call) when
+                not (visible s.meta.id s.focusedAgent agent)
+                ->
+                { track runId with
                     childStreaming = s.childStreaming.Remove agent
                     childTools = s.childTools.Add(agent, call.id)
                 }
-            | ServerEvent.ToolEvent(agent, ToolEvent.Started call) ->
-                { s with
+            | ServerEvent.ToolEvent(runId, agent, _, ToolEvent.Started call) ->
+                { track runId with
                     tools = s.tools.Add((agent, call.id), call)
                     streams = s.streams.Remove agent
                 }
                 |> refresh
-            | ServerEvent.ToolEvent(agent, ToolEvent.Finished r) when not (visible s.focusedAgent agent) ->
-                { s with
+            | ServerEvent.ToolEvent(runId, agent, _, ToolEvent.Finished r) when
+                not (visible s.meta.id s.focusedAgent agent)
+                ->
+                { track runId with
                     childTools = s.childTools.Remove(agent, r.callId)
                 }
-            | ServerEvent.ToolEvent(agent, ToolEvent.Finished r) ->
+            | ServerEvent.ToolEvent(runId, agent, agentName, ToolEvent.Finished r) ->
                 let next =
-                    { s with
+                    { track runId with
                         tools = s.tools.Remove(agent, r.callId)
                         childTools = s.childTools.Remove(agent, r.callId)
                     }
 
-                if agent = "root" then
+                if agent = s.meta.id then
                     refresh next
                 else
-                    panel Tool $"{agent} · {r.callId}" r.output.content next
+                    let name = agentLabelOr h.activeChildren agent agentName
+                    panel Tool $"{name} · {r.callId}" r.output.content next
             | ServerEvent.ApprovalRequired req ->
                 { s with
                     approvalOrder =
@@ -497,7 +586,7 @@ module internal TuiState =
                         else
                             List.append s.approvalOrder [ req.approvalId ]
                     history =
-                        { h with
+                        { (track req.runId).history with
                             pendingApprovals = h.pendingApprovals.Add(req.approvalId, req)
                         }
                 }
@@ -518,14 +607,19 @@ module internal TuiState =
                         history =
                             { h with
                                 status = SessionStatus.Idle
+                                activeRunId = None
                                 activeChildren = []
                             }
                     }
             | ServerEvent.StatusChanged value -> status value
             | ServerEvent.BoardPosted entry -> panel TranscriptKind.Notice (Cli.boardTitle entry) entry.text s
             | ServerEvent.Error text -> info text s
-            | ServerEvent.Completed outcome ->
-                let doneState = reset s
+            | ServerEvent.Completed { outcome = outcome } ->
+                let doneState =
+                    reset
+                        { s with
+                            history = { h with activeRunId = None }
+                        }
 
                 match outcome with
                 | Outcome.Finished _ -> doneState

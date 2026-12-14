@@ -156,37 +156,6 @@ module internal Storage =
 
             UnixFileStatus.unlinkat (fd, source, 0) |> ignore
 
-    let createPrivateFile (path: string) =
-        let options =
-            FileStreamOptions(
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                UnixCreateMode = enum<UnixFileMode> 0o600
-            )
-
-        new FileStream(path, options)
-
-    let deleteTemp path =
-        try
-            File.Delete path
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException -> ()
-
-    let atomicWrite (path: string) write =
-        let temp =
-            Path.Combine(Path.GetDirectoryName path |> nonNull, Path.GetRandomFileName())
-
-        use stream = createPrivateFile temp
-
-        try
-            write stream
-            stream.Flush()
-            File.Move(temp, path, true)
-        with _ ->
-            deleteTemp temp
-            reraise ()
-
     let openRegular (path: string) access =
         if path.Contains '\000' then
             invalidArg "path" "Invalid file path."
@@ -218,16 +187,6 @@ module internal Storage =
         with _ ->
             file.Dispose()
             reraise ()
-
-    let readBounded (stream: FileStream) maxBytes =
-        let length = stream.Length
-
-        if length > int64 maxBytes then
-            raise (InvalidDataException $"File exceeds {maxBytes} bytes.")
-
-        let bytes = Array.zeroCreate<byte>(int length)
-        stream.ReadExactly bytes
-        bytes
 
     let protect action =
         try
@@ -289,13 +248,13 @@ module Config =
         |> Map.ofSeq
         |> filterLaunchEnv
 
-    let internal autonomyName =
+    let autonomyName =
         function
         | Autonomy.Auto -> "auto"
         | Autonomy.Full -> "full"
         | Autonomy.Ask -> "ask"
 
-    let internal parseAutonomy =
+    let parseAutonomy =
         function
         | "auto" -> Autonomy.Auto
         | "full" -> Autonomy.Full
@@ -511,12 +470,8 @@ module Config =
 
     let loadConfig (home: string) : Result<AppConfig, string> =
         Storage.protect (fun () ->
-            try
-                use stream = Storage.openRegular (Path.Combine(home, "config.json")) FileAccess.Read
-                Storage.readBounded stream 1048576
-            with
-            | :? FileNotFoundException
-            | :? DirectoryNotFoundException -> "{}"B)
+            UnixFileStatus.readOwned (Path.Combine(home, "config.json")) 1048576 false
+            |> Option.defaultValue "{}"B)
         |> Result.bind parseConfig
 
     let saveConfigAtomic (home: string) (config: AppConfig) : unit =
@@ -526,4 +481,4 @@ module Config =
             invalidArg "config" "Configuration exceeds 1 MiB."
 
         ensurePrivateDir home
-        Storage.atomicWrite (Path.Combine(home, "config.json")) (fun stream -> stream.Write bytes)
+        UnixFileStatus.atomicWrite (Path.Combine(home, "config.json")) false (fun stream -> stream.Write bytes)

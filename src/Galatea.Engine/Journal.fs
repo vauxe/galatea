@@ -5,10 +5,11 @@ open System.Collections.Generic
 open System.IO
 open System.Threading
 open System.Threading.Tasks
-open Microsoft.Win32.SafeHandles
 open Galatea
 open Galatea.Core
 open Galatea.Engine.JsonPrimitives
+
+type SessionId = string
 
 type BoardEntry =
     {
@@ -16,7 +17,9 @@ type BoardEntry =
         ts: DateTimeOffset
         rootSeq: int64
         author: string
+        authorId: SessionId option
         mentions: string list
+        mentionIds: SessionId list
         text: string
     }
 
@@ -31,7 +34,9 @@ module BoardEntry =
         w.WriteString("ts", entry.ts)
         number w "rootSeq" entry.rootSeq
         str w "author" entry.author
+        optStr w "authorId" entry.authorId
         strings w "mentions" entry.mentions
+        strings w "mentionIds" entry.mentionIds
         str w "text" entry.text
 
     let read item : BoardEntry =
@@ -40,7 +45,9 @@ module BoardEntry =
             ts = (property "ts" item).GetDateTimeOffset()
             rootSeq = getInt64 "rootSeq" item
             author = getString "author" item
+            authorId = tryGetString "authorId" item
             mentions = getList "mentions" asString item
+            mentionIds = listOrEmpty "mentionIds" asString item
             text = getString "text" item
         }
 
@@ -59,9 +66,9 @@ type WorktreeInfo =
 
 type SessionMeta =
     {
-        id: string
+        id: SessionId
         role: SessionRole
-        parentId: string option
+        parentId: SessionId option
         childName: string option
         template: string option
         readOnly: bool
@@ -80,19 +87,53 @@ module internal Spill =
     let inlineLimit = 32768
     let pointer (id: string) = $"\n[read output id={id}]"
 
-module Journal =
-    let private writeMedia w (media: MediaRef) =
+module MediaRef =
+    let write w (media: MediaRef) =
         str w "fileId" media.fileId
         str w "mimeType" media.mimeType
         number w "bytes" media.bytes
 
-    let private media item =
+    let read item : MediaRef =
         {
             fileId = getString "fileId" item
             mimeType = getString "mimeType" item
             bytes = getInt64 "bytes" item
         }
 
+module ToolCall =
+    let write w (c: ToolCall) =
+        str w "id" c.id
+        str w "name" c.name
+        str w "args" c.args
+
+    let read e =
+        {
+            id = getString "id" e
+            name = getString "name" e
+            args = getString "args" e
+        }
+
+module ToolResult =
+    let write w (r: ToolResult) =
+        str w "callId" r.callId
+        str w "content" r.output.content
+        flag w "isError" r.output.isError
+        optStr w "spillId" r.output.spillId
+        objects w "images" r.output.images MediaRef.write
+
+    let read e =
+        {
+            callId = getString "callId" e
+            output =
+                {
+                    content = getString "content" e
+                    images = getList "images" MediaRef.read e
+                    isError = getBool "isError" e
+                    spillId = tryGetString "spillId" e
+                }
+        }
+
+module Entry =
     let private writeContent w =
         function
         | ContentBlock.Text text -> str w "text" text
@@ -120,21 +161,13 @@ module Journal =
     let private writeBlock w =
         function
         | TurnBlock.Content block -> writeContent w block
-        | TurnBlock.Call call ->
-            str w "id" call.id
-            str w "name" call.name
-            str w "args" call.args
+        | TurnBlock.Call call -> ToolCall.write w call
 
     let private block item =
-        match tryGetString "id" item with
-        | Some id ->
-            TurnBlock.Call
-                {
-                    id = id
-                    name = getString "name" item
-                    args = getString "args" item
-                }
-        | None -> TurnBlock.Content(content item)
+        if (tryGetProperty "id" item).IsSome then
+            TurnBlock.Call(ToolCall.read item)
+        else
+            TurnBlock.Content(content item)
 
     let private writeUsage w (usage: Usage option) =
         usage
@@ -153,59 +186,43 @@ module Journal =
                 output = getInt64 "output" u
             })
 
-    let private maxLine = 16 * 1024 * 1024
+    let write w (entry: Entry) =
+        number w "seq" entry.seq
+        let tag = str w "event"
 
-    let internal line (entry: Entry) =
-        let encode w =
-            number w "seq" entry.seq
-            let tag = str w "event"
+        match entry.event with
+        | Event.Input(source, text, images) ->
+            tag "input"
 
-            match entry.event with
-            | Event.Input(source, text, images) ->
-                tag "input"
+            match source with
+            | User -> str w "source" "user"
+            | Notice -> str w "source" "notice"
 
-                match source with
-                | User -> str w "source" "user"
-                | Notice -> str w "source" "notice"
+            str w "text" text
+            objects w "images" images MediaRef.write
+        | Event.ModelTurn(turn, cost) ->
+            tag "modelTurn"
+            writeUsage w cost
 
-                str w "text" text
-                objects w "images" images writeMedia
-            | Event.ModelTurn(turn, cost) ->
-                tag "modelTurn"
-                writeUsage w cost
+            match turn with
+            | TurnContent.FinalText blocks -> objects w "finalText" blocks writeContent
+            | TurnContent.Truncated blocks -> objects w "truncated" blocks writeContent
+            | TurnContent.ToolCalls blocks -> objects w "toolCalls" blocks writeBlock
+            | TurnContent.Refused reason -> str w "refused" reason
+        | Event.ToolResult result ->
+            tag "toolResult"
+            ToolResult.write w result
+        | Event.Compaction(upto, summary, cost) ->
+            tag "compaction"
+            number w "uptoSeq" upto
+            str w "summary" summary
+            writeUsage w cost
+        | Event.Rewind target ->
+            tag "rewind"
+            number w "toSeq" target
 
-                match turn with
-                | TurnContent.FinalText blocks -> objects w "finalText" blocks writeContent
-                | TurnContent.Truncated blocks -> objects w "truncated" blocks writeContent
-                | TurnContent.ToolCalls blocks -> objects w "toolCalls" blocks writeBlock
-                | TurnContent.Refused reason -> str w "refused" reason
-            | Event.ToolResult result ->
-                tag "toolResult"
-                str w "callId" result.callId
-                str w "content" result.output.content
-                flag w "isError" result.output.isError
-                optStr w "spillId" result.output.spillId
-                objects w "images" result.output.images writeMedia
-            | Event.Compaction(upto, summary, cost) ->
-                tag "compaction"
-                number w "uptoSeq" upto
-                str w "summary" summary
-                writeUsage w cost
-            | Event.Rewind target ->
-                tag "rewind"
-                number w "toSeq" target
-
-        let bytes = writeBytes encode
-
-        if bytes.Length > maxLine then
-            raise (InvalidDataException "Journal record exceeds 16 MiB.")
-
-        validateLine bytes
-        Array.append bytes [| 10uy |]
-
-    let private decode item =
+    let read item : Entry =
         let text name = getString name item
-        let images () = getList "images" media item
 
         let event =
             match text "event" with
@@ -216,7 +233,7 @@ module Journal =
                     | "notice" -> Notice
                     | _ -> invalid "Unknown source."
 
-                Event.Input(source, text "text", images ())
+                Event.Input(source, text "text", getList "images" MediaRef.read item)
             | "modelTurn" ->
                 let turn =
                     match
@@ -232,18 +249,7 @@ module Journal =
                     | _ -> invalid "Invalid model turn."
 
                 Event.ModelTurn(turn, usage item)
-            | "toolResult" ->
-                Event.ToolResult
-                    {
-                        callId = text "callId"
-                        output =
-                            {
-                                content = text "content"
-                                images = images ()
-                                isError = getBool "isError" item
-                                spillId = tryGetString "spillId" item
-                            }
-                    }
+            | "toolResult" -> Event.ToolResult(ToolResult.read item)
             | "compaction" -> Event.Compaction(getInt64 "uptoSeq" item, text "summary", usage item)
             | "rewind" -> Event.Rewind(getInt64 "toSeq" item)
             | _ -> invalid "Unknown event."
@@ -253,48 +259,100 @@ module Journal =
             event = event
         }
 
-    let internal writeMeta dir strict (meta: SessionMeta) =
-        let bytes =
-            writeBytes (fun w ->
-                str w "id" meta.id
+module SessionMeta =
+    let writeDirs w (dirs: (string * bool) list) =
+        objects w "addDirs" dirs (fun w (path, ro) ->
+            str w "path" path
+            flag w "readOnly" ro)
 
-                match meta.role with
-                | SessionRole.Root -> str w "role" "root"
-                | SessionRole.Child -> str w "role" "child"
+    let readDirs root =
+        listOrEmpty "addDirs" (fun v -> getString "path" v, getBool "readOnly" v) root
 
-                optStr w "parentId" meta.parentId
-                optStr w "childName" meta.childName
-                optStr w "template" meta.template
-                flag w "readOnly" meta.readOnly
-                str w "title" meta.title
-                str w "cwd" meta.cwd
+    let write w (meta: SessionMeta) =
+        str w "id" meta.id
 
-                objects w "addDirs" meta.addDirs (fun w (path, ro) ->
-                    str w "path" path
-                    flag w "readOnly" ro)
+        match meta.role with
+        | SessionRole.Root -> str w "role" "root"
+        | SessionRole.Child -> str w "role" "child"
 
-                str w "model" meta.model
-                str w "autonomy" (Config.autonomyName meta.autonomy)
+        optStr w "parentId" meta.parentId
+        optStr w "childName" meta.childName
+        optStr w "template" meta.template
+        flag w "readOnly" meta.readOnly
+        str w "title" meta.title
+        str w "cwd" meta.cwd
 
-                meta.worktree
-                |> Option.iter (fun tree ->
-                    fields w "worktree" (fun w ->
-                        str w "path" tree.path
-                        str w "branch" tree.branch
-                        str w "baseRepo" tree.baseRepo
-                        str w "baseCommit" tree.baseCommit))
+        writeDirs w meta.addDirs
+        str w "model" meta.model
+        str w "autonomy" (Config.autonomyName meta.autonomy)
 
-                w.WriteString("createdAt", meta.createdAt)
-                w.WriteString("updatedAt", meta.updatedAt))
+        meta.worktree
+        |> Option.iter (fun tree ->
+            fields w "worktree" (fun w ->
+                str w "path" tree.path
+                str w "branch" tree.branch
+                str w "baseRepo" tree.baseRepo
+                str w "baseCommit" tree.baseCommit))
+
+        w.WriteString("createdAt", meta.createdAt)
+        w.WriteString("updatedAt", meta.updatedAt)
+
+    let read root : SessionMeta =
+        let text name = getString name root
+
+        let role =
+            match text "role" with
+            | "root" -> SessionRole.Root
+            | "child" -> SessionRole.Child
+            | _ -> invalid "Unknown session role."
+
+        {
+            id = text "id"
+            role = role
+            parentId = tryGetString "parentId" root
+            childName = tryGetString "childName" root
+            template = tryGetString "template" root
+            readOnly = tryGetBool "readOnly" root |> Option.defaultValue false
+            title = text "title"
+            cwd = text "cwd"
+            addDirs = readDirs root
+            model = text "model"
+            autonomy = Config.parseAutonomy (text "autonomy")
+            worktree =
+                tryGetProperty "worktree" root
+                |> Option.map (fun v ->
+                    {
+                        path = getString "path" v
+                        branch = getString "branch" v
+                        baseRepo = getString "baseRepo" v
+                        baseCommit = tryGetString "baseCommit" v |> Option.defaultValue ""
+                    })
+            createdAt = (property "createdAt" root).GetDateTimeOffset()
+            updatedAt = (property "updatedAt" root).GetDateTimeOffset()
+        }
+
+module Journal =
+    let private maxLine = 16 * 1024 * 1024
+
+    let internal line entry =
+        let bytes = writeBytes (fun w -> Entry.write w entry)
+
+        if bytes.Length > maxLine then
+            raise (InvalidDataException "Journal record exceeds 16 MiB.")
+
+        validateLine bytes
+        Array.append bytes [| 10uy |]
+
+    let internal encodeMeta meta =
+        let bytes = writeBytes (fun w -> SessionMeta.write w meta)
 
         if bytes.Length > 1048576 then
             invalidArg "meta" "Metadata exceeds 1 MiB."
 
-        Storage.atomicWrite (Path.Combine(dir, "meta.json")) (fun stream ->
-            stream.Write bytes
+        bytes
 
-            if strict then
-                stream.Flush true)
+    let internal writeMeta dir strict (bytes: byte[]) =
+        UnixFileStatus.atomicWrite (Path.Combine(dir, "meta.json")) strict (fun stream -> stream.Write bytes)
 
         if strict then
             UnixFileStatus.syncDirectory dir
@@ -303,49 +361,22 @@ module Journal =
         use stream =
             Storage.openRegular (Path.Combine(sessionDir, "meta.json")) FileAccess.Read
 
-        let bytes = Storage.readBounded stream 1048576
+        let bytes = UnixFileStatus.readBounded stream 1048576
 
-        parseObject (ReadOnlyMemory bytes) (fun root ->
-            let text name = getString name root
-
-            let role =
-                match text "role" with
-                | "root" -> SessionRole.Root
-                | "child" -> SessionRole.Child
-                | _ -> invalid "Unknown session role."
-
-            {
-                id = text "id"
-                role = role
-                parentId = tryGetString "parentId" root
-                childName = tryGetString "childName" root
-                template = tryGetString "template" root
-                readOnly = tryGetBool "readOnly" root |> Option.defaultValue false
-                title = text "title"
-                cwd = text "cwd"
-                addDirs = getList "addDirs" (fun v -> getString "path" v, getBool "readOnly" v) root
-                model = text "model"
-                autonomy = Config.parseAutonomy (text "autonomy")
-                worktree =
-                    tryGetProperty "worktree" root
-                    |> Option.map (fun v ->
-                        {
-                            path = getString "path" v
-                            branch = getString "branch" v
-                            baseRepo = getString "baseRepo" v
-                            baseCommit = tryGetString "baseCommit" v |> Option.defaultValue ""
-                        })
-                createdAt = (property "createdAt" root).GetDateTimeOffset()
-                updatedAt = (property "updatedAt" root).GetDateTimeOffset()
-            })
+        parseObject (ReadOnlyMemory bytes) SessionMeta.read
         |> Result.defaultWith (InvalidDataException >> raise)
 
     let readMeta sessionDir =
         Storage.protect (fun () -> loadMeta sessionDir)
 
     let private stagingPrefix = ".staging-"
+    let private deletingPrefix = ".deleting-"
 
-    let listSessions home rootsOnly =
+    let private hidden (id: string) =
+        id.StartsWith(stagingPrefix, StringComparison.Ordinal)
+        || id.StartsWith(deletingPrefix, StringComparison.Ordinal)
+
+    let internal scanSessions home rootsOnly =
         Storage.protect (fun () ->
             let root = Path.Combine(home, "sessions")
 
@@ -354,7 +385,7 @@ module Journal =
                     for dir in Directory.EnumerateDirectories root do
                         let id = Path.GetFileName dir
 
-                        if not (id.StartsWith(stagingPrefix, StringComparison.Ordinal)) then
+                        if not (hidden id) then
                             try
                                 let meta = loadMeta dir
 
@@ -363,8 +394,11 @@ module Journal =
                             with
                             | :? FileNotFoundException
                             | :? DirectoryNotFoundException -> ()
-            ]
-            |> List.sortByDescending (fun meta -> meta.updatedAt, meta.id))
+            ])
+
+    let listSessions home rootsOnly =
+        scanSessions home rootsOnly
+        |> Result.map (List.sortByDescending (fun meta -> meta.updatedAt, meta.id))
 
     // Freeze the upper byte bound. A concurrent append may finish after this read.
     // Only LF commits a record, even when an incomplete suffix contains NULs.
@@ -414,7 +448,7 @@ module Journal =
         let entries = ResizeArray<Entry>()
 
         let committed, seq =
-            scanLines stream stream.Length "history" true decode (fun entry ->
+            scanLines stream stream.Length "history" true Entry.read (fun entry ->
                 if entry.seq > afterSeq then
                     entries.Add entry
 
@@ -430,33 +464,19 @@ module Journal =
 
         posts.Enqueue entry
 
-    let internal rewindPosts (posts: Queue<BoardEntry>) target =
-        for _ = 1 to posts.Count do
-            let post = posts.Dequeue()
-
-            if post.rootSeq <= target then
-                posts.Enqueue post
-
     let internal boardFileName = "board.jsonl"
     let internal writeBoard (file: FileStream) (bytes: ReadOnlyMemory<byte>) = file.WriteAsync bytes
     let internal boardPath dir = Path.Combine(dir, boardFileName)
 
-    type internal BoardRecord =
+    type private BoardRecord =
         | Post of BoardEntry
-        | Rewind of seq: int64 * ts: DateTimeOffset * target: int64
+        | LegacyRewind of seq: int64 * target: int64
 
-    let internal boardLine record =
+    let internal boardLine entry =
         let bytes =
             writeBytes (fun w ->
-                match record with
-                | Post entry ->
-                    str w "kind" "post"
-                    BoardEntry.write w entry
-                | Rewind(seq, ts, target) ->
-                    number w "seq" seq
-                    str w "kind" "rewind"
-                    w.WriteString("ts", ts)
-                    number w "toRootSeq" target)
+                str w "kind" "post"
+                BoardEntry.write w entry)
 
         validateLine bytes
         Array.append bytes [| 10uy |]
@@ -469,49 +489,32 @@ module Journal =
             match getString "kind" item with
             | "post" -> Post(BoardEntry.read item)
             | "rewind" ->
-                Rewind(getInt64 "seq" item, (property "ts" item).GetDateTimeOffset(), getInt64 "toRootSeq" item)
+                (property "ts" item).GetDateTimeOffset() |> ignore
+                LegacyRewind(getInt64 "seq" item, getInt64 "toRootSeq" item)
             | _ -> invalid "Unknown board record."
 
         let posts = Queue<BoardEntry>()
-        let onPath root = Array.BinarySearch(path, root) >= 0
-        let discardedThrough = lazy (Array.zeroCreate<int64> path.Length)
-        let mutable refill = false
-        // Track the earliest missing root until a marker accounts for the discarded posts.
-        let mutable orphan = None
+        let cutoffs = lazy (Array.zeroCreate<int64> path.Length)
 
-        // A fork preserves post numbers, including gaps left by discarded posts and rewind markers.
+        // New boards need only one pass. A legacy marker applies strictly above
+        // its target, including when that target is in a gap on this path.
         let committed, seq =
-            scanLines stream stream.Length "board" false decode (fun record ->
-                match record with
+            scanLines stream stream.Length "board" false decode (function
                 | Post entry ->
-                    if not (onPath entry.rootSeq) then
-                        orphan <- Some(min entry.rootSeq (defaultArg orphan entry.rootSeq))
-                    else
+                    if Array.BinarySearch(path, entry.rootSeq) >= 0 then
                         retainPost posts entry
 
                     entry.seq
-                | Rewind(seq, _, target) ->
-                    // A marker on the surviving branch also settles gaps before its tip.
-                    if orphan |> Option.exists (fun first -> target < first || onPath target) then
-                        orphan <- None
-
-                    // Standalone board rewinds can discard posts whose history is still active.
+                | LegacyRewind(seq, target) ->
                     if target < Array.last path then
                         let index = Array.BinarySearch(path, target)
                         let first = if index < 0 then ~~~index else index + 1
-                        discardedThrough.Value[first] <- seq
-                        let before = posts.Count
-                        rewindPosts posts target
-
-                        if before = maxBoardPosts && posts.Count < before then
-                            refill <- true
+                        cutoffs.Value[first] <- seq
 
                     seq)
 
-        // Refill an evicted prefix only when a marker actually shortened a full window.
-        // Each cutoff applies to every later position on the active path.
-        if refill && posts.Count < maxBoardPosts then
-            let cutoffs = discardedThrough.Value
+        if cutoffs.IsValueCreated then
+            let cutoffs = cutoffs.Value
 
             for i = 1 to cutoffs.Length - 1 do
                 cutoffs[i] <- max cutoffs[i] cutoffs[i - 1]
@@ -535,18 +538,18 @@ module Journal =
                         retainPost posts entry
 
                     entry.seq
-                | Rewind(seq, _, _) -> seq)
+                | LegacyRewind(seq, _) -> seq)
             |> ignore
 
-        List.ofSeq posts, committed, seq, orphan.IsSome
+        posts, committed, seq
 
     let private readBoardAt sessionDir path =
         Storage.protect (fun () ->
             try
                 let filePath = boardPath sessionDir
                 use file = Storage.openRegular filePath FileAccess.Read
-                let posts, _, _, _ = scanBoard filePath file path
-                posts
+                let posts, _, _ = scanBoard filePath file path
+                List.ofSeq posts
             with :? FileNotFoundException ->
                 [])
 
@@ -563,7 +566,7 @@ module Journal =
     let readBoard sessionDir =
         readEntries sessionDir |> Result.bind (rootPath >> readBoardAt sessionDir)
 
-    let latestNote entries =
+    let internal latestNoteOnPath (path: Entry list) =
         // Walk backwards so call order wins over completion order. IDs may recur in a later turn.
         let successes = HashSet<string>()
         let mutable cutoff = None
@@ -577,7 +580,7 @@ module Journal =
             | TurnBlock.Call _
             | TurnBlock.Content _ -> None
 
-        for entry in History.activePath entries |> List.rev do
+        for entry in List.rev path do
             if result.IsNone && entry.seq > defaultArg cutoff 0L then
                 match entry.event with
                 | Event.Compaction(upto, _, _) ->
@@ -595,6 +598,9 @@ module Journal =
 
         result
 
+    let latestNote entries =
+        History.activePath entries |> latestNoteOnPath
+
     let internal references event =
         match event with
         | Event.Input(_, _, images) -> images |> List.map _.fileId
@@ -609,24 +615,107 @@ module Journal =
         | Event.Rewind _ -> []
 
     let internal sessionDir home id =
-        Path.Combine(home, "sessions", Storage.safeName id)
+        if hidden (Storage.safeName id) then
+            raise (InvalidDataException "Reserved session ID.")
 
-    let private copyFork source target newMeta prefix board =
-        // Keep a partial fork invisible to readers and free the target ID on failed copies.
+        Path.Combine(home, "sessions", id)
+
+    let private existingDir home id writable =
+        let home = Storage.directoryPath home
+        let dir = sessionDir home id
+
+        let repairs =
+            [
+                for path in [ home; Path.Combine(home, "sessions"); dir ] do
+                    match UnixFileStatus.pathStatus path with
+                    | Some status when int status.mode &&& 0xf000 = 0x4000 ->
+                        if writable && int status.mode &&& 0o7777 <> 0o700 then
+                            yield path
+                    | Some _ -> raise (IOException "Expected a session directory.")
+                    | None -> raise (FileNotFoundException("File not found.", path))
+            ]
+
+        for path in repairs do
+            File.SetUnixFileMode(path, enum<UnixFileMode> 0o700)
+
+        dir
+
+    let internal readRoot home id =
+        Storage.protect (fun () -> existingDir home id false)
+        |> Result.bind (fun dir ->
+            readMeta dir
+            |> Result.bind (fun meta ->
+                if meta.id <> id then
+                    Error "Session ID mismatch."
+                elif meta.role <> SessionRole.Root || meta.parentId.IsSome || meta.childName.IsSome then
+                    Error "Expected a root session."
+                else
+                    Ok(dir, meta)))
+
+    let internal lockExisting home id =
+        let dir = existingDir home id true
+
+        let lease =
+            match UnixFileStatus.tryAcquireLock (Path.Combine(dir, "lock")) with
+            | Ok lease -> lease
+            | Error(UnixFileStatus.FileLockError.Busy _) -> raise (IOException "SessionBusy")
+            | Error _ when not (Directory.Exists dir) -> raise (FileNotFoundException("File not found.", dir))
+            | Error error -> raise (UnixFileStatus.lockException error)
+
+        try
+            let meta = loadMeta dir
+
+            if meta.id <> id then
+                raise (InvalidDataException "Session ID mismatch.")
+
+            match meta.role, meta.parentId, meta.childName with
+            | SessionRole.Root, None, None
+            | SessionRole.Child, Some _, Some _ -> dir, lease, meta
+            | _ -> raise (InvalidDataException "Invalid session parent or child name.")
+        with _ ->
+            (lease :> IDisposable).Dispose()
+            reraise ()
+
+    // The root writer is drained and still holds its lease. Claim every child before
+    // moving anything so a busy child leaves the whole tree discoverable.
+    let internal stageDelete home dir (children: SessionMeta list) =
+        let leases = ResizeArray<IDisposable>()
+
+        let hidden =
+            Path.Combine(home, "sessions", deletingPrefix + Guid.NewGuid().ToString("N"))
+
+        try
+            for child in children do
+                let _, lease, current = lockExisting home child.id
+                leases.Add lease
+
+                if current <> child then
+                    raise (IOException "Child metadata changed during deletion.")
+
+            Storage.publishDirectory dir hidden
+
+            for child in children do
+                Storage.publishDirectory (sessionDir home child.id) (Path.Combine(hidden, Path.GetRandomFileName()))
+
+            hidden
+        finally
+            for lease in leases do
+                lease.Dispose()
+
+    let internal createStage (target: string) =
         let staging =
-            Path.Combine(Path.GetDirectoryName(target: string) |> nonNull, stagingPrefix + Path.GetRandomFileName())
+            Path.Combine(Path.GetDirectoryName target |> nonNull, stagingPrefix + Path.GetRandomFileName())
 
         UnixFileStatus.createPrivateDirectory staging
+        staging
+
+    let private copyFork source target newMeta prefix board =
+        let staging = createStage target
         let mutable published = false
 
         try
-            let lease =
-                UnixFileStatus.openLock (Path.Combine(staging, "lock")) UnixFileStatus.StoreLockMode.Exclusive true
-
             use _lease =
-                { new IDisposable with
-                    member _.Dispose() = UnixFileStatus.releaseLock lease
-                }
+                UnixFileStatus.openLock (Path.Combine(staging, "lock")) UnixFileStatus.StoreLockMode.Exclusive true
 
             let files = Path.Combine(staging, "files")
             Config.ensurePrivateDir files
@@ -638,18 +727,18 @@ module Journal =
                         use input =
                             Storage.openRegular (Path.Combine(source, "files", Storage.safeName id)) FileAccess.Read
 
-                        Storage.atomicWrite (Path.Combine(files, id)) input.CopyTo
+                        UnixFileStatus.atomicWrite (Path.Combine(files, id)) false input.CopyTo
 
-            Storage.atomicWrite (Path.Combine(staging, "history.jsonl")) (fun stream ->
+            UnixFileStatus.atomicWrite (Path.Combine(staging, "history.jsonl")) false (fun stream ->
                 for entry in prefix do
                     stream.Write(line entry))
 
             if not (List.isEmpty board) then
-                Storage.atomicWrite (boardPath staging) (fun stream ->
+                UnixFileStatus.atomicWrite (boardPath staging) false (fun stream ->
                     for entry in board do
-                        stream.Write(boardLine (Post entry)))
+                        stream.Write(boardLine entry))
 
-            writeMeta staging false newMeta
+            writeMeta staging false (encodeMeta newMeta)
             Storage.publishDirectory staging target
             published <- true
             target
@@ -694,11 +783,12 @@ type SessionWriter
     private
     (
         dir: string,
-        lease: SafeFileHandle,
+        lease: UnixFileStatus.LockLease,
         historyStream: FileStream option,
         entries: ResizeArray<Entry>,
         path: int64 array,
-        strict: bool
+        strict: bool,
+        recoverBoard: bool
     ) =
     let mutable lastSeq =
         if entries.Count = 0 then
@@ -707,7 +797,10 @@ type SessionWriter
             entries[entries.Count - 1].seq
 
     let initialRootSeq = Array.last path
+
+    [<VolatileField>]
     let mutable faulted = false
+
     let mutable disposed = false
     let gate = Lock()
     let serial = new SemaphoreSlim(1, 1)
@@ -716,11 +809,14 @@ type SessionWriter
     let closed =
         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
+    let mutable draining: TaskCompletionSource option = None
     let mutable users = 0
     let historyPath = Path.Combine(dir, "history.jsonl")
     let boardPath = Journal.boardPath dir
     let mutable board = Queue<BoardEntry>()
     let mutable boardSeq = 0L
+
+    [<VolatileField>]
     let mutable boardFaulted = false
 
     let openBoard () =
@@ -734,23 +830,21 @@ type SessionWriter
             reraise ()
 
     do
-        if UnixFileStatus.entry boardPath |> Option.isSome then
+        if recoverBoard && (UnixFileStatus.entry boardPath |> Option.isSome) then
             use file = openBoard ()
-            let posts, committed, seq, missingRewind = Journal.scanBoard boardPath file path
+            let posts, committed, seq = Journal.scanBoard boardPath file path
 
             if committed <> file.Length then
                 file.SetLength committed
 
-            board <- Queue posts
+            board <- posts
             boardSeq <- seq
-
-            if missingRewind then
-                boardSeq <- seq + 1L
-                file.Write(Journal.boardLine (Journal.Rewind(boardSeq, DateTimeOffset.UtcNow, initialRootSeq)))
-
             file.Flush strict
 
     let closeIfIdle () =
+        if users = 0 then
+            draining |> Option.iter (fun ready -> ready.TrySetResult() |> ignore)
+
         if disposed && users = 0 then
             serial.Dispose()
             boardSerial.Dispose()
@@ -759,12 +853,12 @@ type SessionWriter
                 try
                     historyStream |> Option.iter _.Dispose()
                 finally
-                    UnixFileStatus.releaseLock lease
+                    (lease :> IDisposable).Dispose()
             finally
                 closed.SetResult()
 
     let check () =
-        ObjectDisposedException.ThrowIf(disposed, typeof<SessionWriter>)
+        ObjectDisposedException.ThrowIf(disposed || draining.IsSome, typeof<SessionWriter>)
 
     let submit (lane: SemaphoreSlim) (work: unit -> Task<'a>) =
         task {
@@ -798,18 +892,20 @@ type SessionWriter
                 raise (IOException "Reopen session after a failed board append.")
 
             let bytes = Journal.boardLine record
-            use file = openBoard ()
-            boardFaulted <- true
-            do! write file (ReadOnlyMemory bytes)
-            do! file.FlushAsync()
 
-            if strict then
-                file.Flush true
+            try
+                use file = openBoard ()
+                do! write file (ReadOnlyMemory bytes)
+                do! file.FlushAsync()
 
-                if boardSeq = 0L then
-                    UnixFileStatus.syncDirectory dir
+                if strict then
+                    file.Flush true
 
-            boardFaulted <- false
+                    if boardSeq = 0L then
+                        UnixFileStatus.syncDirectory dir
+            with ex ->
+                boardFaulted <- true
+                Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
         }
 
     member internal _.LastBoardSeq = Sync.withLock gate (fun () -> boardSeq)
@@ -819,7 +915,7 @@ type SessionWriter
             check ()
             List.ofSeq board)
 
-    member internal _.AppendBoardPostAsync(write, prepare, author, mentions, text, publish) =
+    member internal _.AppendBoardPostAsync(write, prepare, author, mentions, text, publish, ?authorId, ?mentionIds) =
         submit boardSerial (fun () ->
             task {
                 let entry =
@@ -828,11 +924,13 @@ type SessionWriter
                         ts = DateTimeOffset.UtcNow
                         rootSeq = prepare ()
                         author = author
+                        authorId = authorId
                         mentions = mentions
+                        mentionIds = defaultArg mentionIds []
                         text = text
                     }
 
-                do! appendBoard write (Journal.Post entry)
+                do! appendBoard write entry
 
                 let commit () =
                     Sync.withLock gate (fun () ->
@@ -840,51 +938,6 @@ type SessionWriter
                         Journal.retainPost board entry)
 
                     entry
-
-                return publish commit
-            })
-
-    member internal _.AppendBoardRewindAsync(write, toRootSeq, publish) =
-        submit boardSerial (fun () ->
-            task {
-                let needed = board |> Seq.exists (fun e -> e.rootSeq > toRootSeq)
-                let mutable failure = None
-                let mutable restored = None
-
-                if needed then
-                    try
-                        // Older surviving posts may have fallen out of the live window.
-                        if board.Count = Journal.maxBoardPosts then
-                            let path =
-                                Sync.withLock gate (fun () -> List.ofSeq entries)
-                                |> Journal.rootPath
-                                |> Array.takeWhile (fun seq -> seq <= toRootSeq)
-
-                            use file = Storage.openRegular boardPath FileAccess.Read
-                            let posts, _, _, _ = Journal.scanBoard boardPath file path
-                            restored <- Some(Queue posts)
-
-                        do! appendBoard write (Journal.Rewind(boardSeq + 1L, DateTimeOffset.UtcNow, toRootSeq))
-                    with
-                    | :? IOException
-                    | :? InvalidDataException
-                    | :? UnauthorizedAccessException
-                    | :? ArgumentException as ex ->
-                        boardFaulted <- true
-                        failure <- Some ex.Message
-
-                // History already committed. Even a failed marker must advance the live view.
-                let commit () =
-                    if needed then
-                        Sync.withLock gate (fun () ->
-                            match restored with
-                            | Some posts -> board <- posts
-                            | None -> Journal.rewindPosts board toRootSeq
-
-                            if failure.IsNone then
-                                boardSeq <- boardSeq + 1L)
-
-                    failure
 
                 return publish commit
             })
@@ -902,19 +955,17 @@ type SessionWriter
             .GetAwaiter()
             .GetResult()
 
-    member this.AppendBoardRewind toRootSeq =
-        this.AppendBoardRewindAsync(Journal.writeBoard, toRootSeq, fun commit -> commit ()).GetAwaiter().GetResult()
-        |> Option.iter (IOException >> raise)
-
     member _.Entries() =
         Sync.withLock gate (fun () -> List.ofSeq entries)
 
     member _.SessionDir = dir
+    member internal _.HasPendingWrites = Sync.withLock gate (fun () -> users <> 0)
+    member internal _.IsFaulted = faulted || boardFaulted
     member _.LastSeq = Volatile.Read(&lastSeq)
     member internal _.InitialRootSeq = initialRootSeq
 
-    member this.Append(event: Event) =
-        submit serial (fun () ->
+    member internal this.Append(event: Event, publish) =
+        let append () =
             task {
                 for id in Journal.references event do
                     let path = Path.Combine(dir, "files", Storage.safeName id)
@@ -923,16 +974,40 @@ type SessionWriter
                     | Some(0x8000, _, _) -> ()
                     | _ -> raise (InvalidDataException $"Missing session object '{id}'.")
 
-                match event with
-                | Event.Rewind target ->
-                    if not (History.isSettledCutpoint (this.Entries()) target) then
-                        invalidArg "event" "Unsettled rewind."
-                | Event.ModelTurn _
-                | Event.Input _
-                | Event.ToolResult _
-                | Event.Compaction _ -> ()
-
                 let entry = { seq = lastSeq + 1L; event = event }
+
+                let rootSeq, projection =
+                    match event with
+                    | Event.Rewind target ->
+                        let history = this.Entries()
+
+                        if not (History.isSettledCutpoint history target) then
+                            invalidArg "event" "Unsettled cutpoint."
+
+                        // Rebuild before committing history. A rewind can uncover posts
+                        // that have already fallen out of the bounded in-memory window.
+                        if boardSeq = 0L && (UnixFileStatus.entry boardPath |> Option.isNone) then
+                            target, None
+                        else
+                            let path = Journal.rootPath history |> Array.takeWhile (fun seq -> seq <= target)
+                            use file = Storage.openRegular boardPath FileAccess.Read
+                            let posts, committed, seq = Journal.scanBoard boardPath file path
+
+                            if seq <> boardSeq || committed <> file.Length then
+                                raise (IOException "Board changed during rewind.")
+
+                            target, Some posts
+                    | Event.Input _
+                    | Event.Compaction _ ->
+                        if not (History.repair (this.Entries())).IsEmpty then
+                            raise (
+                                InvalidDataException "Cannot append input or compaction before pending tool results."
+                            )
+
+                        entry.seq, None
+                    | Event.ModelTurn _
+                    | Event.ToolResult _ -> entry.seq, None
+
                 let bytes = Journal.line entry
 
                 let write (file: FileStream) =
@@ -944,21 +1019,44 @@ type SessionWriter
                             file.Flush true
                     }
 
-                faulted <- true
+                try
+                    match historyStream with
+                    | Some stream -> do! write stream
+                    | None ->
+                        use file = Storage.openRegular historyPath FileAccess.ReadWrite
+                        do! write file
 
-                match historyStream with
-                | Some stream -> do! write stream
-                | None ->
-                    use file = Storage.openRegular historyPath FileAccess.ReadWrite
-                    do! write file
+                with ex ->
+                    faulted <- true
+                    Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
 
-                Sync.withLock gate (fun () ->
-                    entries.Add entry
-                    Volatile.Write(&lastSeq, entry.seq))
+                publish entry rootSeq (fun () ->
+                    Sync.withLock gate (fun () ->
+                        entries.Add entry
+                        projection |> Option.iter (fun posts -> board <- posts)
+                        Volatile.Write(&lastSeq, entry.seq)))
 
-                faulted <- false
                 return entry
-            })
+            }
+
+        match event with
+        | Event.Rewind _ ->
+            submit serial (fun () ->
+                task {
+                    do! boardSerial.WaitAsync()
+
+                    try
+                        return! append ()
+                    finally
+                        boardSerial.Release() |> ignore
+                })
+        | Event.Input _
+        | Event.ModelTurn _
+        | Event.ToolResult _
+        | Event.Compaction _ -> submit serial append
+
+    member this.Append(event: Event) =
+        this.Append(event, fun _ _ commit -> commit ())
 
     member _.WriteFileAtomic fileName (bytes: byte[]) =
         submit serial (fun () ->
@@ -967,7 +1065,7 @@ type SessionWriter
                 let path = Path.Combine(files, Storage.safeName fileName)
                 let temp = Path.Combine(files, Path.GetRandomFileName())
 
-                use file = Storage.createPrivateFile temp
+                use file = UnixFileStatus.createPrivateFile temp
 
                 let mutable published = false
 
@@ -987,7 +1085,7 @@ type SessionWriter
                     return path
                 finally
                     if not published then
-                        Storage.deleteTemp temp
+                        UnixFileStatus.deleteTemp temp
             })
 
     member _.WriteMeta meta =
@@ -997,7 +1095,25 @@ type SessionWriter
             if meta.id <> Path.GetFileName dir then
                 invalidArg "meta" "Session ID mismatch."
 
-            Journal.writeMeta dir strict meta)
+            Journal.writeMeta dir strict (Journal.encodeMeta meta))
+
+    member internal _.Drain() =
+        Sync.withLock gate (fun () ->
+            check ()
+            let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            draining <- Some ready
+            closeIfIdle ()
+            ready.Task)
+
+    member internal _.StageDelete(home, children) =
+        Sync.withLock gate (fun () ->
+            if disposed || draining.IsNone || users <> 0 then
+                invalidOp "Deletion requires a drained writer."
+
+            if not (UnixFileStatus.matchesEntry lease.Handle (Path.Combine(dir, "lock"))) then
+                raise (IOException "Session lock changed during deletion.")
+
+            Journal.stageDelete home dir children)
 
     interface IDisposable with
         member _.Dispose() =
@@ -1011,69 +1127,103 @@ type SessionWriter
             (this :> IDisposable).Dispose()
             ValueTask(closed.Task)
 
-    static member Open(home, sessionId, ?strictFsync) =
-        SessionWriter.Open(home, sessionId, keepStreamOpen = true, ?strictFsync = strictFsync)
+    static member private Initialize(dir, lease, role, strict, ?staging) =
+        let source = defaultArg staging dir
+        Config.ensurePrivateDir (Path.Combine(source, "files"))
 
-    static member internal Open(home, sessionId, keepStreamOpen: bool, ?strictFsync) =
+        let stream =
+            Storage.openRegular (Path.Combine(source, "history.jsonl")) FileAccess.ReadWrite
+
+        try
+            let entries, committed, last = Journal.scan stream 0L
+
+            if committed <> stream.Length then
+                stream.SetLength committed
+
+            stream.Position <- committed
+            let history = ResizeArray<Entry>(entries)
+            let mutable seq = last
+
+            for event in History.repair entries do
+                seq <- seq + 1L
+                let entry = { seq = seq; event = event }
+                stream.Write(Journal.line entry)
+                history.Add entry
+
+            stream.Flush strict
+
+            if strict then
+                UnixFileStatus.syncDirectory source
+
+            let path = Journal.rootPath entries
+
+            let path =
+                if seq = last then
+                    path
+                else
+                    Array.append path [| last + 1L .. seq |]
+
+            let retained =
+                if role = SessionRole.Root then
+                    Some stream
+                else
+                    stream.Dispose()
+                    None
+
+            // A fresh stage has no board. The final path may still belong to a different writer.
+            new SessionWriter(dir, lease, retained, history, path, strict, recoverBoard = staging.IsNone)
+        with _ ->
+            stream.Dispose()
+            reraise ()
+
+    static member Create(home, meta: SessionMeta, ?strictFsync) =
+        let bytes = Journal.encodeMeta meta
+        let strict = defaultArg strictFsync false
+
         Storage.protect (fun () ->
-            let dir = Journal.sessionDir home sessionId
+            let dir = Journal.sessionDir home meta.id
             Config.ensurePrivateDir home
             Config.ensurePrivateDir (Path.Combine(home, "sessions"))
-            Config.ensurePrivateDir dir
-
-            let lease =
-                match UnixFileStatus.tryAcquireLock (Path.Combine(dir, "lock")) with
-                | Ok handle -> handle
-                | Error(UnixFileStatus.FileLockError.Busy _) -> raise (IOException "SessionBusy")
-                | Error error -> raise (UnixFileStatus.lockException error)
+            let staging = Journal.createStage dir
 
             try
-                Config.ensurePrivateDir (Path.Combine(dir, "files"))
+                let lease =
+                    UnixFileStatus.openLock (Path.Combine(staging, "lock")) UnixFileStatus.StoreLockMode.Exclusive true
 
-                let stream =
-                    Storage.openRegular (Path.Combine(dir, "history.jsonl")) FileAccess.ReadWrite
+                let writer =
+                    try
+                        Journal.writeMeta staging strict bytes
+                        SessionWriter.Initialize(dir, lease, meta.role, strict, staging = staging)
+                    with _ ->
+                        (lease :> IDisposable).Dispose()
+                        reraise ()
 
                 try
-                    let entries, committed, last = Journal.scan stream 0L
-
-                    if committed <> stream.Length then
-                        stream.SetLength committed
-
-                    stream.Position <- committed
-                    let strict = defaultArg strictFsync false
-                    let history = ResizeArray<Entry>(entries)
-                    let mutable seq = last
-
-                    for event in History.repair entries do
-                        seq <- seq + 1L
-                        let entry = { seq = seq; event = event }
-                        stream.Write(Journal.line entry)
-                        history.Add entry
-
-                    stream.Flush strict
-
-                    if strict then
-                        UnixFileStatus.syncDirectory dir
-
-                    let path = Journal.rootPath entries
-
-                    let path =
-                        if seq = last then
-                            path
-                        else
-                            Array.append path [| last + 1L .. seq |]
-
-                    let retained =
-                        if keepStreamOpen then
-                            Some stream
-                        else
-                            stream.Dispose()
-                            None
-
-                    new SessionWriter(dir, lease, retained, history, path, strict)
+                    Storage.publishDirectory staging dir
+                    writer
                 with _ ->
-                    stream.Dispose()
+                    (writer :> IDisposable).Dispose()
                     reraise ()
             with _ ->
-                UnixFileStatus.releaseLock lease
+                if Directory.Exists staging then
+                    Directory.Delete(staging, true)
+
+                reraise ())
+
+    static member OpenExisting(home, sessionId, ?strictFsync, ?expectedRole) =
+        Storage.protect (fun () ->
+            let dir, lease, meta = Journal.lockExisting home sessionId
+
+            try
+                match expectedRole with
+                | Some role when role <> meta.role ->
+                    match role with
+                    | SessionRole.Root -> raise (InvalidDataException "Expected a root session.")
+                    | SessionRole.Child -> raise (InvalidDataException "Expected a child session.")
+                | Some _
+                | None -> ()
+
+                SessionWriter.Initialize(dir, lease, meta.role, defaultArg strictFsync false), meta
+            with _ ->
+                (lease :> IDisposable).Dispose()
                 reraise ())

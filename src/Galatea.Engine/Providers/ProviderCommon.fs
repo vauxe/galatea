@@ -4,7 +4,6 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Net.Http
-open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
@@ -97,18 +96,9 @@ let createClient (custom: HttpMessageHandler option) =
 let digest (value: string) =
     Encoding.UTF8.GetBytes value |> SHA256.HashData |> Convert.ToHexStringLower
 
-[<DllImport("libc", ExactSpelling = true)>]
-extern uint32 geteuid()
-
 let checkPrivate handle =
-    match UnixFileStatus.statusHandle handle with
-    | Some s when
-        s.owner = geteuid ()
-        && int s.mode &&& 0xf000 = 0x8000
-        && int s.mode &&& 0o7777 = 0o600
-        ->
-        ()
-    | _ -> raise (IOException "Expected an owner-only regular file (0600).")
+    if not (UnixFileStatus.isOwnedFile true handle) then
+        raise (IOException "Expected an owner-only regular file (0600).")
 
 let readCredential home source =
     match source with
@@ -132,7 +122,7 @@ let readCredential home source =
         checkPrivate handle
 
         use stream = new FileStream(handle, FileAccess.Read)
-        UTF8Encoding(false, true).GetString(Storage.readBounded stream 16384)
+        UTF8Encoding(false, true).GetString(UnixFileStatus.readBounded stream 16384)
     | CredentialSource.Environment name ->
         if Config.filterLaunchEnv (Map.ofList [ name, "" ]) |> Map.containsKey name then
             raise (InvalidDataException "Use a dedicated API key variable outside the child environment allowlist.")
@@ -190,7 +180,7 @@ let loadImages filesDir =
         if media.bytes > int64 remaining && media.bytes <= int64 limit then
             raise (ImageWindowExceeded())
 
-        let data = Storage.readBounded file remaining
+        let data = UnixFileStatus.readBounded file remaining
         remaining <- remaining - data.Length
         Convert.ToBase64String data
 

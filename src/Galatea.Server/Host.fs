@@ -23,6 +23,21 @@ open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 
+module Protocol =
+    let version = 2
+
+    let canUpgrade binaryHash (info: HealthInfo) =
+        not info.hasTcpListener
+        && (info.protocolVersion < version
+            || (info.protocolVersion = version && info.binaryHash <> binaryHash))
+
+    let requireCompatible (info: HealthInfo) =
+        if info.protocolVersion <> version then
+            raise (
+                InvalidDataException
+                    $"Incompatible server protocol {info.protocolVersion}. Expected {version}. Please restart with a compatible server."
+            )
+
 module private Http =
     let json (ctx: HttpContext) write value =
         let data = Api.encode write value
@@ -72,6 +87,10 @@ module private Http =
 
     let middleware (secret: byte[]) (ctx: HttpContext) (next: RequestDelegate) : Task =
         task {
+            let sessionRoute () =
+                ctx.Request.Path.StartsWithSegments(PathString "/v1/sessions")
+                && ctx.Request.RouteValues.ContainsKey "id"
+
             try
                 if tcp ctx then
                     let bound =
@@ -107,12 +126,11 @@ module private Http =
             | :? IOException when ctx.RequestAborted.IsCancellationRequested -> ()
             | :? FileNotFoundException
             | :? DirectoryNotFoundException as e -> do! error ctx 404 e.Message
-            // Journal.readMeta carries Storage.openRegular's ENOENT through a string Result.
-            | :? IOException as e when
-                e.Message = "File not found."
-                && ctx.Request.Path.StartsWithSegments(PathString "/v1/sessions")
-                && ctx.Request.RouteValues.ContainsKey "id"
-                ->
+            // Session reads report a concurrent deletion as a conflict. After deletion,
+            // the journal carries ENOENT through a string Result.
+            | :? IOException as e when e.Message = "Session is being deleted." && sessionRoute () ->
+                do! error ctx 409 e.Message
+            | :? IOException as e when e.Message = "File not found." && sessionRoute () ->
                 do! error ctx 404 "Session not found."
             // boundary: never expose internal exception details or write JSON into an open SSE stream.
             | ex ->
@@ -186,7 +204,7 @@ module private Http =
                 ctx
                 Api.writeHealth
                 {
-                    protocolVersion = 1
+                    protocolVersion = Protocol.version
                     binaryHash = hash
                     activeSessions = engine.ActiveSessionCount()
                     draining = engine.IsDraining
@@ -222,7 +240,7 @@ module private Http =
 
         post "sessions" (fun ctx ->
             task {
-                let! request = input ctx ScheduleJson.session
+                let! request = input ctx SessionCreate.read
                 do! respond ctx Api.writeSummary (engine.CreateSession(local ctx request, ctx.RequestAborted))
             })
 
@@ -238,6 +256,10 @@ module private Http =
         get "sessions/{id}/history" (fun ctx ->
             respond ctx Api.writeHistory (engine.GetHistory(id ctx, after ctx, ctx.RequestAborted)))
 
+        get "sessions/{id}/runs/{runId}" (fun ctx ->
+            let runId = string ctx.Request.RouteValues["runId"]
+            respond ctx Api.writeRunState (engine.GetRun(id ctx, runId, ctx.RequestAborted)))
+
         post "sessions/{id}/command" (fun ctx ->
             task {
                 let! command = input ctx (Api.command (id ctx))
@@ -247,7 +269,7 @@ module private Http =
         post "sessions/{id}/media" (fun ctx ->
             task {
                 let! bytes = body ctx Api.mediaLimit
-                do! respond ctx Api.writeMedia (engine.UploadMedia(id ctx, { bytes = bytes }, ctx.RequestAborted))
+                do! respond ctx MediaRef.write (engine.UploadMedia(id ctx, { bytes = bytes }, ctx.RequestAborted))
             })
 
         get "sessions/{id}/media/{fileId}" (fun ctx ->
@@ -288,7 +310,7 @@ module internal ServerSocket =
     extern int private access([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int mode)
 
     let private owned mode (s: UnixFileStatus.FileStatus) =
-        int s.mode = mode && s.owner = PrivateFiles.geteuid ()
+        int s.mode = mode && s.owner = UnixFileStatus.geteuid ()
 
     let private privateDir path =
         UnixFileStatus.pathStatus path |> Option.exists (owned 0o40700)
@@ -303,7 +325,10 @@ module internal ServerSocket =
             direct
         else
             let digest = SHA256.HashData(Encoding.UTF8.GetBytes home)
-            let name = $"galatea-{PrivateFiles.geteuid ()}-{Convert.ToHexString(digest, 0, 6)}"
+
+            let name =
+                $"galatea-{UnixFileStatus.geteuid ()}-{Convert.ToHexString(digest, 0, 6)}"
+
             let under (root: string) = Path.Combine(root, name, "server.sock")
 
             match Environment.GetEnvironmentVariable "XDG_RUNTIME_DIR" with
@@ -368,11 +393,14 @@ module private Listener =
             with
             | Some value -> value
             | None ->
-                match PrivateFiles.read path 4096 true with
+                match UnixFileStatus.readOwned path 4096 true with
                 | Some bytes -> Encoding.UTF8.GetString(bytes).TrimEnd('\n', '\r')
                 | None ->
                     let generated = Convert.ToHexString(RandomNumberGenerator.GetBytes 32)
-                    PrivateFiles.replace path (Encoding.UTF8.GetBytes(generated + "\n"))
+
+                    UnixFileStatus.atomicWrite path true (fun stream ->
+                        stream.Write(Encoding.UTF8.GetBytes(generated + "\n")))
+
                     generated
 
         if
@@ -467,7 +495,7 @@ type Host private (endpoint: IPEndPoint option, lifetime: IHostApplicationLifeti
                 let home = Path.GetFullPath home
                 Config.ensurePrivateDir home
 
-                use _serverLock =
+                use _serverLease =
                     UnixFileStatus.tryAcquireLock (Path.Combine(home, "server.lock"))
                     |> Result.defaultWith (UnixFileStatus.lockException >> raise)
 

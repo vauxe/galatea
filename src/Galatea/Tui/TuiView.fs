@@ -46,8 +46,8 @@ type internal UiAction =
     | Complete
     | Choose of Completion option
     | Scroll of int
-    | Decide of string * ApprovalDecision
-    | DecideBatch of toolName: string option * ApprovalDecision
+    | Decide of ApprovalDecision
+    | DecideBatch of ApprovalDecision
     | Stage of StageAction
 
 module internal TuiView =
@@ -213,7 +213,7 @@ module internal TuiView =
         |> Ui.key "transcript"
         |> Ui.bind (fun b -> b.Wheel <- Some(fun delta _ -> act (UiAction.Scroll delta)))
 
-    let private composer (p: TerminalPalette) (s: TuiState) approval canBatch height act =
+    let private composer (p: TerminalPalette) (s: TuiState) (shortcuts: ApprovalFrame option) height act =
         let edit = UiAction.Edit >> act
         let editor = s.editor
 
@@ -250,24 +250,18 @@ module internal TuiView =
                 bind "Enter" UiAction.Complete
             | None -> ()
 
-            match approval with
+            match shortcuts with
             | None -> ()
-            | Some(key, (request: ApprovalRequest), deciding) ->
+            | Some shown ->
                 let decide text action =
-                    b.Bind(
-                        KeyPress.Of(Key.Character text),
-                        (fun () ->
-                            if not deciding then
-                                act action),
-                        BindingRole.StandaloneText
-                    )
+                    b.Bind(KeyPress.Of(Key.Character text), (fun () -> act action), BindingRole.StandaloneText)
 
-                decide "Y" (UiAction.Decide(key, Approve))
-                decide "N" (UiAction.Decide(key, Deny None))
+                decide "Y" (UiAction.Decide Approve)
+                decide "N" (UiAction.Decide(Deny None))
 
-                if canBatch then
-                    decide "A" (UiAction.DecideBatch(Some request.toolName, Approve))
-                    decide "D" (UiAction.DecideBatch(None, Deny None))
+                if not shown.denyIds.IsEmpty then
+                    decide "A" (UiAction.DecideBatch Approve)
+                    decide "D" (UiAction.DecideBatch(Deny None))
 
         Ui.editor
             {
@@ -324,7 +318,9 @@ module internal TuiView =
                 [
                     Ui.span $" {status} " (Style.foreground color |> Style.withAttributes TextAttributes.Bold)
                     match s.focusedAgent with
-                    | Some agent ->
+                    | Some agentId ->
+                        let agent = TuiState.agentLabel h.activeChildren agentId
+
                         Ui.span
                             (Cli.display $" @{TranscriptPresentation.excerpt 22 agent} ")
                             (Style.foreground p.Accent)
@@ -342,29 +338,57 @@ module internal TuiView =
             ]
         |> Ui.fixedHeight 1
 
-    let private tray (p: TerminalPalette) height (s: TuiState) approval canBatch =
+    let private approvalTray width (s: TuiState) =
+        match TuiState.currentApproval s with
+        | None -> None, None
+        | Some(_, a, deciding) ->
+            let count = s.history.pendingApprovals.Count
+            let depth = if count > 1 then $"(1/{count}) " else ""
+            let agent = $" {depth}{TuiState.approvalAgent s.history.activeChildren a}"
+            let label = $"{agent} · {a.toolName}"
+            let hints = "[y] Approve  [n] Deny"
+
+            if deciding then
+                Some(a, $"{label}   Deciding…"), None
+            elif s.editor.Length <> 0 then
+                Some(a, $"{label}   Clear draft for shortcuts"), None
+            else
+                let frame = TuiState.approvalFrame s a
+
+                let batch =
+                    $"{agent}   {hints}  [a] Approve {frame.approveIds.Length} {a.toolName}  [d] Deny {frame.denyIds.Length}"
+
+                let single = $"{label}   {hints}"
+                let batchWidth = TextWidth.measure (Cli.display batch)
+                let singleWidth = TextWidth.measure (Cli.display single)
+                let hasReason = not (String.IsNullOrEmpty a.reason)
+
+                if frame.denyIds.Length > 1 && batchWidth <= width then
+                    Some(a, batch), Some(frame, batchWidth, hasReason)
+                elif singleWidth <= width then
+                    let shown =
+                        { frame with
+                            approveIds = []
+                            denyIds = []
+                        }
+
+                    Some(a, single), Some(shown, singleWidth, hasReason)
+                else
+                    Some(a, label), None
+
+    let private tray (p: TerminalPalette) height (s: TuiState) approval =
         Ui.vertical
             [
                 match approval with
                 | None -> ()
-                | Some(_, (a: ApprovalRequest), deciding) ->
-                    let count = s.history.pendingApprovals.Count
-                    let depth = if count > 1 then $"(1/{count}) " else ""
+                | Some((a: ApprovalRequest), heading) ->
+                    yield line p.Attention heading |> Ui.key "approval"
 
-                    let heading =
-                        if deciding then
-                            $"{a.agentName} · {a.toolName}   Deciding…"
-                        elif canBatch then
-                            $"{a.agentName}   [y] Approve  [n] Deny  [a] Approve {a.toolName}  [d] Deny all"
-                        else
-                            $"{a.agentName} · {a.toolName}   [y] Approve  [n] Deny"
-
-                    yield line p.Attention $" {depth}{heading}"
-
-                    for value in [ a.action; a.reason ] do
+                    for key, value in [ "approval-action", a.action; "approval-reason", a.reason ] do
                         yield
                             Ui.wrapped (" " + Cli.display value)
                             |> Ui.fixedHeight (if height >= 23 then 2 else 1)
+                            |> Ui.key key
                 match s.completion with
                 | Some popup ->
                     let count = min 4 (max 1 (height / 6))
@@ -395,7 +419,21 @@ module internal TuiView =
                     yield line p.Attention $" {share}  {images}"
             ]
 
-    let frame stage runner caps palette (struct (width, height)) (s: TuiState) act =
+    let visibleApproval root (shown: ApprovalFrame, headingWidth, hasReason) =
+        let visible key width =
+            UiLayout.tryFind (fun node -> node.Element.Key = key) root
+            |> Option.exists (fun node -> node.Clip.Height > 0 && node.Clip.Width >= width)
+
+        if
+            visible "approval" headingWidth
+            && visible "approval-action" 1
+            && (not hasReason || visible "approval-reason" 1)
+        then
+            Some shown
+        else
+            None
+
+    let frame stage runner caps palette (struct (width, height)) (s: TuiState) shortcuts act =
         let layer = backdrop stage runner caps palette width height s act
 
         let p =
@@ -404,14 +442,13 @@ module internal TuiView =
             else
                 palette
 
-        let approval = TuiState.currentApproval s
-        let canBatch = s.editor.Length = 0 && TuiState.undecidedApprovalCount s > 1
+        let approval, shown = approvalTray width s
 
         let dock =
             Ui.vertical
                 [
-                    tray p height s approval canBatch
-                    composer p s approval canBatch (max 1 (height - 5)) act
+                    tray p height s approval
+                    composer p s shortcuts (max 1 (height - 5)) act
                     if height >= 10 then
                         line p.Muted " Enter send   Alt+Enter newline   Tab complete   Ctrl+E edit   /help"
                 ]
@@ -427,7 +464,7 @@ module internal TuiView =
             | Some bg -> Ui.layers [ Ui.backdrop bg; Ui.layer (Ui.frostedScrim p.Scrim 0.42 content) ]
             | None -> TerminalTheme.canvas false p content
 
-        reading,
+        (reading, shown),
         { UiFrame.Plain root with
             Theme = TerminalTheme.theme p
             SelectionStyle = TerminalTheme.selectionStyle p

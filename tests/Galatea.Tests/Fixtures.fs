@@ -122,13 +122,12 @@ type Scenario(initial: Event list, turns: TurnContent list) =
                     log.Add entry
                     Task.FromResult entry
             drainInputs =
-                fun () ->
+                fun _ ->
                     let pending = List.ofSeq inbox
                     inbox.Clear()
                     pending
             budgetStatus = fun () -> BudgetStatus.Ok
             recordSpend = spend.Add
-            emitDelta = ignore
             emitToolEvent = lifecycle.Add
         }
 

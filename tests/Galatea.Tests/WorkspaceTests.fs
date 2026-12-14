@@ -64,7 +64,7 @@ let private paths =
                     Expect.isError (Workspace.openNoFollowUnderRoot root path) path
                     Expect.isError (Workspace.resolveNoFollowUnderRoot root path) path
                     Expect.isError (Workspace.readText root path None None 100) path
-                    Expect.isError (Workspace.searchText root path "secret" 1) path
+                    Expect.isError (Workspace.searchText root path "secret" 1 None) path
                     Expect.isError (edit (EditRequest.Create(path, "created"))) path
                     Expect.isError (edit (EditRequest.Replace(path, [ change "secret" "edited" ]))) path
                     Expect.isError (edit (EditRequest.Delete path)) path
@@ -72,8 +72,8 @@ let private paths =
                 Expect.isError (edit (EditRequest.Create("docs/link/new/inside", "bad"))) "no mkdir through link"
                 Expect.isFalse (Directory.Exists(tmp.Path "outside/new")) "no outside directories"
                 Expect.isError (Workspace.listDir root "docs/link" 10) "cannot enumerate"
-                Expect.isError (Workspace.searchText root "docs/link" "secret" 10) "scope cannot be a link"
-                Expect.equal (Workspace.searchText root "." "secret" 10) (Ok []) "recursive search skips links"
+                Expect.isError (Workspace.searchText root "docs/link" "secret" 10 None) "scope cannot be a link"
+                Expect.equal (Workspace.searchText root "." "secret" 10 None) (Ok []) "recursive search skips links"
 
                 for path in [ "image"; "docs/link/image" ] do
                     Expect.isError (Workspace.readImage root path files 8) path
@@ -156,7 +156,10 @@ let private reads =
 
                 tmp.Write "a/binary" "needle\n\000" |> ignore
                 File.WriteAllBytes(tmp.Path "a/bad", [| 255uy |])
-                let search = Workspace.searchText tmp.Root "a"
+
+                let search pattern limit =
+                    Workspace.searchText tmp.Root "a" pattern limit None
+
                 let hits = search "^nee[a-z]+" 8 |> ok
 
                 Expect.equal
@@ -172,6 +175,31 @@ let private reads =
                 for path in [ "a/binary"; "a/bad" ] do
                     Expect.isError (Workspace.readText tmp.Root path None None 3) path
             }
+            test "search filters the scope, entire subdirectories and individual files before opening" {
+                use tmp = new TempDir()
+                let hidden = tmp.Write "private/sub/data" "needle"
+                let log = tmp.Write "audit" "needle"
+                tmp.Write "public/data" "needle" |> ignore
+                let visited = ResizeArray<string>()
+
+                let allow path =
+                    visited.Add path
+                    path <> tmp.Path "private" && path <> log
+
+                let search path =
+                    Workspace.searchText (tmp.Root + "///") path "needle" 10 (Some allow)
+
+                Expect.equal (search "." |> ok |> List.map _.path) [ "public/data" ] "single visible hit"
+                Expect.equal visited[0] tmp.Root "scope has no trailing separator"
+                Expect.isFalse (visited.Contains hidden) "subtree pruned"
+                Expect.isError (search "private") "scope itself refused"
+
+                let refuseRoot path =
+                    Expect.equal path "/" "root keeps its slash"
+                    false
+
+                Expect.isError (Workspace.searchText "/" "." "needle" 1 (Some refuseRoot)) "root refused"
+            }
             test "search continues past unreadable files and directories and oversized files" {
                 use tmp = new TempDir()
                 let file = tmp.Write "blocked" "inaccessible"
@@ -183,7 +211,7 @@ let private reads =
                 try
                     File.SetUnixFileMode(file, UnixFileMode.None)
                     File.SetUnixFileMode(folder, UnixFileMode.None)
-                    let hits = Workspace.searchText tmp.Root "." "needle" 10 |> ok
+                    let hits = Workspace.searchText tmp.Root "." "needle" 10 None |> ok
                     Expect.equal (hits |> List.map _.path) [ "visible" ] "readable match survives"
                 finally
                     File.SetUnixFileMode(folder, enum<UnixFileMode> 0o700)
@@ -348,6 +376,79 @@ let private edits =
                 |> ignore
 
                 Expect.equal (File.ReadAllText path) "cdab aaa" "adjacent swaps"
+            }
+            testCaseTask "parent flock protects replacement from same-inode writes and mode changes"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let tracker = ModifiedTracker()
+                    let path = tmp.Write "file" "before"
+
+                    for changeMode in [ false; true ] do
+                        File.WriteAllText(path, "before")
+                        File.SetUnixFileMode(path, enum<UnixFileMode> 0o600)
+                        let original = Galatea.UnixFileStatus.entry path
+
+                        let! pending =
+                            task {
+                                use lease =
+                                    new Galatea.UnixFileStatus.LockLease(
+                                        Workspace.openNoFollowUnderRoot tmp.Root "." |> ok
+                                    )
+
+                                Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "hold parent"
+                                let req = EditRequest.Replace("file", [ change "before" "edited" ])
+                                let pending = Task.Run(fun () -> Workspace.edit tmp.Root tracker req)
+
+                                do!
+                                    Galatea.TestSupport.waitUntil
+                                        (TimeSpan.FromSeconds 1.)
+                                        (fun _ -> Task.FromResult(Directory.GetFiles(tmp.Root).Length = 2))
+                                        "replacement staged after snapshot"
+
+                                if changeMode then
+                                    File.SetUnixFileMode(path, enum<UnixFileMode> 0o640)
+                                else
+                                    File.WriteAllText(path, "writer")
+
+                                return pending
+                            }
+
+                        let! outcome = pending.WaitAsync Fixtures.timeout
+                        Expect.equal outcome (Error "File changed during edit.") "conflict"
+                        Expect.equal (Galatea.UnixFileStatus.entry path) original "inode intact"
+
+                        Expect.equal
+                            (File.ReadAllText path)
+                            (if changeMode then "before" else "writer")
+                            "no lost content"
+
+                        Expect.equal (mode path) (if changeMode then 0o640 else 0o600) "no lost mode"
+                        Expect.equal (Directory.GetFiles tmp.Root) [| path |] "no temporary files"
+
+                    Expect.isEmpty (tracker.Snapshot()) "conflicts not recorded"
+                }
+            test "delete times out on the parent lease and never creates a lock file" {
+                use tmp = new TempDir()
+                let path = tmp.Write "file" "keep"
+                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+
+                do
+                    use lease =
+                        new Galatea.UnixFileStatus.LockLease(Workspace.openNoFollowUnderRoot tmp.Root "." |> ok)
+
+                    Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "hold parent"
+
+                    Expect.equal
+                        (edit (EditRequest.Delete "file"))
+                        (Error "Edit conflict: parent directory is busy.")
+                        "bounded wait"
+
+                    Expect.equal (Directory.GetFiles tmp.Root) [| path |] "original only"
+                    Expect.equal (File.ReadAllText path) "keep" "deletion refused"
+                    Expect.isOk (edit (EditRequest.Create("new", "ok"))) "no-clobber create needs no lease"
+
+                Expect.isOk (edit (EditRequest.Delete "file")) "released"
             }
             testCaseTask "concurrent edits through path aliases preserve every disjoint change"
             <| fun () ->

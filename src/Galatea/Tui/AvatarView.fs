@@ -106,13 +106,6 @@ module internal AvatarInteraction =
                 preferred
             )
 
-    let nextPmxDisplay current preferred =
-        match current with
-        | AvatarRenderMode.Cell CellDisplay.Braille -> defaultArg preferred (AvatarDisplay.Cell CellDisplay.Chars)
-        | AvatarRenderMode.Cell display -> AvatarDisplay.Cell display.Next
-        | AvatarRenderMode.Graphics
-        | AvatarRenderMode.Sixel -> AvatarDisplay.Cell CellDisplay.Chars
-
     let update action avatar =
         let camera = avatar.camera
 
@@ -167,9 +160,6 @@ type internal StageAction =
     | Avatar of AvatarAction
     | PanAvatar of int * int * int * int
     | FocusComposer
-    | CyclePmxDisplay
-    | ToggleColor
-    | SetCompanionDisplay of CellDisplay
 
 /// Client-owned presentation. It cannot submit messages or change Runtime state.
 type internal AvatarView
@@ -617,12 +607,7 @@ type internal AvatarView
                 bindings.Bind("Shift+Up", pan 0 -3)
                 bindings.Bind("Shift+Down", pan 0 3)
 
-                TerminalKeys.configureStage
-                    bindings
-                    (fun () -> dispatch (StageAction.CyclePmxDisplay))
-                    (fun () -> dispatch (StageAction.ToggleColor))
-
-                    (Some(fun () -> act AvatarAction.ResetCamera))
+                TerminalKeys.configureStage bindings (Some(fun () -> act AvatarAction.ResetCamera))
 
             bindings.Wheel <- Some(fun delta _ -> act (AvatarAction.Zoom(-float32 delta / 3.f)))
 

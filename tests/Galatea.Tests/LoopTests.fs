@@ -53,6 +53,42 @@ let private driver =
                     Expect.isEmpty s.Requests "no model request"
                     Expect.isEmpty s.Events "no append"
             }
+            testTask "idle admission closes only after checking for a racing input" {
+                let s = Scenario([ input "old"; answer ], [ final "new" ])
+                let modes = ResizeArray<DrainMode>()
+
+                let drain mode =
+                    modes.Add mode
+
+                    if mode = DrainMode.FinishIfEmpty && s.Events.IsEmpty then
+                        [ User, "late", [] ]
+                    else
+                        []
+
+                let! outcome = s.Run({ s.Ports with drainInputs = drain })
+                Expect.equal outcome (Outcome.Finished "new") "new answer"
+                Expect.equal s.Events [ input "late"; model (final "new") ] "racing prompt processed"
+
+                Expect.sequenceEqual
+                    modes
+                    [ DrainMode.Continue; DrainMode.FinishIfEmpty; DrainMode.FinishIfEmpty ]
+                    "idle and final text both check admission"
+            }
+            testTask "a steer at FinalText consumes the remaining step budget in the same loop" {
+                let s = Scenario([ input "start" ], [ doneTurn ])
+
+                let drain mode =
+                    match mode with
+                    | DrainMode.Continue -> []
+                    | DrainMode.FinishIfEmpty ->
+                        Expect.equal s.Events [ answer ] "answer committed before final drain"
+                        [ User, "late", [] ]
+
+                let! outcome = s.Run({ s.Ports with drainInputs = drain }, maxSteps = 1)
+                Expect.equal outcome Outcome.Exhausted "no fresh budget"
+                Expect.equal s.Requests.Length 1 "single inference"
+                Expect.equal s.Events [ answer; input "late" ] "steer committed"
+            }
             testTask "final drain persists a mid-inference steer and concatenates visible text only" {
                 let finalBlocks =
                     TurnContent.FinalText [ ContentBlock.Text "a"; opaque; ContentBlock.Text "b" ]

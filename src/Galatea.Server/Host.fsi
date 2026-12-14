@@ -6,6 +6,11 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Engine
 
+module Protocol =
+    val version: int
+    val canUpgrade: binaryHash: string -> HealthInfo -> bool
+    val requireCompatible: HealthInfo -> unit
+
 module internal ServerSocket =
     val socketPath: home: string -> string
     val verify: path: string -> Galatea.UnixFileStatus.FileStatus

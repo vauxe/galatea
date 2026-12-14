@@ -213,13 +213,15 @@ let tests =
                     test "optional null config values use the same defaults as absent fields" {
                         use tmp = new TempDir()
 
-                        tmp.Write
-                            "config.json"
-                            """{"defaultModel":null,"reviewModel":null,"autonomy":null,"maxSteps":null,
+                        let path =
+                            tmp.Write
+                                "config.json"
+                                """{"defaultModel":null,"reviewModel":null,"autonomy":null,"maxSteps":null,
                                 "budgetTokens":null,"safeCommands":null,
                                 "providers":[{"name":"p","kind":"openai","baseUrl":null,"key_file":null,"auth_file":null}],
                                 "mcpServers":[{"name":"s","transport":"stdio","command":"cmd","read_only":null}]}"""
-                        |> ignore
+
+                        File.SetUnixFileMode(path, enum<UnixFileMode> 0o600)
 
                         let expected =
                             """{"providers":[{"name":"p","kind":"openai"}],
@@ -253,6 +255,16 @@ let tests =
                             Expect.isFalse ((Config.currentLaunchEnv ()).ContainsKey "GALATEA_HOME") "home omitted"
                         finally
                             Environment.SetEnvironmentVariable("GALATEA_HOME", old)
+                    }
+                    test "config accepts user-owned readable files but rejects group and other writes" {
+                        use tmp = new TempDir()
+                        let path = tmp.Write "config.json" "{}"
+                        File.SetUnixFileMode(path, enum<UnixFileMode> 0o644)
+                        Expect.equal (Config.loadConfig tmp.Root) (Ok defaults) "readable"
+
+                        for mode in [ 0o620; 0o602 ] do
+                            File.SetUnixFileMode(path, enum<UnixFileMode> mode)
+                            Expect.isError (Config.loadConfig tmp.Root) "untrusted writer"
                     }
                     test "atomic private save leaves old descriptor intact" {
                         use tmp = new TempDir()

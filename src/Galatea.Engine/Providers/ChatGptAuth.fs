@@ -258,7 +258,7 @@ module ChatGptAuth =
     let private readFile file =
         use input = Storage.openRegular file FileAccess.Read
         checkPrivate input.SafeFileHandle
-        Storage.readBounded input 1048576
+        UnixFileStatus.readBounded input 1048576
 
     let private read opts file =
         match UnixFileStatus.pathStatus file with
@@ -294,9 +294,7 @@ module ChatGptAuth =
         if bytes.Length > 1048576 then
             raise (InvalidDataException "Credential data exceeds 1 MiB.")
 
-        Storage.atomicWrite file (fun s ->
-            s.Write bytes
-            s.Flush true)
+        UnixFileStatus.atomicWrite file true (fun s -> s.Write bytes)
 
         UnixFileStatus.syncDirectory (Path.GetDirectoryName file |> nonNull)
 
@@ -341,7 +339,7 @@ module ChatGptAuth =
 
                 match UnixFileStatus.pathStatus dir with
                 | Some s when
-                    s.owner = geteuid ()
+                    s.owner = UnixFileStatus.geteuid ()
                     && int s.mode &&& 0xf000 = 0x4000
                     && int s.mode &&& 0o7777 = 0o700
                     ->
@@ -354,8 +352,8 @@ module ChatGptAuth =
                 let! held =
                     UnixFileStatus.acquireLockAsync (file + ".lock") (TimeSpan.FromMilliseconds 25.) wait.Token
 
-                use handle = held |> Result.defaultWith (UnixFileStatus.lockException >> raise)
-                checkPrivate handle
+                use lease = held |> Result.defaultWith (UnixFileStatus.lockException >> raise)
+                checkPrivate lease.Handle
                 let marker = file + ".refreshing"
                 let pending = (UnixFileStatus.pathStatus marker).IsSome
 
@@ -553,8 +551,8 @@ module ChatGptAuth =
             let! held =
                 UnixFileStatus.acquireLockAsync (file + ".lock") (TimeSpan.FromMilliseconds 25.) ct
 
-            use handle = held |> Result.defaultWith (UnixFileStatus.lockException >> raise)
-            checkPrivate handle
+            use lease = held |> Result.defaultWith (UnixFileStatus.lockException >> raise)
+            checkPrivate lease.Handle
 
             if (UnixFileStatus.pathStatus file).IsNone then
                 atomic file (Encoding.UTF8.GetBytes("urn:uuid:" + Guid.NewGuid().ToString()))

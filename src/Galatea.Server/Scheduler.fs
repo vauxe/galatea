@@ -3,7 +3,6 @@ namespace Galatea.Server
 open System
 open System.Collections.Generic
 open System.IO
-open System.Runtime.InteropServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -11,124 +10,39 @@ open Galatea
 open Galatea.Engine
 open Galatea.Engine.JsonPrimitives
 
-module internal PrivateFiles =
-    [<DllImport("libc", ExactSpelling = true)>]
-    extern uint32 geteuid()
+[<RequireQualifiedAccess>]
+type ScheduleTrigger =
+    | Once of DateTimeOffset
+    | Cron of string
 
-    let read (path: string) limit privateMode =
-        if path.Contains '\000' then
-            invalidArg "path" "Invalid file name."
+type ScheduleEntry =
+    {
+        id: string
+        trigger: ScheduleTrigger
+        session: SessionCreate
+        prompt: string
+        enabled: bool
+    }
 
-        let cwd = if OperatingSystem.IsMacOS() then -2 else -100
+[<RequireQualifiedAccess>]
+type ScheduleOp =
+    | List
+    | Add of ScheduleEntry
+    | Remove of string
+    | Run of string
 
-        UnixFileStatus.tryOpenAt cwd path path
-        |> Option.map (fun handle ->
-            use file = handle
-
-            match UnixFileStatus.statusHandle file with
-            | Some s when
-                s.owner = geteuid ()
-                && int s.mode &&& 0xf000 = 0x8000
-                && (if privateMode then
-                        int s.mode &&& 0o7777 = 0o600
-                    else
-                        int s.mode &&& 0o022 = 0)
-                ->
-                ()
-            | _ -> raise (UnauthorizedAccessException $"Expected a user-owned regular file at {path}.")
-
-            use stream = new FileStream(file, FileAccess.Read)
-
-            let length = stream.Length
-
-            if length > int64 limit then
-                raise (InvalidDataException $"File exceeds {limit} bytes.")
-
-            let data = Array.zeroCreate<byte>(int length)
-            stream.ReadExactly data
-            data)
-
-    let replace (path: string) (bytes: byte[]) =
-        let tmp =
-            Path.Combine(Path.GetDirectoryName path |> nonNull, Path.GetRandomFileName())
-
-        use stream =
-            new FileStream(
-                tmp,
-                FileStreamOptions(
-                    Mode = FileMode.CreateNew,
-                    Access = FileAccess.Write,
-                    UnixCreateMode = enum<UnixFileMode> 0o600
-                )
-            )
-
-        try
-            stream.Write bytes
-            stream.Flush true
-            File.Move(tmp, path, true)
-        with _ ->
-            File.Delete tmp
-            reraise ()
+[<RequireQualifiedAccess>]
+type ScheduleReply =
+    | Entries of ScheduleEntry list
+    | Started of SessionId
+    | Refused of string
 
 module internal ScheduleJson =
-    let autonomy =
-        function
-        | Autonomy.Ask -> "ask"
-        | Autonomy.Auto -> "auto"
-        | Autonomy.Full -> "full"
-
-    let parseAutonomy =
-        function
-        | "auto" -> Autonomy.Auto
-        | "ask" -> Autonomy.Ask
-        | "full" -> Autonomy.Full
-        | _ -> invalid "Invalid autonomy."
-
-    let writeDirs w (dirs: (string * bool) list) =
-        objects w "addDirs" dirs (fun w (path, ro) ->
-            str w "path" path
-            flag w "readOnly" ro)
-
-    let dirs e =
-        listOrEmpty "addDirs" (fun d -> getString "path" d, getBool "readOnly" d) e
-
-    let writeSession w (s: SessionCreate) =
-        str w "cwd" s.cwd
-        str w "title" s.title
-        optStr w "template" s.template
-        optStr w "model" s.model
-        optStr w "autonomy" (Option.map autonomy s.autonomy)
-        flag w "worktree" s.worktree
-        flag w "readOnly" s.readOnly
-        writeDirs w s.addDirs
-
-        if not s.env.IsEmpty then
-            fields w "env" (fun w -> Config.filterLaunchEnv s.env |> Map.iter (str w))
-
-    let session e =
-        {
-            cwd = getString "cwd" e
-            title = defaultArg (tryGetString "title" e) ""
-            template = tryGetString "template" e
-            model = tryGetString "model" e
-            autonomy = Option.map parseAutonomy (tryGetString "autonomy" e)
-            addDirs = dirs e
-            readOnly = defaultArg (tryGetBool "readOnly" e) false
-            worktree = defaultArg (tryGetBool "worktree" e) false
-            env =
-                match tryGetProperty "env" e with
-                | None -> Map.empty
-                | Some o ->
-                    [ for p in o.EnumerateObject() -> p.Name, asString p.Value ]
-                    |> Map.ofList
-                    |> Config.filterLaunchEnv
-        }
-
     let writeEntry w (s: ScheduleEntry) =
         str w "id" s.id
         flag w "enabled" s.enabled
         str w "prompt" s.prompt
-        fields w "session" (fun w -> writeSession w s.session)
+        fields w "session" (fun w -> SessionCreate.write w s.session)
 
         fields w "trigger" (fun w ->
             match s.trigger with
@@ -142,7 +56,7 @@ module internal ScheduleJson =
             id = getString "id" e
             enabled = getBool "enabled" e
             prompt = getString "prompt" e
-            session = property "session" e |> session
+            session = property "session" e |> SessionCreate.read
             trigger =
                 match tryGetString "cron" t, tryGetProperty "once" t with
                 | Some expr, None -> ScheduleTrigger.Cron expr
@@ -262,7 +176,7 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
         if bytes.Length > limit then
             raise (InvalidDataException "Schedule file exceeds 1 MiB.")
 
-        PrivateFiles.replace file bytes
+        UnixFileStatus.atomicWrite file true (fun stream -> stream.Write bytes)
         entries <- next
 
     let prepare now (e: ScheduleEntry) =
@@ -290,12 +204,12 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
                 if enabled then Some t else None)
 
     do
-        if ttl <= TimeSpan.Zero then
-            invalidArg "defaultTtl" "Expected a positive TTL."
+        if ttl <= TimeSpan.Zero || ttl.TotalMilliseconds >= float UInt32.MaxValue then
+            invalidArg "defaultTtl" $"Expected a positive TTL below {UInt32.MaxValue} milliseconds."
 
         Config.ensurePrivateDir home
 
-        match PrivateFiles.read file limit false with
+        match UnixFileStatus.readOwned file limit false with
         | None -> ()
         | Some bytes ->
             let require r =
@@ -346,87 +260,26 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
                                     "HEAD^{commit}"
                                 ]
                             cwd = Path.GetFullPath s.cwd
-                            env = Config.currentLaunchEnv ()
+                            env = Config.currentLaunchEnv () |> Map.add "LC_ALL" "C"
                             stdin = [||]
                             timeoutMs = 5000
                             maxOutputBytes = 4096
                         }
                         ct
 
-                return
-                    { s with
-                        worktree = Result.exists (fun r -> r.exitCode = 0) head
-                    }
-        }
+                match head with
+                | Ok r when r.exitCode = 0 -> return { s with worktree = true }
+                | Ok r ->
+                    let message = Text.Encoding.UTF8.GetString(r.stderr).Trim()
 
-    // Follow the live queue, retaining individual deadlines across a slow-subscriber reconnect.
-    let monitor id (timeout: TimeSpan) =
-        task {
-            let mutable deadlines = Map.empty<string, int64>
-            let mutable active = true
-
-            let track key =
-                if not (deadlines.ContainsKey key) then
-                    deadlines <- deadlines.Add(key, Environment.TickCount64 + int64 timeout.TotalMilliseconds)
-
-            while active do
-                use events = engine.Subscribe(id, Int64.MaxValue, ct).GetAsyncEnumerator ct
-                let mutable reading = true
-
-                while reading && active do
-                    let next = events.MoveNextAsync().AsTask()
-
-                    // A continuous stream of deltas must not starve expiry.
-                    while not deadlines.IsEmpty
-                          && (not next.IsCompleted || Seq.min deadlines.Values <= Environment.TickCount64) do
-                        let due = Seq.min deadlines.Values
-
-                        try
-                            let! _ =
-                                next.WaitAsync(
-                                    TimeSpan.FromMilliseconds(
-                                        float (Math.Clamp(due - Environment.TickCount64, 0L, 86400000L))
-                                    ),
-                                    ct
-                                )
-
-                            ()
-                        with :? TimeoutException ->
-                            ()
-
-                        for KeyValue(key, deadline) in deadlines do
-                            if deadline <= Environment.TickCount64 then
-                                deadlines <- deadlines.Remove key
-
-                                let! _ =
-                                    engine.SendCommand(
-                                        id,
-                                        SessionCommand.Approve(key, Deny(Some "Unattended approval TTL expired.")),
-                                        ct
-                                    )
-
-                                ()
-
-                    let! more = next
-                    reading <- more
-
-                    if more then
-                        match events.Current with
-                        | ServerEvent.Snapshot h ->
-                            active <- h.status <> SessionStatus.Idle
-                            deadlines <- deadlines |> Map.filter (fun k _ -> h.pendingApprovals.ContainsKey k)
-
-                            for key in h.pendingApprovals.Keys do
-                                track key
-                        | ServerEvent.ApprovalRequired a -> track a.approvalId
-                        | ServerEvent.ApprovalResolved key -> deadlines <- deadlines.Remove key
-                        | ServerEvent.StatusChanged s -> active <- s <> SessionStatus.Idle
-                        | ServerEvent.Completed _ -> active <- false
-                        | ServerEvent.Delta _
-                        | ServerEvent.ToolEvent _
-                        | ServerEvent.BoardPosted _
-                        | ServerEvent.EntryCommitted _
-                        | ServerEvent.Error _ -> ()
+                    if
+                        r.exitCode = 128
+                        && message.StartsWith("fatal: not a git repository (or any ", StringComparison.Ordinal)
+                    then
+                        return s
+                    else
+                        return raise (IOException $"Git probe failed (exit {r.exitCode}): {message}")
+                | Error reason -> return raise (IOException $"Git probe failed: {reason}")
         }
 
     let launch (e: ScheduleEntry) timeout =
@@ -442,16 +295,13 @@ type Scheduler(home: string, engine: SessionEngine, ?defaultTtl: TimeSpan) =
                         let! request = worktree e.session
                         let! s = engine.CreateSession(request, ct)
                         let id = s.meta.id
-                        let! result = engine.SendCommand(id, SessionCommand.UserInput(e.prompt, []), ct)
 
-                        match result with
-                        | CommandReply.Accepted ->
+                        match engine.StartRun(id, e.prompt, Some timeout, true, ct) with
+                        | Ok(_, completion) ->
                             reply.SetResult(ScheduleReply.Started id)
-                            do! monitor id timeout
-                        | CommandReply.Refused msg -> reply.SetResult(ScheduleReply.Refused msg)
-                        | CommandReply.BoardPosted _
-                        | CommandReply.Forked _
-                        | CommandReply.Answer _ -> invalidOp "Unexpected input reply."
+                            let! _ = completion
+                            ()
+                        | Error msg -> reply.SetResult(ScheduleReply.Refused msg)
                     with
                     | :? OperationCanceledException when ct.IsCancellationRequested -> reply.TrySetCanceled ct |> ignore
                     // boundary: isolate unattended jobs and report launch errors to manual callers.

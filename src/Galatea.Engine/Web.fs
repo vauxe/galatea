@@ -27,6 +27,7 @@ type WebFetchResult =
 
 module Web =
     open System.IO
+    open Galatea
     open System.Net.Http
     open System.Net.Sockets
 
@@ -170,7 +171,7 @@ module Web =
                         | Some dir when truncated ->
                             let id = $"web-{Guid.NewGuid():N}.txt"
                             Directory.CreateDirectory dir |> ignore
-                            Storage.atomicWrite (Path.Combine(dir, id)) (fun file -> body.WriteTo file)
+                            UnixFileStatus.atomicWrite (Path.Combine(dir, id)) false (fun file -> body.WriteTo file)
                             Some id
                         | _ -> None
 

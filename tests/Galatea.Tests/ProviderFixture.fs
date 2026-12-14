@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Net
 open Expecto
+open Galatea
 open Galatea.Engine
 open Galatea.Engine.JsonPrimitives
 open Galatea.Tests.EngineFixture
@@ -38,7 +39,7 @@ let credentials path issuer client subject expires =
             number w "expires_at" expires
             strings w "scopes" [ "chatgpt.tokens.use.direct" ])
 
-    Storage.atomicWrite path (fun stream -> stream.Write data)
+    UnixFileStatus.atomicWrite path false (fun stream -> stream.Write data)
 
 let getPath (ctx: HttpListenerContext) = (nonNull ctx.Request.Url).PathAndQuery
 

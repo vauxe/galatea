@@ -18,6 +18,9 @@ let private batching =
     testList
         "unit.tools"
         [
+            test "child tool visibility and fork redaction share the root-only names" {
+                Expect.equal Galatea.Engine.Agents.rootOnly (Set.ofList [ "memory"; "ask_user" ]) "private tool names"
+            }
             test "parallel runs preserve both sides of a serial barrier" {
                 let requests = [ read "a"; read "b"; edit "c"; read "d"; read "e" ]
 

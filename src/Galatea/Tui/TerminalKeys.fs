@@ -136,8 +136,6 @@ module ClientKeys =
     let pressesFor id = actionsById[id].presses
     let keysFor id = actionsById[id].keys
 
-    let avatarDisplayHint = "m display"
-    let stageColorHint = "c color"
     let companionNextHint = "Tab next"
 
     let composerPresses =
@@ -183,24 +181,13 @@ module TerminalKeys =
     let bindOptionV (bindings: Bindings) action =
         bindings.Bind(KeyPress.Of(Key.Character "√"), action, BindingRole.StandaloneText)
 
-    let configureStage (bindings: Bindings) display color reset =
-        let actions =
-            [
-                yield "m", display
-                yield "c", color
-                for action in Option.toList reset do
-                    yield "r", action
-            ]
-
-        for letter, action in actions do
-            bindStageKey bindings letter action
+    let configureStage (bindings: Bindings) reset =
+        reset |> Option.iter (bindStageKey bindings "r")
 
         bindings.Text <-
             Some(fun text ->
-                actions
-                |> List.tryFind (fun (letter, _) ->
-                    System.String.Equals(letter, text, System.StringComparison.OrdinalIgnoreCase))
-                |> Option.iter (fun (_, action) -> action ())
+                if System.String.Equals("r", text, System.StringComparison.OrdinalIgnoreCase) then
+                    reset |> Option.iter (fun action -> action ())
 
                 text <> "√")
 

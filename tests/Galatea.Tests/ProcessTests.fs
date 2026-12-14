@@ -58,9 +58,6 @@ extern int private waitpid(int pid, int& status, int options)
 [<DllImport("libc")>]
 extern int private dup(int fd)
 
-[<DllImport("libc")>]
-extern uint32 private geteuid()
-
 let private gone pid =
     kill (pid, 0) < 0 && Marshal.GetLastPInvokeError() = 3
 
@@ -85,6 +82,49 @@ let tests =
     testList
         "integration.process"
         [
+            test "detached spawn rejects NUL in every native string" {
+                for exe, args, vars, cwd in
+                    [
+                        "/bin/sh\000extra", [], [], "/"
+                        "/bin/sh", [ "arg\000extra" ], [], "/"
+                        "/bin/sh", [], [ "NA\000ME=value" ], "/"
+                        "/bin/sh", [], [ "NAME=value\000extra" ], "/"
+                        "/bin/sh", [], [], "/\000extra"
+                    ] do
+                    Expect.throwsT<ArgumentException>
+                        (fun () ->
+                            let pid = Process.spawnDetached exe ("-c" :: ":" :: args) vars cwd
+                            Process.waitDetached pid true |> ignore)
+                        "reject before spawning"
+            }
+
+            testCaseTask "process notifications recover after a callback throws"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    let mutable attempts = 0
+
+                    let changed _ =
+                        if Interlocked.Increment(&attempts) = 1 then
+                            invalidOp "first publication failed"
+
+                    use table = new ProcessTable(onChanged = changed)
+
+                    let req =
+                        { request dir "read line" with
+                            background = true
+                        }
+
+                    do!
+                        throwsTask<InvalidOperationException>
+                            (fun () -> task { let! _ = table.Exec(req, ct) in return () })
+                            "first failure propagates"
+
+                    let! next = table.Exec(req, ct)
+                    Expect.isOk next "next process starts"
+                    Expect.equal (Volatile.Read &attempts) 2 "next launch reaches the callback"
+                }
+
             testCaseTask "default table admits more than 64 active shells and retains only 256 exits"
             <| fun () ->
                 task {
@@ -296,7 +336,16 @@ let tests =
                     use dir = new TempDir()
                     let fake = dir.Write "sh" "#!/bin/sh\necho hijacked"
                     // The other-execute bit alone does not grant execute access to the owner.
-                    File.SetUnixFileMode(fake, enum (if geteuid () = 0u then 0o600 else 0o601))
+                    File.SetUnixFileMode(
+                        fake,
+                        enum (
+                            if Galatea.UnixFileStatus.geteuid () = 0u then
+                                0o600
+                            else
+                                0o601
+                        )
+                    )
+
                     let defaults = "/usr/bin:/bin"
                     let mixed = dir.Root + ":" + defaults
 

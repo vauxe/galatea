@@ -17,6 +17,19 @@ open Galatea.Engine
 open Galatea.Server
 open Galatea.Server.ServerSocket
 
+[<NoEquality; NoComparison>]
+type ServerClient =
+    {
+        engine: EngineClient
+        manageSchedules: ScheduleOp -> CancellationToken -> Task<ScheduleReply>
+        connection: IDisposable
+    }
+
+    member this.Dispose() = this.connection.Dispose()
+
+    interface IDisposable with
+        member this.Dispose() = this.Dispose()
+
 let private handler () =
     new SocketsHttpHandler(
         AllowAutoRedirect = false,
@@ -106,7 +119,7 @@ let private ensure (response: HttpResponseMessage) (ct: CancellationToken) =
             raise (HttpRequestException(message, null, Nullable response.StatusCode))
     }
 
-let private send (http: HttpClient) meth path content read (ct: CancellationToken) =
+let private sendRequest (http: HttpClient) meth path content read (ct: CancellationToken) =
     task {
         use message = request meth path content
         use! response = http.SendAsync(message, ct)
@@ -115,8 +128,8 @@ let private send (http: HttpClient) meth path content read (ct: CancellationToke
         return read bytes
     }
 
-let private get http path read ct =
-    send http HttpMethod.Get path None (Api.decode read) ct
+let private health http ct =
+    sendRequest http HttpMethod.Get "health" None (Api.decode Api.health) ct
 
 let private segment (id: string) =
     if
@@ -135,7 +148,7 @@ let private session id = "sessions/" + segment id
 let private cursor id route (after: int64) =
     $"{session id}/{route}?afterSeq={after}"
 
-let private subscribe (http: HttpClient) id after (ct: CancellationToken) =
+let private subscribe (http: HttpClient) checkProtocol id after (ct: CancellationToken) =
     { new IAsyncEnumerable<ServerEvent> with
         member _.GetAsyncEnumerator token =
             let linked = CancellationTokenSource.CreateLinkedTokenSource(ct, token)
@@ -145,6 +158,7 @@ let private subscribe (http: HttpClient) id after (ct: CancellationToken) =
 
             let openStream () =
                 task {
+                    do! checkProtocol ct
                     use message = request HttpMethod.Get (cursor id "events" after) None
                     message.Headers.Accept.Add(MediaTypeWithQualityHeaderValue "text/event-stream")
                     let! response = http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct)
@@ -207,53 +221,82 @@ let private subscribe (http: HttpClient) id after (ct: CancellationToken) =
             }
     }
 
-let private client (http: HttpClient) local : EngineClient =
+let private client (http: HttpClient) local : ServerClient =
+    let mutable compatible = false
+
+    let checkProtocol refresh (ct: CancellationToken) =
+        task {
+            if refresh || not (Volatile.Read &compatible) then
+                Volatile.Write(&compatible, false)
+                use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
+                deadline.CancelAfter(TimeSpan.FromSeconds 30.)
+                let! info = health http deadline.Token
+                Protocol.requireCompatible info
+                Volatile.Write(&compatible, true)
+        }
+
+    let send meth path content read ct =
+        task {
+            do! checkProtocol false ct
+            return! sendRequest http meth path content read ct
+        }
+
+    let get path read =
+        send HttpMethod.Get path None (Api.decode read)
+
     let outgoing (s: SessionCreate) =
         if local then s else { s with env = Map.empty }
 
     let post path content read ct =
-        send http HttpMethod.Post path content (Api.decode read) ct
+        send HttpMethod.Post path content (Api.decode read) ct
 
     let schedules op ct =
         let path id = "schedules/" + segment id
 
         match op with
-        | ScheduleOp.List -> get http "schedules" Api.schedules ct
+        | ScheduleOp.List -> get "schedules" Api.schedules ct
         | ScheduleOp.Add e ->
             let entry = { e with session = outgoing e.session }
             post "schedules" (json ScheduleJson.writeEntry entry) Api.schedules ct
-        | ScheduleOp.Remove id -> send http HttpMethod.Delete (path id) None (Api.decode Api.schedules) ct
+        | ScheduleOp.Remove id -> send HttpMethod.Delete (path id) None (Api.decode Api.schedules) ct
         | ScheduleOp.Run id -> post (path id + "/run") None Api.schedules ct
 
+    let engine =
+        {
+            listModels = get "models" Api.models
+            listSessions = get "sessions" Api.sessions
+            createSession = fun s ct -> post "sessions" (json SessionCreate.write (outgoing s)) Api.summary ct
+            deleteSession = fun id ct -> send HttpMethod.Delete (session id) None ignore ct
+            sendCommand = fun id cmd ct -> post (session id + "/command") (json Api.writeCommand cmd) Api.reply ct
+            getBoard = fun id after ct -> get (cursor id "board" after) Api.board ct
+            getHistory = fun id after ct -> get (cursor id "history" after) Api.history ct
+            getRun = fun id runId ct -> get (session id + "/runs/" + segment runId) Api.runState ct
+            uploadMedia =
+                fun id upload ct ->
+                    let content = new ByteArrayContent(upload.bytes)
+                    content.Headers.ContentType <- MediaTypeHeaderValue "application/octet-stream"
+                    post (session id + "/media") (Some content) MediaRef.read ct
+            getMedia =
+                fun id fileId ct ->
+                    let stream (bytes: byte[]) =
+                        if bytes.Length > Api.mediaLimit then
+                            raise (InvalidDataException "Media too large.")
+
+                        new MemoryStream(bytes, false) :> Stream
+
+                    send HttpMethod.Get (session id + "/media/" + segment fileId) None stream ct
+            subscribe = subscribe http (checkProtocol true)
+        }
+
     {
-        listModels = get http "models" Api.models
-        listSessions = get http "sessions" Api.sessions
-        createSession = fun s ct -> post "sessions" (json ScheduleJson.writeSession (outgoing s)) Api.summary ct
-        deleteSession = fun id ct -> send http HttpMethod.Delete (session id) None ignore ct
-        sendCommand = fun id cmd ct -> post (session id + "/command") (json Api.writeCommand cmd) Api.reply ct
-        getBoard = fun id after ct -> get http (cursor id "board" after) Api.board ct
-        getHistory = fun id after ct -> get http (cursor id "history" after) Api.history ct
-        uploadMedia =
-            fun id upload ct ->
-                let content = new ByteArrayContent(upload.bytes)
-                content.Headers.ContentType <- MediaTypeHeaderValue "application/octet-stream"
-                post (session id + "/media") (Some content) Api.media ct
-        getMedia =
-            fun id fileId ct ->
-                let stream (bytes: byte[]) =
-                    if bytes.Length > Api.mediaLimit then
-                        raise (InvalidDataException "Media too large.")
-
-                    new MemoryStream(bytes, false) :> Stream
-
-                send http HttpMethod.Get (session id + "/media/" + segment fileId) None stream ct
-        subscribe = subscribe http
+        engine = engine
+        connection = http
         manageSchedules = schedules
     }
 
-let connectUnix (home: string) : EngineClient = client (unix home) true
+let connectUnix (home: string) : ServerClient = client (unix home) true
 
-let connectRemote (baseUrl: Uri) (bearerToken: string) : EngineClient =
+let connectRemote (baseUrl: Uri) (bearerToken: string) : ServerClient =
     if
         not baseUrl.IsAbsoluteUri
         || baseUrl.UserInfo <> ""
@@ -285,7 +328,7 @@ let connectRemote (baseUrl: Uri) (bearerToken: string) : EngineClient =
 let getHealth (home: string) (ct: CancellationToken) : Task<HealthInfo> =
     task {
         use http = unix home
-        return! get http "health" Api.health ct
+        return! health http ct
     }
 
 let private shutdown (home: string) ifIdle expectedHash (ct: CancellationToken) =
@@ -296,12 +339,9 @@ let private shutdown (home: string) ifIdle expectedHash (ct: CancellationToken) 
         let path = socketPath home
         let original = verify path
         use http = openUnix home (Some original)
-        let! health = get http "health" Api.health token
+        let! info = health http token
 
-        if
-            expectedHash
-            |> Option.exists (fun hash -> health.hasTcpListener || health.binaryHash = hash)
-        then
+        if expectedHash |> Option.exists (fun hash -> not (Protocol.canUpgrade hash info)) then
             return false
         else
             let route = if ifIdle then "shutdown?ifIdle=true" else "shutdown"
@@ -313,18 +353,24 @@ let private shutdown (home: string) ifIdle expectedHash (ct: CancellationToken) 
             else
                 do! ensure response token
 
-                while UnixFileStatus.pathStatus path
-                      |> Option.exists (UnixFileStatus.sameEntry original) do
-                    do! Task.Delay(10, token)
+                let lockPath = Path.Combine(home, "server.lock")
+                let mutable stopped = None
 
-                let! acquired =
-                    UnixFileStatus.acquireLockAsync
-                        (Path.Combine(home, "server.lock"))
-                        (TimeSpan.FromMilliseconds 10.)
-                        token
+                // A competing upgrade may already own the lock for the new socket.
+                while stopped.IsNone do
+                    match UnixFileStatus.pathStatus path with
+                    | Some current when UnixFileStatus.sameEntry original current -> do! Task.Delay(10, token)
+                    | Some _ when expectedHash.IsSome -> stopped <- Some false
+                    | Some _
+                    | None ->
+                        match UnixFileStatus.tryAcquireLock lockPath with
+                        | Ok lease ->
+                            use _probe = lease
+                            stopped <- Some true
+                        | Error(UnixFileStatus.FileLockError.Busy _) -> do! Task.Delay(10, token)
+                        | Error error -> raise (UnixFileStatus.lockException error)
 
-                use _probe = acquired |> Result.defaultWith (UnixFileStatus.lockException >> raise)
-                return true
+                return stopped.Value
     }
 
 let stop (home: string) (ifIdle: bool) (ct: CancellationToken) : Task<unit> =

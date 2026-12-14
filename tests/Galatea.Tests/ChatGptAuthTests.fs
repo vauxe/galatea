@@ -9,6 +9,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea
 open Galatea.Engine
 open Galatea.Engine.JsonPrimitives
 open Galatea.Tests.EngineFixture
@@ -201,7 +202,7 @@ let private fieldsOf (s: string) =
 
 let private truncated path =
     Config.ensurePrivateDir (Path.GetDirectoryName(path: string) |> nonNull)
-    Storage.atomicWrite path (fun stream -> stream.Write "{\"client_id\":"B)
+    UnixFileStatus.atomicWrite path false (fun stream -> stream.Write "{\"client_id\":"B)
 
 let private wrongIssuer path =
     credentials path "https://other.test" "untrusted" "other" 1700001000L
@@ -316,7 +317,7 @@ let private invalidRegistration =
 
             for prepare in [ truncated; wrongIssuer ] do
                 prepare file
-                Storage.atomicWrite (file + ".refreshing") ignore
+                UnixFileStatus.atomicWrite (file + ".refreshing") false ignore
                 let! result = ChatGptAuth.logout opts ct
                 Expect.equal result (Ok false) "revocation unconfirmed"
                 Expect.isFalse (File.Exists file || File.Exists(file + ".refreshing")) "cleared"
@@ -427,7 +428,7 @@ let private storage =
             let! special = ChatGptAuth.status opts ct
             Expect.isError special "setgid directory"
             File.SetUnixFileMode(dir.Path "other", enum<UnixFileMode> 0o700)
-            Storage.atomicWrite (other + ".refreshing") ignore
+            UnixFileStatus.atomicWrite (other + ".refreshing") false ignore
             let! crashed = (ok second).authorize ct
 
             match crashed with

@@ -1,8 +1,11 @@
 namespace Galatea.Engine
 
 open System
+open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
+
+type SessionId = string
 
 type BoardEntry =
     {
@@ -10,14 +13,16 @@ type BoardEntry =
         ts: DateTimeOffset
         rootSeq: int64
         author: string
+        authorId: SessionId option
         mentions: string list
+        mentionIds: SessionId list
         text: string
     }
 
 module BoardEntry =
     val mentionSuffix: BoardEntry -> string
-    val write: System.Text.Json.Utf8JsonWriter -> BoardEntry -> unit
-    val read: System.Text.Json.JsonElement -> BoardEntry
+    val write: Utf8JsonWriter -> BoardEntry -> unit
+    val read: JsonElement -> BoardEntry
 
 [<RequireQualifiedAccess>]
 type SessionRole =
@@ -34,9 +39,9 @@ type WorktreeInfo =
 
 type SessionMeta =
     {
-        id: string
+        id: SessionId
         role: SessionRole
-        parentId: string option
+        parentId: SessionId option
         childName: string option
         template: string option
         readOnly: bool
@@ -54,6 +59,28 @@ module internal Spill =
     val inlineLimit: int
     val pointer: id: string -> string
 
+module MediaRef =
+    val write: Utf8JsonWriter -> MediaRef -> unit
+    val read: JsonElement -> MediaRef
+
+module ToolCall =
+    val write: Utf8JsonWriter -> ToolCall -> unit
+    val read: JsonElement -> ToolCall
+
+module ToolResult =
+    val write: Utf8JsonWriter -> ToolResult -> unit
+    val read: JsonElement -> ToolResult
+
+module Entry =
+    val write: Utf8JsonWriter -> Entry -> unit
+    val read: JsonElement -> Entry
+
+module SessionMeta =
+    val write: Utf8JsonWriter -> SessionMeta -> unit
+    val read: JsonElement -> SessionMeta
+    val writeDirs: Utf8JsonWriter -> (string * bool) list -> unit
+    val readDirs: JsonElement -> (string * bool) list
+
 module Journal =
     val internal writeBoard: IO.FileStream -> ReadOnlyMemory<byte> -> ValueTask
     val internal maxBoardPosts: int
@@ -62,7 +89,11 @@ module Journal =
     val readEntries: sessionDir: string -> Result<Entry list, string>
     val readAfterSeq: sessionDir: string -> afterSeq: int64 -> Result<Entry list, string>
     val readMeta: sessionDir: string -> Result<SessionMeta, string>
+    val internal readRoot: home: string -> id: SessionId -> Result<string * SessionMeta, string>
+    val internal lockExisting: home: string -> id: string -> string * Galatea.UnixFileStatus.LockLease * SessionMeta
+    val internal scanSessions: home: string -> rootsOnly: bool -> Result<SessionMeta list, string>
     val listSessions: home: string -> rootsOnly: bool -> Result<SessionMeta list, string>
+    val internal latestNoteOnPath: path: Entry list -> string option
     val latestNote: entries: Entry list -> string option
 
     val internal forkWith:
@@ -75,12 +106,17 @@ module Journal =
 type SessionWriter =
     interface IDisposable
     interface IAsyncDisposable
-    static member Open: home: string * sessionId: string * ?strictFsync: bool -> Result<SessionWriter, string>
+    static member Create: home: string * meta: SessionMeta * ?strictFsync: bool -> Result<SessionWriter, string>
 
-    static member internal Open:
-        home: string * sessionId: string * keepStreamOpen: bool * ?strictFsync: bool -> Result<SessionWriter, string>
+    static member OpenExisting:
+        home: string * sessionId: string * ?strictFsync: bool * ?expectedRole: SessionRole ->
+            Result<SessionWriter * SessionMeta, string>
 
+    member internal Drain: unit -> Task
+    member internal StageDelete: home: string * children: SessionMeta list -> string
     member SessionDir: string
+    member internal HasPendingWrites: bool
+    member internal IsFaulted: bool
     member LastSeq: int64
     member internal InitialRootSeq: int64
     member Entries: unit -> Entry list
@@ -91,19 +127,15 @@ type SessionWriter =
         author: string *
         mentions: string list *
         text: string *
-        publish: ((unit -> BoardEntry) -> 'a) ->
-            Task<'a>
-
-    member internal AppendBoardRewindAsync:
-        write: (IO.FileStream -> ReadOnlyMemory<byte> -> ValueTask) *
-        toRootSeq: int64 *
-        publish: ((unit -> string option) -> 'a) ->
+        publish: ((unit -> BoardEntry) -> 'a) *
+        ?authorId: SessionId *
+        ?mentionIds: SessionId list ->
             Task<'a>
 
     member internal LastBoardSeq: int64
     member ReadBoard: unit -> BoardEntry list
     member AppendBoardPost: rootSeq: int64 * author: string * mentions: string list * text: string -> BoardEntry
-    member AppendBoardRewind: toRootSeq: int64 -> unit
+    member internal Append: event: Event * publish: (Entry -> int64 -> (unit -> unit) -> unit) -> Task<Entry>
     member Append: event: Event -> Task<Entry>
     member WriteFileAtomic: fileName: string -> bytes: byte[] -> Task<string>
     member WriteMeta: meta: SessionMeta -> unit

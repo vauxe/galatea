@@ -12,7 +12,7 @@
     <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
-    <Compile Include="../Galatea.Engine/JsonPrimitives.fs" Link="JsonPrimitives.fs" />
+    <Compile Include="../Shared/JsonPrimitives.fs" Link="JsonPrimitives.fs" />
     <Compile Include="Scheduler.fsi" />
     <Compile Include="Scheduler.fs" />
     <Compile Include="Api.fs" />

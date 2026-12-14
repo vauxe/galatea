@@ -10,21 +10,14 @@ open Galatea.Cli
 open Galatea.Engine
 open Galatea.ResultWorkflow
 
-let private uid () = HostFilePath.geteuid ()
-
 let private owned path mode =
     UnixFileStatus.pathStatus path
-    |> Option.exists (fun s -> s.owner = uid () && int s.mode = mode)
+    |> Option.exists (fun s -> s.owner = UnixFileStatus.geteuid () && int s.mode = mode)
 
 let private credential (file: FileStream) =
     use stream = file
 
-    if
-        not (
-            UnixFileStatus.statusHandle stream.SafeFileHandle
-            |> Option.exists (fun s -> s.owner = uid () && int s.mode = 0o100600)
-        )
-    then
+    if not (UnixFileStatus.isOwnedFile true stream.SafeFileHandle) then
         raise (IOException "Expected a user-owned 0600 credential file.")
 
     (BoundedIO.readOpenFile 16384 "Credential" stream |> Utf8.decode).Trim()
@@ -341,18 +334,22 @@ let private pruneStages home =
     let mutable count = 0
 
     if Directory.Exists root && HostPaths.resolveRealPath root = Ok root then
-        for dir in Directory.EnumerateDirectories(root, ".staging-*") do
-            if owned dir 0o40700 then
-                let path = Path.Combine(dir, "lock")
-                let stale = Directory.GetLastWriteTimeUtc dir < DateTime.UtcNow.AddHours(-1.)
-
-                if File.Exists path || stale then
-                    match UnixFileStatus.tryAcquireLock path with
-                    | Ok lock ->
-                        use _lease = lock
-                        Directory.Delete(dir, true)
-                        count <- count + 1
-                    | Error _ -> ()
+        for pattern, deleting in [ ".staging-*", false; ".deleting-*", true ] do
+            for dir in Directory.EnumerateDirectories(root, pattern) do
+                if owned dir 0o40700 then
+                    let path = Path.Combine(dir, "lock")
+                    // A fresh stage may still be creating its lock. A deletion starts under lease.
+                    if
+                        deleting
+                        || File.Exists path
+                        || Directory.GetLastWriteTimeUtc dir < DateTime.UtcNow.AddHours(-1.)
+                    then
+                        match UnixFileStatus.tryAcquireLock path with
+                        | Ok lease ->
+                            use _lease = lease
+                            Directory.Delete(dir, true)
+                            count <- count + 1
+                        | Error _ -> ()
 
     count
 
@@ -379,16 +376,12 @@ let pruneBefore cutoff home all ct =
                         sessions
                         |> List.filter (fun m -> m.cwd = path || m.worktree |> Option.exists (fun t -> t.path = path))
 
-                    let removeIfClean () =
+                    let prune owner =
                         task {
-                            let! clean = git path [ "status"; "--porcelain"; "--ignored" ] ct
+                            let! removed = Agents.pruneWorktree home path owner env ct
 
-                            if clean = Some "" then
-                                // Never force a checkout removal or delete its recovery branch.
-                                let! removed = git path [ "worktree"; "remove"; "--"; path ] ct
-
-                                if removed.IsSome then
-                                    count <- count + 1
+                            if removed = Ok true then
+                                count <- count + 1
                         }
 
                     match owners with
@@ -402,7 +395,7 @@ let pruneBefore cutoff home all ct =
                                 b.StartsWith("galatea/", StringComparison.Ordinal)
                                 && b.EndsWith("-" + id[..7], StringComparison.Ordinal))
                         then
-                            do! removeIfClean ()
+                            do! prune None
                     | [ m ] when all ->
                         match m.worktree with
                         | Some tree when tree.path = path ->
@@ -410,10 +403,7 @@ let pruneBefore cutoff home all ct =
                             | Error _ -> ()
                             | Ok lease ->
                                 use _lease = lease
-                                let! clean = Agents.isWorktreeClean tree env ct
-
-                                if clean then
-                                    do! removeIfClean ()
+                                do! prune (Some tree)
                         | _ -> ()
                     | _ -> ()
 

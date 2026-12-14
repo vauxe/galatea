@@ -4,31 +4,14 @@ open System
 open System.IO
 open System.Net.Http
 open System.Net.Sockets
-open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Cli
+open Galatea.Engine
 open Galatea.Server
 
 module private Spawn =
-    [<DllImport("galatea_spawn")>]
-    extern int galatea_spawn(
-        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string exe,
-        nativeint[] argv,
-        nativeint[] envp,
-        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string cwd,
-        int mode,
-        int pdeathsig,
-        [<Out>] int[] fds
-    )
-
-    [<DllImport("galatea_spawn")>]
-    extern int galatea_waitpid(int pid, int block, int& code)
-
-    [<DllImport("libc", ExactSpelling = true)>]
-    extern int private kill(int pid, int signal)
-
     let private strip (name: string) =
         name.StartsWith("LD_", StringComparison.Ordinal)
         || name.StartsWith("DYLD_", StringComparison.Ordinal)
@@ -51,22 +34,12 @@ module private Spawn =
            | "PROMPT_COMMAND" -> true
            | _ -> false
 
-    let vector (strings: string list) run =
-        let pointers = Array.zeroCreate<nativeint>(strings.Length + 1)
-
-        try
-            List.iteri (fun i value -> pointers[i] <- Marshal.StringToCoTaskMemUTF8 value) strings
-            run pointers
-        finally
-            Array.iter Marshal.FreeCoTaskMem pointers
-
     let launch (home: string) (options: Listener) =
         let exe = nonNull Environment.ProcessPath
         // The shim calls setsid. Redirect all three streams before exec so the
         // daemon neither keeps the caller's pipes open nor writes to a closed pipe.
         let args =
             [
-                "/bin/sh"
                 "-c"
                 "exec \"$@\" </dev/null >/dev/null 2>&1"
                 "galatea"
@@ -94,51 +67,30 @@ module private Spawn =
                         yield name + "=" + unbox<string> entry.Value
             ]
 
-        let pipes = Array.zeroCreate 3
-
-        let pid =
-            vector args (fun argv ->
-                vector vars (fun env ->
-                    galatea_spawn ("/bin/sh", argv, env, Environment.CurrentDirectory, 0, 0, pipes)))
-
-        if pid < 0 then
-            raise (ComponentModel.Win32Exception(-pid))
-
-        for fd in pipes do
-            if fd >= 0 then
-                use _pipe = new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint fd, true)
-                ()
-
-        pid
-
-    let exited pid =
-        let mutable code = 0
-        galatea_waitpid (pid, 0, &code) <> 0
-
-    let reap pid =
-        let mutable code = 0
-        galatea_waitpid (pid, 1, &code) |> ignore
+        Process.spawnDetached "/bin/sh" args vars Environment.CurrentDirectory
 
     let terminate pid =
         task {
-            if not (exited pid) then
-                kill (pid, 15) |> ignore
+            if not (Process.waitDetached pid false) then
+                Process.killDetached pid 15
                 let mutable waiting = true
                 let mutable attempts = 50
 
                 while waiting && attempts > 0 do
                     do! Task.Delay 20
-                    waiting <- not (exited pid)
+                    waiting <- not (Process.waitDetached pid false)
                     attempts <- attempts - 1
 
                 if waiting then
-                    kill (pid, 9) |> ignore
-                    reap pid
+                    Process.killDetached pid 9
+                    Process.waitDetached pid true |> ignore
         }
 
     // A long-lived interactive client remains the parent until it exits.
     let detach pid =
-        let thread = Thread(ThreadStart(fun () -> reap pid), IsBackground = true)
+        let thread =
+            Thread(ThreadStart(fun () -> Process.waitDetached pid true |> ignore), IsBackground = true)
+
         thread.Start()
 
 let binaryHash =
@@ -197,7 +149,7 @@ let health home ct =
 let private serverLocked home =
     match UnixFileStatus.tryAcquireLock (Path.Combine(home, "server.lock")) with
     | Ok lease ->
-        lease.Dispose()
+        use _probe = lease
         false
     | Error(UnixFileStatus.FileLockError.Busy _) -> true
     | Error _ -> false
@@ -215,10 +167,16 @@ let start home options (ct: CancellationToken) =
             while not ready do
                 do! Task.Delay(40, deadline.Token)
                 let! current = health home deadline.Token
-                ready <- current |> Option.exists (fun info -> not info.draining)
+
+                match current with
+                | Some info when not info.draining ->
+                    Protocol.requireCompatible info
+                    ready <- true
+                | Some _
+                | None -> ()
 
                 if not ready then
-                    if not reaped && Spawn.exited pid then
+                    if not reaped && Process.waitDetached pid false then
                         // Another auto-start may own the lock but not yet be listening.
                         reaped <- true
                         deadline.CancelAfter(TimeSpan.FromSeconds 3.)
@@ -239,25 +197,42 @@ let start home options (ct: CancellationToken) =
     }
 
 let ensure home startIfMissing ct =
-    task {
-        let! current = health home ct
-        let defaults = { endpoint = None; tokenFile = None }
+    let launch () =
+        task {
+            do! start home { endpoint = None; tokenFile = None } ct
+            return true
+        }
 
-        match current with
-        | None ->
-            if startIfMissing then
-                do! start home defaults ct
+    let rec probe retries =
+        task {
+            let! current = health home ct
 
-            return startIfMissing
-        | Some info ->
-            if info.draining then
-                raise (IOException "Server is shutting down.")
-
-            if not info.hasTcpListener && info.binaryHash <> binaryHash.Value then
-                let! stopped = Client.tryIdleUpgradeRestart home binaryHash.Value ct
+            match current with
+            | None when startIfMissing -> return! launch ()
+            | None -> return false
+            | Some info when retries > 0 && (info.draining || Protocol.canUpgrade binaryHash.Value info) ->
+                let! stopped =
+                    task {
+                        try
+                            if info.draining then
+                                return false
+                            else
+                                return! Client.tryIdleUpgradeRestart home binaryHash.Value ct
+                        with
+                        | :? IOException -> return false
+                        | :? HttpRequestException as ex when not ex.StatusCode.HasValue -> return false
+                    }
 
                 if stopped then
-                    do! start home defaults ct
+                    return! launch ()
+                else
+                    // Another client may have replaced the daemon since our health probe.
+                    do! Task.Delay(40, ct)
+                    return! probe (retries - 1)
+            | Some info when info.draining -> return raise (IOException "Server is shutting down.")
+            | Some info ->
+                Protocol.requireCompatible info
+                return true
+        }
 
-            return true
-    }
+    probe 3

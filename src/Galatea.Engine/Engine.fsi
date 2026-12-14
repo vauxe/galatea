@@ -7,8 +7,24 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-type SessionId = string
 type ModelInfo = ModelConfig
+type RunId = string
+
+module RunId =
+    val isValid: RunId -> bool
+
+type RunResult =
+    {
+        runId: RunId
+        outcome: Outcome
+        spentTokens: int64
+    }
+
+[<RequireQualifiedAccess>]
+type RunState =
+    | Running
+    | Completed of RunResult
+    | Unknown
 
 type ApprovalDecision =
     | Approve
@@ -17,6 +33,7 @@ type ApprovalDecision =
 type ApprovalRequest =
     {
         approvalId: string
+        runId: RunId
         sessionId: SessionId
         callId: string
         agentName: string
@@ -57,9 +74,15 @@ type SessionCreate =
         worktree: bool
     }
 
+module SessionCreate =
+    val write: System.Text.Json.Utf8JsonWriter -> SessionCreate -> unit
+    val read: System.Text.Json.JsonElement -> SessionCreate
+
 type HistorySnapshot =
     {
+        meta: SessionMeta
         status: SessionStatus
+        activeRunId: RunId option
         pendingApprovals: Map<string, ApprovalRequest>
         activeChildren: ActiveChildSummary list
         activeProcs: ProcessSummary list
@@ -95,17 +118,19 @@ type SessionCommand =
     | BoardPost of mentions: string list * text: string
     | Approve of approvalId: string * decision: ApprovalDecision
     | Cancel
+    | CancelRun of runId: RunId
     | Compact of focus: string option
     | Rewind of toSeq: int64
     | Fork of cutSeq: int64
     | Rename of title: string
-    | UpdateSettings of Setting
+    | UpdateSettings of Setting list
     | KillProc of procId: string
     | Btw of question: string
 
 [<RequireQualifiedAccess>]
 type CommandReply =
     | Accepted
+    | Started of runId: RunId
     | Refused of string
     | Forked of SessionSummary
     | Answer of string
@@ -114,43 +139,19 @@ type CommandReply =
 type MediaUpload = { bytes: byte[] }
 
 [<RequireQualifiedAccess>]
-type ScheduleTrigger =
-    | Once of DateTimeOffset
-    | Cron of string
-
-type ScheduleEntry =
-    {
-        id: string
-        trigger: ScheduleTrigger
-        session: SessionCreate
-        prompt: string
-        enabled: bool
-    }
-
-[<RequireQualifiedAccess>]
-type ScheduleOp =
-    | List
-    | Add of ScheduleEntry
-    | Remove of string
-    | Run of string
-
-[<RequireQualifiedAccess>]
-type ScheduleReply =
-    | Entries of ScheduleEntry list
-    | Started of SessionId
-    | Refused of string
-
-[<RequireQualifiedAccess>]
 type ServerEvent =
     | Snapshot of HistorySnapshot
-    | Delta of agentName: string * text: string
-    | ToolEvent of agentName: string * Galatea.Core.ToolEvent
+    | MetadataChanged of SessionMeta
+    | ChildrenChanged of ActiveChildSummary list
+    | ProcsChanged of ProcessSummary list
+    | Delta of runId: RunId * agentId: SessionId * agentName: string * text: string
+    | ToolEvent of runId: RunId * agentId: SessionId * agentName: string * Galatea.Core.ToolEvent
     | EntryCommitted of Entry
     | BoardPosted of BoardEntry
     | ApprovalRequired of ApprovalRequest
     | ApprovalResolved of approvalId: string
     | StatusChanged of SessionStatus
-    | Completed of Outcome
+    | Completed of RunResult
     | Error of string
 
 [<NoEquality; NoComparison>]
@@ -162,11 +163,11 @@ type EngineClient =
         deleteSession: SessionId -> CancellationToken -> Task<unit>
         getBoard: SessionId -> int64 -> CancellationToken -> Task<BoardEntry list>
         getHistory: SessionId -> int64 -> CancellationToken -> Task<HistorySnapshot>
+        getRun: SessionId -> RunId -> CancellationToken -> Task<RunState>
         sendCommand: SessionId -> SessionCommand -> CancellationToken -> Task<CommandReply>
         uploadMedia: SessionId -> MediaUpload -> CancellationToken -> Task<MediaRef>
         getMedia: SessionId -> string -> CancellationToken -> Task<Stream>
         subscribe: SessionId -> int64 -> CancellationToken -> IAsyncEnumerable<ServerEvent>
-        manageSchedules: ScheduleOp -> CancellationToken -> Task<ScheduleReply>
     }
 
 [<Sealed; NoEquality; NoComparison>]
@@ -185,7 +186,10 @@ type SessionEngine =
         home: string *
         config: AppConfig *
         fetch: (WebFetchRequest -> CancellationToken -> Task<Result<WebFetchResult, string>>) *
-        ?writeBoard: (FileStream -> ReadOnlyMemory<byte> -> ValueTask) ->
+        ?writeBoard: (FileStream -> ReadOnlyMemory<byte> -> ValueTask) *
+        ?tickCount: (unit -> int64) *
+        ?createProcesses: ((ProcessSummary list -> unit) -> ProcessTable) *
+        ?idleTtl: TimeSpan ->
             SessionEngine
 
     new: home: string * config: AppConfig -> SessionEngine
@@ -195,13 +199,21 @@ type SessionEngine =
     member DeleteSession: SessionId * CancellationToken -> Task<unit>
     member GetBoard: SessionId * afterSeq: int64 * CancellationToken -> Task<BoardEntry list>
     member GetHistory: SessionId * afterSeq: int64 * CancellationToken -> Task<HistorySnapshot>
+    member GetRun: SessionId * RunId * CancellationToken -> Task<RunState>
     member SendCommand: SessionId * SessionCommand * CancellationToken -> Task<CommandReply>
     member UploadMedia: SessionId * MediaUpload * CancellationToken -> Task<MediaRef>
     member GetMedia: SessionId * fileId: string * CancellationToken -> Task<Stream>
     member Subscribe: SessionId * afterSeq: int64 * CancellationToken -> IAsyncEnumerable<ServerEvent>
     member internal LocalEvents: SessionId * int64 * CancellationToken -> IAsyncEnumerable<ServerEvent>
-    /// Only an admitted turn publishes Completed. Refusals have no event stream of their own.
-    member TryStartHeadless: HeadlessRequest * CancellationToken -> Result<Task<Outcome>, string>
+
+    member StartRun:
+        sessionId: SessionId *
+        prompt: string *
+        approvalTtl: TimeSpan option *
+        cleanupProcessesOnExit: bool *
+        ct: CancellationToken ->
+            Result<RunId * Task<RunResult>, string>
+
     member RunHeadless: HeadlessRequest * CancellationToken -> Task<Outcome>
     member SpentTokens: int64
     member ActiveSessionCount: unit -> int

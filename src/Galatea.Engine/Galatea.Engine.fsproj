@@ -12,7 +12,7 @@
     <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
-    <Compile Include="JsonPrimitives.fs" />
+    <Compile Include="../Shared/JsonPrimitives.fs" Link="JsonPrimitives.fs" />
     <Compile Include="Config.fs" />
     <Compile Include="Journal.fsi" />
     <Compile Include="Journal.fs" />
@@ -36,12 +36,12 @@
     <Compile Include="Providers/Gemini.fs" />
     <Compile Include="Providers/Providers.fsi" />
     <Compile Include="Providers/Providers.fs" />
-    <Compile Include="SafetyReview.fsi" />
-    <Compile Include="SafetyReview.fs" />
     <Compile Include="Mcp.fsi" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Agents.fsi" />
     <Compile Include="Agents.fs" />
+    <Compile Include="SafetyReview.fsi" />
+    <Compile Include="SafetyReview.fs" />
     <Compile Include="Tools.fs" />
     <Compile Include="Engine.fsi" />
     <Compile Include="Engine.fs" />

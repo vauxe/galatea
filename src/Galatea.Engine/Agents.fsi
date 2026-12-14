@@ -34,15 +34,31 @@ type internal ChildCommand =
     | Steer of string
     | Board of string
 
+type internal ChildIndex =
+    System.Collections.Concurrent.ConcurrentDictionary<struct (SessionId * string), SessionId * WorktreeInfo option>
+
+[<NoEquality; NoComparison>]
+type internal ChildIndexCache =
+    {
+        get: unit -> ChildIndex
+        tryCached: unit -> ChildIndex option
+    }
+
 module Agents =
+    val internal childIndex: home: string -> rootId: SessionId -> ChildIndexCache
     val maxDepth: int
+    val internal memoryTool: string
+    val internal askUserTool: string
+    val internal rootOnly: Set<string>
     val internal valid: name: string -> bool
-    val gitDirtyFiles: cwd: string -> hostEnv: Map<string, string> -> CancellationToken -> Task<string list>
+
+    val gitDirtyFiles:
+        cwd: string -> hostEnv: Map<string, string> -> CancellationToken -> Task<Result<string list, string>>
 
     val internal cachedGitDirtyFiles:
         ModifiedTracker ->
         Map<string, string> ->
-            (CancellationToken -> string -> CancellationToken -> Task<string list>)
+            (CancellationToken -> string -> CancellationToken -> Task<Result<string list, string>>)
 
     val createWorktree:
         home: string ->
@@ -53,8 +69,14 @@ module Agents =
         CancellationToken ->
             Task<Result<WorktreeInfo, string>>
 
-    val isWorktreeClean: WorktreeInfo -> Map<string, string> -> CancellationToken -> Task<bool>
-    val removeWorktree: WorktreeInfo -> Map<string, string> -> CancellationToken -> Task<Result<unit, string>>
+    /// The caller establishes orphan eligibility or holds the owning session lease.
+    val pruneWorktree:
+        home: string ->
+        path: string ->
+        owner: WorktreeInfo option ->
+        Map<string, string> ->
+        CancellationToken ->
+            Task<Result<bool, string>>
 
     val internal resume: string -> SessionMeta -> Map<string, string> -> CancellationToken -> Task<Result<unit, string>>
 
@@ -64,6 +86,11 @@ module Agents =
     val internal directory: cwd: string -> path: string -> Result<string, string>
 
 [<Sealed; NoEquality; NoComparison>]
+type internal ChildControl =
+    member Drain: DrainMode -> string list
+    member CloseAndDrain: unit -> string list
+
+[<Sealed; NoEquality; NoComparison>]
 type AgentTree =
     new:
         home: string *
@@ -71,7 +98,7 @@ type AgentTree =
         parent: SessionMeta *
         depth: int *
         catalog: CatalogEntry list *
-        run: (SessionMeta -> (unit -> string list) -> CancellationToken -> Task<Outcome>) *
+        run: (SessionMeta -> (DrainMode -> string list) -> CancellationToken -> Task<Outcome>) *
         ct: CancellationToken ->
             AgentTree
 
@@ -81,12 +108,15 @@ type AgentTree =
         parent: SessionMeta *
         depth: int *
         catalog: CatalogEntry list *
-        run: (SessionMeta -> (unit -> string list) -> CancellationToken -> Task<Outcome>) *
+        run: (SessionMeta -> ChildControl -> CancellationToken -> Task<Outcome>) *
         register: (SessionMeta -> (ChildCommand -> bool) -> unit) *
         unregister: (string -> unit) *
-        ct: CancellationToken ->
+        ct: CancellationToken *
+        ?index: ChildIndexCache ->
             AgentTree
 
+    member internal PrepareSpawn: SpawnRequest -> Result<SpawnRequest, string>
+    member internal SpawnPrepared: requestedCwd: string * effective: SpawnRequest -> Task<Result<SessionMeta, string>>
     member Spawn: SpawnRequest -> Task<Result<SessionMeta, string>>
     member Send: name: string * message: string -> Task<Result<unit, string>>
 
@@ -94,7 +124,7 @@ type AgentTree =
         names: string list option * mode: WaitMode * timeoutMs: int option * ct: CancellationToken ->
             Task<(string * Outcome) list>
 
-    member Kill: name: string * cleanupWorktree: bool -> Task<Result<unit, string>>
+    member Kill: name: string -> Task<Result<unit, string>>
     member Active: unit -> (string * string) list
     member StopAsync: unit -> Task<unit>
     member internal StopAndDisposeControlsAsync: unit -> Task<unit>

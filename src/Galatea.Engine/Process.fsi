@@ -77,6 +77,11 @@ module internal Spawn =
                 bool
 
 module Process =
+    /// The daemon owner supplies the filtered environment and reaps the returned PID.
+    val spawnDetached: exe: string -> args: string list -> env: string list -> cwd: string -> int
+    val waitDetached: pid: int -> block: bool -> bool
+    val killDetached: pid: int -> signal: int -> unit
+
     val internal outputEncoding: System.Text.Encoding
     val internal utf8PrefixLength: bytes: byte[] -> count: int -> int
 
@@ -94,7 +99,7 @@ module Process =
 [<Sealed; NoEquality; NoComparison>]
 type ProcessTable =
     /// Limits active processes only when supplied. Retains the latest 256 exits for late waits.
-    new: ?maxConcurrent: int * ?maxLogBytes: int -> ProcessTable
+    new: ?maxConcurrent: int * ?maxLogBytes: int * ?onChanged: (ProcessSummary list -> unit) -> ProcessTable
     member Exec: req: ExecRequest * ct: CancellationToken -> Task<Result<ProcessReply, string>>
 
     member Send:

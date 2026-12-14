@@ -132,6 +132,11 @@ type BudgetStatus =
     | SoftWarning of string
     | Exhausted
 
+[<RequireQualifiedAccess>]
+type DrainMode =
+    | Continue
+    | FinishIfEmpty
+
 [<NoEquality; NoComparison>]
 type Ports =
     {
@@ -139,10 +144,9 @@ type Ports =
         summarize: Context -> ToolSpec list -> CancellationToken -> Task<Result<string * Usage option, InferError>>
         estimate: Context -> ToolSpec list -> int64
         append: Event -> Task<Entry>
-        drainInputs: unit -> (InputSource * string * MediaRef list) list
+        drainInputs: DrainMode -> (InputSource * string * MediaRef list) list
         budgetStatus: unit -> BudgetStatus
         recordSpend: Usage -> unit
-        emitDelta: string -> unit // high-frequency, droppable UI channel
         emitToolEvent: ToolEvent -> unit // non-droppable lifecycle channel
     }
 

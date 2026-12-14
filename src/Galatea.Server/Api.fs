@@ -10,7 +10,6 @@ open System.Threading
 open Galatea.Core
 open Galatea.Engine
 open Galatea.Engine.JsonPrimitives
-open Galatea.Server.ScheduleJson
 
 type HealthInfo =
     {
@@ -90,76 +89,12 @@ module internal Api =
 
     let writeSummary w (s: SessionSummary) =
         writeStatus w s.status
-        let m = s.meta
+        nested w "meta" SessionMeta.write s.meta
 
-        fields w "meta" (fun w ->
-            str w "id" m.id
-
-            str
-                w
-                "role"
-                (match m.role with
-                 | SessionRole.Root -> "root"
-                 | SessionRole.Child -> "child")
-
-            optStr w "parentId" m.parentId
-            optStr w "childName" m.childName
-            optStr w "template" m.template
-            str w "title" m.title
-            str w "cwd" m.cwd
-            str w "model" m.model
-            flag w "readOnly" m.readOnly
-            str w "autonomy" (autonomy m.autonomy)
-            writeDirs w m.addDirs
-            w.WriteString("createdAt", m.createdAt)
-            w.WriteString("updatedAt", m.updatedAt)
-
-            m.worktree
-            |> Option.iter (fun t ->
-                fields w "worktree" (fun w ->
-                    str w "path" t.path
-                    str w "branch" t.branch
-                    str w "baseRepo" t.baseRepo
-                    str w "baseCommit" t.baseCommit)))
-
-    let summary e =
-        let m = property "meta" e
-        let text k = getString k m
-        let opt k = tryGetString k m
-
-        let tree t =
-            {
-                path = getString "path" t
-                branch = getString "branch" t
-                baseRepo = getString "baseRepo" t
-                baseCommit = getString "baseCommit" t
-            }
-
-        let role =
-            match text "role" with
-            | "root" -> SessionRole.Root
-            | "child" -> SessionRole.Child
-            | _ -> invalid "Invalid session role."
-
+    let summary e : SessionSummary =
         {
             status = status e
-            meta =
-                {
-                    id = text "id"
-                    role = role
-                    parentId = opt "parentId"
-                    childName = opt "childName"
-                    template = opt "template"
-                    title = text "title"
-                    cwd = text "cwd"
-                    model = text "model"
-                    readOnly = getBool "readOnly" m
-                    autonomy = parseAutonomy (text "autonomy")
-                    addDirs = dirs m
-                    createdAt = (property "createdAt" m).GetDateTimeOffset()
-                    updatedAt = (property "updatedAt" m).GetDateTimeOffset()
-                    worktree = Option.map tree (tryGetProperty "worktree" m)
-                }
+            meta = SessionMeta.read (property "meta" e)
         }
 
     let writeSessions w sessions =
@@ -167,176 +102,16 @@ module internal Api =
 
     let sessions e = getList "sessions" summary e
 
-    let writeMedia w (m: MediaRef) =
-        str w "fileId" m.fileId
-        str w "mimeType" m.mimeType
-        number w "bytes" m.bytes
+    let private validRunId (id: string) =
+        if not (RunId.isValid id) then
+            invalid "Invalid run ID."
 
-    let media e =
-        {
-            fileId = getString "fileId" e
-            mimeType = getString "mimeType" e
-            bytes = getInt64 "bytes" e
-        }
+        id
 
-    let private writeCall w (c: ToolCall) =
-        str w "id" c.id
-        str w "name" c.name
-        str w "args" c.args
-
-    let private call e =
-        {
-            id = getString "id" e
-            name = getString "name" e
-            args = getString "args" e
-        }
-
-    let private writeResult w (r: ToolResult) =
-        str w "callId" r.callId
-        str w "content" r.output.content
-        objects w "images" r.output.images writeMedia
-        flag w "isError" r.output.isError
-        optStr w "spillId" r.output.spillId
-
-    let private result e =
-        {
-            callId = getString "callId" e
-            output =
-                {
-                    content = getString "content" e
-                    images = getList "images" media e
-                    isError = getBool "isError" e
-                    spillId = tryGetString "spillId" e
-                }
-        }
-
-    let private writeContent w =
-        function
-        | ContentBlock.Text t -> str w "text" t
-        | ContentBlock.Opaque(s, p) ->
-            str w "opaque" p
-            str w "provider" s.provider
-            str w "model" s.model
-            str w "accountDigest" s.accountDigest
-            optStr w "prefixDigest" s.prefixDigest
-
-    let private content e =
-        match tryGetString "text" e with
-        | Some t -> ContentBlock.Text t
-        | None ->
-            ContentBlock.Opaque(
-                {
-                    provider = getString "provider" e
-                    model = getString "model" e
-                    accountDigest = getString "accountDigest" e
-                    prefixDigest = tryGetString "prefixDigest" e
-                },
-                getString "opaque" e
-            )
-
-    let private writeRecord w (r: Entry) =
-        let usage =
-            Option.iter (fun (u: Usage) ->
-                fields w "usage" (fun w ->
-                    number w "input" u.input
-                    number w "cachedInput" u.cachedInput
-                    number w "output" u.output))
-
-        number w "seq" r.seq
-        let event = str w "event"
-
-        match r.event with
-        | Event.Input(source, t, images) ->
-            event "input"
-
-            str
-                w
-                "source"
-                (match source with
-                 | User -> "user"
-                 | Notice -> "notice")
-
-            str w "text" t
-            objects w "images" images writeMedia
-        | Event.ToolResult r ->
-            event "toolResult"
-            writeResult w r
-        | Event.Rewind n ->
-            event "rewind"
-            number w "toSeq" n
-        | Event.Compaction(n, text, u) ->
-            event "compaction"
-            number w "uptoSeq" n
-            str w "summary" text
-            usage u
-        | Event.ModelTurn(turn, u) ->
-            event "modelTurn"
-            usage u
-
-            match turn with
-            | TurnContent.FinalText bs -> objects w "finalText" bs writeContent
-            | TurnContent.Truncated bs -> objects w "truncated" bs writeContent
-            | TurnContent.Refused reason -> str w "refused" reason
-            | TurnContent.ToolCalls bs ->
-                objects w "toolCalls" bs (fun w ->
-                    function
-                    | TurnBlock.Call c -> writeCall w c
-                    | TurnBlock.Content b -> writeContent w b)
-
-    let private record e =
-        let text k = getString k e
-
-        let usage =
-            tryGetProperty "usage" e
-            |> Option.map (fun u ->
-                {
-                    input = getInt64 "input" u
-                    cachedInput = getInt64 "cachedInput" u
-                    output = getInt64 "output" u
-                })
-
-        let block b =
-            if (tryGetProperty "id" b).IsSome then
-                TurnBlock.Call(call b)
-            else
-                TurnBlock.Content(content b)
-
-        let event =
-            match text "event" with
-            | "input" ->
-                let source =
-                    match text "source" with
-                    | "user" -> User
-                    | "notice" -> Notice
-                    | _ -> invalid "Invalid source."
-
-                Event.Input(source, text "text", getList "images" media e)
-            | "toolResult" -> Event.ToolResult(result e)
-            | "compaction" -> Event.Compaction(getInt64 "uptoSeq" e, text "summary", usage)
-            | "rewind" -> Event.Rewind(getInt64 "toSeq" e)
-            | "modelTurn" ->
-                let turn =
-                    match
-                        tryGetProperty "toolCalls" e,
-                        tryGetProperty "finalText" e,
-                        tryGetProperty "truncated" e,
-                        tryGetString "refused" e
-                    with
-                    | Some bs, None, None, None -> TurnContent.ToolCalls(items block bs)
-                    | None, Some bs, None, None -> TurnContent.FinalText(items content bs)
-                    | None, None, Some bs, None -> TurnContent.Truncated(items content bs)
-                    | None, None, None, Some t -> TurnContent.Refused t
-                    | _ -> invalid "Invalid turn."
-
-                Event.ModelTurn(turn, usage)
-            | _ -> invalid "Unknown history event."
-
-        {
-            seq = getInt64 "seq" e
-            event = event
-        }
+    let private runId e = getString "runId" e |> validRunId
 
     let private writeApproval w (a: ApprovalRequest) =
+        str w "runId" a.runId
         str w "approvalId" a.approvalId
         str w "sessionId" a.sessionId
         str w "agentName" a.agentName
@@ -349,6 +124,7 @@ module internal Api =
         let t name = getString name e
 
         {
+            runId = runId e
             approvalId = t "approvalId"
             sessionId = t "sessionId"
             agentName = t "agentName"
@@ -358,44 +134,52 @@ module internal Api =
             reason = t "reason"
         }
 
-    let writeHistory w (h: HistorySnapshot) =
-        writeStatus w h.status
-        number w "snapshotSeq" h.snapshotSeq
-        optStr w "latestNote" h.latestNote
-        fields w "pendingApprovals" (fun w -> h.pendingApprovals |> Map.iter (fun k -> nested w k writeApproval))
-
-        objects w "activeChildren" h.activeChildren (fun w c ->
+    let private writeChildren w (children: ActiveChildSummary list) =
+        objects w "activeChildren" children (fun w c ->
             str w "name" c.name
             str w "sessionId" c.sessionId
             str w "parentId" c.parentId)
 
-        objects w "activeProcs" h.activeProcs (fun w p ->
+    let private writeProcs w (procs: ProcessSummary list) =
+        objects w "activeProcs" procs (fun w p ->
             str w "procId" p.procId
             str w "launchCommand" p.launchCommand
             p.notifyAt |> Option.iter (fun t -> w.WriteString("notifyAt", t)))
 
-        objects w "entries" h.entries writeRecord
+    let private child c =
+        {
+            name = getString "name" c
+            sessionId = getString "sessionId" c
+            parentId = getString "parentId" c
+        }
+
+    let private proc p =
+        {
+            procId = getString "procId" p
+            launchCommand = getString "launchCommand" p
+            notifyAt = tryGetProperty "notifyAt" p |> Option.map _.GetDateTimeOffset()
+        }
+
+    let writeHistory w (h: HistorySnapshot) =
+        nested w "meta" SessionMeta.write h.meta
+        writeStatus w h.status
+        optStr w "activeRunId" h.activeRunId
+        number w "snapshotSeq" h.snapshotSeq
+        optStr w "latestNote" h.latestNote
+        fields w "pendingApprovals" (fun w -> h.pendingApprovals |> Map.iter (fun k -> nested w k writeApproval))
+
+        writeChildren w h.activeChildren
+        writeProcs w h.activeProcs
+        objects w "entries" h.entries Entry.write
 
     let history e =
-        let child c =
-            {
-                name = getString "name" c
-                sessionId = getString "sessionId" c
-                parentId = getString "parentId" c
-            }
-
-        let proc p =
-            {
-                procId = getString "procId" p
-                launchCommand = getString "launchCommand" p
-                notifyAt = tryGetProperty "notifyAt" p |> Option.map _.GetDateTimeOffset()
-            }
-
         {
+            meta = SessionMeta.read (property "meta" e)
             status = status e
+            activeRunId = tryGetString "activeRunId" e |> Option.map validRunId
             snapshotSeq = getInt64 "snapshotSeq" e
             latestNote = tryGetString "latestNote" e
-            entries = getList "entries" record e
+            entries = getList "entries" Entry.read e
             activeChildren = getList "activeChildren" child e
             activeProcs = getList "activeProcs" proc e
             pendingApprovals =
@@ -418,11 +202,11 @@ module internal Api =
         match command with
         | SessionCommand.UserInput(t, ms) ->
             value "user" "text" t
-            objects w "media" ms writeMedia
+            objects w "media" ms MediaRef.write
         | SessionCommand.NoticeInput text -> value "notice" "text" text
         | SessionCommand.Print req ->
             value "print" "text" req.prompt
-            objects w "media" req.media writeMedia
+            objects w "media" req.media MediaRef.write
             optStr w "jsonSchema" req.jsonSchema
 
             req.maxTime
@@ -443,6 +227,7 @@ module internal Api =
                 str w "decision" "deny"
                 optStr w "reason" reason
         | SessionCommand.Cancel -> tag w "cancel"
+        | SessionCommand.CancelRun id -> value "cancel_run" "runId" id
         | SessionCommand.Compact focus ->
             tag w "compact"
             optStr w "focus" focus
@@ -455,29 +240,32 @@ module internal Api =
         | SessionCommand.Rename t -> value "rename" "title" t
         | SessionCommand.KillProc id -> value "kill_proc" "procId" id
         | SessionCommand.Btw q -> value "btw" "question" q
-        | SessionCommand.UpdateSettings setting ->
-            let settingName = value "update_settings" "setting"
+        | SessionCommand.UpdateSettings settings ->
+            tag w "update_settings"
 
-            match setting with
-            | Setting.Plan enabled ->
-                settingName "plan"
-                flag w "enabled" enabled
-            | Setting.Model m ->
-                settingName "model"
-                str w "model" m
-            | Setting.Autonomy a ->
-                settingName "autonomy"
-                str w "autonomy" (autonomy a)
-            | Setting.AddDir(path, ro) ->
-                settingName "addDir"
-                str w "path" path
-                flag w "readOnly" ro
+            objects w "settings" settings (fun w setting ->
+                let settingName = str w "setting"
+
+                match setting with
+                | Setting.Plan enabled ->
+                    settingName "plan"
+                    flag w "enabled" enabled
+                | Setting.Model m ->
+                    settingName "model"
+                    str w "model" m
+                | Setting.Autonomy a ->
+                    settingName "autonomy"
+                    str w "autonomy" (Config.autonomyName a)
+                | Setting.AddDir(path, ro) ->
+                    settingName "addDir"
+                    str w "path" path
+                    flag w "readOnly" ro)
 
     let command sessionId e =
         let t k = getString k e
 
         match kind e with
-        | "user" -> SessionCommand.UserInput(t "text", listOrEmpty "media" media e)
+        | "user" -> SessionCommand.UserInput(t "text", listOrEmpty "media" MediaRef.read e)
         | "notice" -> SessionCommand.NoticeInput(t "text")
         | "print" ->
             let limit = tryGetInt64 "maxTokens" e
@@ -495,7 +283,7 @@ module internal Api =
                 {
                     sessionId = sessionId
                     prompt = t "text"
-                    media = listOrEmpty "media" media e
+                    media = listOrEmpty "media" MediaRef.read e
                     jsonSchema = tryGetString "jsonSchema" e
                     maxTime = tryGetInt64 "maxTimeMs" e |> Option.map duration
                     maxTokens = limit
@@ -512,6 +300,7 @@ module internal Api =
 
             SessionCommand.Approve(t "approvalId", d)
         | "cancel" -> SessionCommand.Cancel
+        | "cancel_run" -> SessionCommand.CancelRun(runId e)
         | "compact" -> SessionCommand.Compact(tryGetString "focus" e)
         | "rewind" -> SessionCommand.Rewind(getInt64 "toSeq" e)
         | "fork" -> SessionCommand.Fork(getInt64 "cutSeq" e)
@@ -519,18 +308,25 @@ module internal Api =
         | "kill_proc" -> SessionCommand.KillProc(t "procId")
         | "btw" -> SessionCommand.Btw(t "question")
         | "update_settings" ->
-            match t "setting" with
-            | "plan" -> Setting.Plan(getBool "enabled" e)
-            | "model" -> Setting.Model(t "model")
-            | "autonomy" -> Setting.Autonomy(parseAutonomy (t "autonomy"))
-            | "addDir" -> Setting.AddDir(t "path", getBool "readOnly" e)
-            | _ -> invalid "Unknown setting."
-            |> SessionCommand.UpdateSettings
+            let setting item =
+                let text k = getString k item
+
+                match text "setting" with
+                | "plan" -> Setting.Plan(getBool "enabled" item)
+                | "model" -> Setting.Model(text "model")
+                | "autonomy" -> Setting.Autonomy(Config.parseAutonomy (text "autonomy"))
+                | "addDir" -> Setting.AddDir(text "path", getBool "readOnly" item)
+                | _ -> invalid "Unknown setting."
+
+            SessionCommand.UpdateSettings(getList "settings" setting e)
         | _ -> invalid "Unknown command."
 
     let writeReply w =
         function
         | CommandReply.Accepted -> tag w "accepted"
+        | CommandReply.Started id ->
+            tag w "started"
+            str w "runId" id
         | CommandReply.Refused reason ->
             tag w "refused"
             str w "reason" reason
@@ -549,6 +345,7 @@ module internal Api =
     let reply e =
         match kind e with
         | "accepted" -> CommandReply.Accepted
+        | "started" -> CommandReply.Started(runId e)
         | "refused" -> CommandReply.Refused(getString "reason" e)
         | "answer" -> CommandReply.Answer(getString "text" e)
         | "board_posted" ->
@@ -564,7 +361,7 @@ module internal Api =
         function
         | ScheduleReply.Entries entries ->
             tag w "entries"
-            objects w "entries" entries writeEntry
+            objects w "entries" entries ScheduleJson.writeEntry
         | ScheduleReply.Started id ->
             tag w "started"
             str w "sessionId" id
@@ -574,60 +371,24 @@ module internal Api =
 
     let schedules e =
         match kind e with
-        | "entries" -> ScheduleReply.Entries(getList "entries" entry e)
+        | "entries" -> ScheduleReply.Entries(getList "entries" ScheduleJson.entry e)
         | "started" -> ScheduleReply.Started(getString "sessionId" e)
         | "refused" -> ScheduleReply.Refused(getString "reason" e)
         | _ -> invalid "Unknown schedule reply."
 
-    let private eventFields =
-        function
-        | ServerEvent.Snapshot h -> "snapshot", fun w -> writeHistory w h
-        | ServerEvent.Delta(a, t) ->
-            "delta",
-            fun w ->
-                str w "agentName" a
-                str w "text" t
-        | ServerEvent.ToolEvent(a, tool) ->
-            "tool",
-            fun w ->
-                str w "agentName" a
+    let private writeRunResult w (result: RunResult) =
+        str w "runId" result.runId
+        number w "spentTokens" result.spentTokens
 
-                match tool with
-                | ToolEvent.Started c -> nested w "started" writeCall c
-                | ToolEvent.Finished r -> nested w "finished" writeResult r
-        | ServerEvent.BoardPosted entry -> "board_posted", fun w -> BoardEntry.write w entry
-        | ServerEvent.EntryCommitted r -> "entry_committed", fun w -> writeRecord w r
-        | ServerEvent.ApprovalRequired a -> "approval_required", fun w -> writeApproval w a
-        | ServerEvent.ApprovalResolved id -> "approval_resolved", fun w -> str w "approvalId" id
-        | ServerEvent.StatusChanged s -> "status_changed", fun w -> writeStatus w s
-        | ServerEvent.Completed outcome ->
-            "completed",
-            fun w ->
-                match outcome with
-                | Outcome.Finished t -> str w "finished" t
-                | Outcome.NeedsUser t -> str w "needsUser" t
-                | Outcome.Failed t -> str w "failed" t
-                | Outcome.Exhausted -> flag w "exhausted" true
-                | Outcome.Cancelled -> flag w "cancelled" true
-        | ServerEvent.Error message -> "error", fun w -> writeError w message
+        match result.outcome with
+        | Outcome.Finished t -> str w "finished" t
+        | Outcome.NeedsUser t -> str w "needsUser" t
+        | Outcome.Failed t -> str w "failed" t
+        | Outcome.Exhausted -> flag w "exhausted" true
+        | Outcome.Cancelled -> flag w "cancelled" true
 
-    let private event name e =
-        match name with
-        | "snapshot" -> ServerEvent.Snapshot(history e)
-        | "delta" -> ServerEvent.Delta(getString "agentName" e, getString "text" e)
-        | "tool" ->
-            let tool =
-                match tryGetProperty "started" e with
-                | Some c -> ToolEvent.Started(call c)
-                | None -> ToolEvent.Finished(result (property "finished" e))
-
-            ServerEvent.ToolEvent(getString "agentName" e, tool)
-        | "board_posted" -> ServerEvent.BoardPosted(BoardEntry.read e)
-        | "entry_committed" -> ServerEvent.EntryCommitted(record e)
-        | "approval_required" -> ServerEvent.ApprovalRequired(approval e)
-        | "approval_resolved" -> ServerEvent.ApprovalResolved(getString "approvalId" e)
-        | "status_changed" -> ServerEvent.StatusChanged(status e)
-        | "completed" ->
+    let private runResult e =
+        let outcome =
             match
                 tryGetString "finished" e,
                 tryGetString "needsUser" e,
@@ -641,7 +402,87 @@ module internal Api =
             | None, None, None, Some true, None -> Outcome.Exhausted
             | None, None, None, None, Some true -> Outcome.Cancelled
             | _ -> invalid "Invalid outcome."
-            |> ServerEvent.Completed
+
+        {
+            runId = runId e
+            outcome = outcome
+            spentTokens = getInt64 "spentTokens" e
+        }
+
+    let writeRunState w =
+        function
+        | RunState.Running -> tag w "running"
+        | RunState.Unknown -> tag w "unknown"
+        | RunState.Completed result ->
+            tag w "completed"
+            writeRunResult w result
+
+    let runState e =
+        match kind e with
+        | "running" -> RunState.Running
+        | "unknown" -> RunState.Unknown
+        | "completed" -> RunState.Completed(runResult e)
+        | _ -> invalid "Unknown run state."
+
+    let private eventFields =
+        function
+        | ServerEvent.MetadataChanged m -> "metadata_changed", fun w -> nested w "meta" SessionMeta.write m
+        | ServerEvent.ChildrenChanged children -> "children_changed", fun w -> writeChildren w children
+        | ServerEvent.ProcsChanged procs -> "procs_changed", fun w -> writeProcs w procs
+        | ServerEvent.Snapshot h -> "snapshot", fun w -> writeHistory w h
+        | ServerEvent.Delta(id, agentId, a, t) ->
+            "delta",
+            fun w ->
+                str w "runId" id
+                str w "agentId" agentId
+                str w "agentName" a
+                str w "text" t
+        | ServerEvent.ToolEvent(id, agentId, a, tool) ->
+            "tool",
+            fun w ->
+                str w "runId" id
+                str w "agentId" agentId
+                str w "agentName" a
+
+                match tool with
+                | ToolEvent.Started c -> nested w "started" ToolCall.write c
+                | ToolEvent.Finished r -> nested w "finished" ToolResult.write r
+        | ServerEvent.BoardPosted entry -> "board_posted", fun w -> BoardEntry.write w entry
+        | ServerEvent.EntryCommitted r -> "entry_committed", fun w -> Entry.write w r
+        | ServerEvent.ApprovalRequired a -> "approval_required", fun w -> writeApproval w a
+        | ServerEvent.ApprovalResolved id -> "approval_resolved", fun w -> str w "approvalId" id
+        | ServerEvent.StatusChanged s -> "status_changed", fun w -> writeStatus w s
+        | ServerEvent.Completed result -> "completed", fun w -> writeRunResult w result
+        | ServerEvent.Error message -> "error", fun w -> writeError w message
+
+    let private agentId e =
+        let id = getString "agentId" e
+
+        if String.IsNullOrWhiteSpace id then
+            invalid "Invalid agent ID."
+
+        id
+
+    let private event name e =
+        match name with
+        | "metadata_changed" -> ServerEvent.MetadataChanged(SessionMeta.read (property "meta" e))
+        | "children_changed" -> ServerEvent.ChildrenChanged(getList "activeChildren" child e)
+        | "procs_changed" -> ServerEvent.ProcsChanged(getList "activeProcs" proc e)
+        | "snapshot" -> ServerEvent.Snapshot(history e)
+        | "delta" -> ServerEvent.Delta(runId e, agentId e, getString "agentName" e, getString "text" e)
+        | "tool" ->
+            let tool =
+                match tryGetProperty "started" e with
+                | Some c -> ToolEvent.Started(ToolCall.read c)
+                | None -> ToolEvent.Finished(ToolResult.read (property "finished" e))
+
+            ServerEvent.ToolEvent(runId e, agentId e, getString "agentName" e, tool)
+        | "board_posted" -> ServerEvent.BoardPosted(BoardEntry.read e)
+        | "entry_committed" -> ServerEvent.EntryCommitted(Entry.read e)
+        | "approval_required" -> ServerEvent.ApprovalRequired(approval e)
+        | "approval_resolved" -> ServerEvent.ApprovalResolved(getString "approvalId" e)
+        | "status_changed" -> ServerEvent.StatusChanged(status e)
+        | "completed" -> ServerEvent.Completed(runResult e)
         | "error" -> ServerEvent.Error(error e)
         | _ -> invalid "Unknown server event."
 

@@ -24,7 +24,7 @@ type McpManager =
     member SearchTools: query: string * maxResults: int -> McpToolInfo list
 
     member CallTool:
-        qualifiedName: string * rawArgs: string * ct: CancellationToken * ?filesDir: string ->
+        qualifiedName: string * arguments: System.Text.Json.JsonElement * ct: CancellationToken * ?filesDir: string ->
             Task<Result<ToolOutput, string>>
 
     member DisposeAsync: unit -> ValueTask

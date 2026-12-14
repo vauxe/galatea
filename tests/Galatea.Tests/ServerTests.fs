@@ -21,6 +21,15 @@ open Galatea.Tests.EngineFixture
 open Galatea.Tests.ProviderFixture
 
 let ct = CancellationToken.None
+let private runId = Guid.Empty.ToString "N"
+
+let private runResult id outcome =
+    {
+        runId = id
+        outcome = outcome
+        spentTokens = 0L
+    }
+
 let limit = TimeSpan.FromSeconds 10.
 
 let config url =
@@ -89,7 +98,11 @@ let idle (client: EngineClient) id =
 let private command (client: EngineClient) id cmd =
     task {
         let! reply = client.sendCommand id cmd ct
-        Expect.equal reply CommandReply.Accepted "command accepted"
+
+        if cmd.IsUserInput || cmd.IsPrint then
+            Expect.isTrue reply.IsStarted "command started"
+        else
+            Expect.equal reply CommandReply.Accepted "command accepted"
     }
 
 let private read (stream: IAsyncEnumerator<ServerEvent>) =
@@ -112,6 +125,9 @@ let private snapshot stream =
         | ServerEvent.ApprovalResolved _
         | ServerEvent.StatusChanged _
         | ServerEvent.Completed _
+        | ServerEvent.MetadataChanged _
+        | ServerEvent.ChildrenChanged _
+        | ServerEvent.ProcsChanged _
         | ServerEvent.BoardPosted _
         | ServerEvent.Error _ -> return failtest "Expected snapshot first."
     }
@@ -133,7 +149,8 @@ let private hosted name tcp run =
                     None
 
             use! host = Host.StartAsync(home, engine, ?listenTcp = endpoint, binaryHash = "old")
-            let work: Task<unit> = run tmp provider host (Client.connectUnix home)
+            use connection = Client.connectUnix home
+            let work: Task<unit> = run tmp provider host connection.engine
             do! work.WaitAsync(TimeSpan.FromSeconds 25.)
         }
 
@@ -159,11 +176,11 @@ let private transport =
 
                     Expect.equal
                         (int info.mode &&& 0xf000, info.owner)
-                        (0xc000, PrivateFiles.geteuid ())
+                        (0xc000, UnixFileStatus.geteuid ())
                         "socket and UID"
 
                     let! health = Client.getHealth home ct
-                    Expect.equal (health.protocolVersion, health.activeSessions, health.draining) (1, 0, false) "health"
+                    Expect.equal (health.protocolVersion, health.activeSessions, health.draining) (2, 0, false) "health"
 
                     let start () =
                         task {
@@ -203,7 +220,8 @@ let private transport =
                     use engine = new SessionEngine(home, Config.parseConfig "{}"B |> ok)
                     use! host = Host.StartAsync(home, engine)
                     Expect.equal (mode directory, mode path) (0o700, 0o600) "private endpoint"
-                    let! sessions = (Client.connectUnix alias).listSessions ct
+                    use connection = Client.connectUnix alias
+                    let! sessions = connection.engine.listSessions ct
                     Expect.isEmpty sessions "Unix round trip"
                     File.SetUnixFileMode(directory, enum<UnixFileMode> 0o755)
 
@@ -236,7 +254,8 @@ let private transport =
                     Expect.isFalse (File.Exists(ServerSocket.socketPath home)) "socket unlinked"
                     let! session = engine.CreateSession(create (tmp.Dir "repo"), ct)
                     use! _host = Host.StartAsync(home, engine)
-                    let! sessions = (Client.connectUnix home).listSessions ct
+                    use connection = Client.connectUnix home
+                    let! sessions = connection.engine.listSessions ct
                     Expect.equal sessions [ session ] "same lock and engine reusable"
                 }
             testCaseTask "refuse public TCP and remote plaintext, invalid file types and links"
@@ -265,7 +284,7 @@ let private transport =
                             (fun () -> Client.connectRemote (Uri url) "token" |> ignore)
                             url
 
-                    Client.connectRemote (Uri "https://example.com") "token" |> ignore
+                    use _valid = Client.connectRemote (Uri "https://example.com") "token"
                     let path = tmp.Write "home/server.sock" ""
                     File.SetUnixFileMode(path, enum<UnixFileMode> 0o600)
 
@@ -324,34 +343,105 @@ let private transport =
                     do! post "/v1/sessions" "{\"cwd\":\"/\",\"cwd\":\".\"}"B 400
                     do! post "/v1/sessions" (Array.zeroCreate (Api.jsonLimit + 1)) 413
                     do! post "/v1/sessions/id/media" (Array.zeroCreate (Api.mediaLimit + 1)) 413
+                    let route = "/v1/sessions/id"
+                    do! post (route + "/command") """{"kind":"cancel_run","runId":"bad"}"""B 400
+                    do! check HttpMethod.Get (route + "/runs/bad") exact (Some token) None 400
+                    do! check HttpMethod.Get (route + "/runs/" + runId) exact (Some token) None 200
                     let history = "/v1/sessions/id/history"
                     do! check HttpMethod.Get history exact (Some token) None 404
                     tmp.Dir "home/sessions/id/meta.json" |> ignore
                     do! check HttpMethod.Get history exact (Some token) None 500
-                    let remote = Client.connectRemote (nonNull http.BaseAddress) token
+                    use connection = Client.connectRemote (nonNull http.BaseAddress) token
+                    let remote = connection.engine
                     let! models = remote.listModels ct
                     Expect.equal models.Head.name "primary" "remote model"
                 }
-            testCaseTask "remote SSE accepts mixed-case media type and repeated disposal"
+            hosted "disposing ServerClient closes both engine and schedule requests" false
+            <| fun tmp _ _ _ ->
+                task {
+                    use connection = Client.connectUnix (tmp.Path "home")
+                    let! _ = connection.engine.listSessions ct
+                    let! _ = connection.manageSchedules ScheduleOp.List ct
+                    connection.Dispose()
+
+                    do!
+                        TestSupport.throwsTask<ObjectDisposedException>
+                            (fun () -> task { let! _ = connection.engine.listSessions ct in () })
+                            "engine transport"
+
+                    do!
+                        TestSupport.throwsTask<ObjectDisposedException>
+                            (fun () -> task { let! _ = connection.manageSchedules ScheduleOp.List ct in () })
+                            "schedule transport"
+                }
+
+            testCaseTask "remote rejects an old protocol before sending a command"
             <| fun () ->
                 task {
                     let server, url = LoopbackHttp.listenHttp ()
                     use listener = server
-                    let client = Client.connectRemote (Uri url) "fixture"
+                    use connection = Client.connectRemote (Uri url) "fixture"
+                    let client = connection.engine
+                    let pending = client.sendCommand "id" (SessionCommand.CancelRun runId) ct
+                    let! request = accept listener
+                    Expect.equal (getPath request) "/v1/health" "check before command"
+
+                    reply
+                        request
+                        200
+                        "application/json"
+                        """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false}"""
+
+                    do!
+                        TestSupport.throwsTask<InvalidDataException>
+                            (fun () -> task { let! _ = pending.WaitAsync limit in () })
+                            "refuse old protocol"
+                }
+            testCaseTask "remote SSE accepts mixed-case media type, repeated disposal and checks protocol on reconnect"
+            <| fun () ->
+                task {
+                    let server, url = LoopbackHttp.listenHttp ()
+                    use listener = server
+                    use connection = Client.connectRemote (Uri url) "fixture"
+                    let client = connection.engine
                     use stream = (client.subscribe "id" 0L ct).GetAsyncEnumerator()
                     let pending = read stream
+                    let! health = accept listener
+
+                    reply
+                        health
+                        200
+                        "application/json"
+                        """{"protocolVersion":2,"binaryHash":"test","activeSessions":0,"draining":false}"""
+
                     let! request = accept listener
 
                     reply
                         request
                         200
                         "Text/Event-Stream; charset=utf-8"
-                        "event:completed\ndata:{\"cancelled\":true}\n\n"
+                        "event:completed\ndata:{\"runId\":\"00000000000000000000000000000000\",\"spentTokens\":0,\"cancelled\":true}\n\n"
 
                     let! actual = pending
-                    Expect.equal actual (ServerEvent.Completed Outcome.Cancelled) "parsed event"
+                    Expect.equal actual (ServerEvent.Completed(runResult runId Outcome.Cancelled)) "parsed event"
                     do! stream.DisposeAsync()
                     do! stream.DisposeAsync()
+
+                    use reconnect = (client.subscribe "id" 1L ct).GetAsyncEnumerator()
+                    let pending = read reconnect
+                    let! check = accept listener
+                    Expect.equal (getPath check) "/v1/health" "check again before reopening SSE"
+
+                    reply
+                        check
+                        200
+                        "application/json"
+                        """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false}"""
+
+                    do!
+                        TestSupport.throwsTask<InvalidDataException>
+                            (fun () -> task { let! _ = pending in () })
+                            "incompatible replacement"
                 }
             testCaseTask "supplied token file, explicit override and IPv6 literal"
             <| fun () ->
@@ -385,12 +475,84 @@ let private transport =
                         let! stopped = Client.tryIdleUpgradeRestart home "different-binary" ct
                         Expect.isFalse stopped "automatic upgrade must preserve TCP listeners"
                         let url = Uri $"http://{host.TcpEndpoint.Value}"
-                        let client = Client.connectRemote url (defaultArg supplied "from-file")
+                        use connection = Client.connectRemote url (defaultArg supplied "from-file")
+                        let client = connection.engine
                         let! sessions = client.listSessions ct
                         Expect.isEmpty sessions "authenticated"
                         Expect.equal (File.ReadAllText path) "from-file" "override never persisted"
                         Expect.isFalse (File.Exists(tmp.Path "home/server.token")) "no default token"
                 }
+            for stage in [ "health"; "missing socket"; "shutdown" ] do
+                testCaseTask $"concurrent idle upgrade rechecks the daemon after {stage}"
+                <| fun () ->
+                    task {
+                        use tmp = new TempDir()
+                        use timeout = new CancellationTokenSource(limit)
+                        let token = timeout.Token
+                        let path = ServerSocket.socketPath tmp.Root
+
+                        use old =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                        old.Bind(UnixDomainSocketEndPoint path)
+                        File.SetUnixFileMode(path, enum<UnixFileMode> 0o600)
+                        old.Listen 1
+
+                        let respond (stream: NetworkStream) (body: string) =
+                            let response =
+                                $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}"
+
+                            stream.WriteAsync(bytes response, token)
+
+                        let health =
+                            """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false,"hasTcpListener":false}"""
+
+                        let pending = LocalServer.ensure tmp.Root false token
+                        // Either the first health probe or the final shutdown reply races the replacement.
+                        let requests = if stage = "shutdown" then 3 else 1
+
+                        for index in 1..requests do
+                            use! peer = old.AcceptAsync token
+                            use stream = new NetworkStream(peer)
+                            use reader = new StreamReader(stream)
+                            let! request = reader.ReadLineAsync token
+                            let isShutdown = index = 3
+
+                            let expected =
+                                if isShutdown then
+                                    "POST /v1/shutdown?ifIdle=true"
+                                else
+                                    "GET /v1/health"
+
+                            Expect.equal request (expected + " HTTP/1.1") "old daemon request"
+                            let mutable headers = true
+
+                            while headers do
+                                let! line = reader.ReadLineAsync token
+                                headers <- not (String.IsNullOrEmpty line)
+
+                            if index < requests then
+                                do! respond stream health
+                            elif stage = "missing socket" then
+                                File.Delete path
+                                do! respond stream health
+                                let! active = pending.WaitAsync token
+                                Expect.isFalse active "no daemon, no auto-start"
+                            else
+                                let engine = new SessionEngine(tmp.Root, Config.parseConfig "{}"B |> ok)
+
+                                use! _winner =
+                                    Host.StartAsync(
+                                        tmp.Root,
+                                        engine,
+                                        binaryHash = LocalServer.binaryHash.Value,
+                                        ct = token
+                                    )
+
+                                do! respond stream (if isShutdown then "{}" else health)
+                                let! active = pending.WaitAsync token
+                                Expect.isTrue active "connected to compatible winner"
+                    }
             hosted "idle upgrade refuses a busy session, then latches drain and shuts down" false
             <| fun tmp provider host client ->
                 task {
@@ -418,12 +580,65 @@ let private sessions =
     testList
         "e2e.server"
         [
+            testCaseTask "history reads return conflict during deletion and not found after deletion"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let home = tmp.Dir "home"
+
+                    let writing =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let release =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let write file data =
+                        ValueTask(
+                            task {
+                                writing.SetResult()
+                                do! release.Task.WaitAsync limit
+                                do! Journal.writeBoard file data
+                            }
+                            :> Task
+                        )
+
+                    use engine =
+                        new SessionEngine(home, Config.parseConfig "{}"B |> ok, Web.fetch, writeBoard = write)
+
+                    use! host =
+                        Host.StartAsync(home, engine, listenTcp = IPEndPoint(IPAddress.Loopback, 0))
+
+                    use http =
+                        new HttpClient(BaseAddress = Uri $"http://{host.TcpEndpoint.Value}", Timeout = limit)
+
+                    let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
+                    http.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", token)
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let id = root.meta.id
+                    let url = $"/v1/sessions/{id}/history"
+                    let post = engine.SendCommand(id, SessionCommand.BoardPost([], "pending"), ct)
+                    do! writing.Task.WaitAsync limit
+                    let deletion = engine.DeleteSession(id, ct)
+
+                    try
+                        use! response = http.GetAsync url
+                        Expect.equal response.StatusCode HttpStatusCode.Conflict "deletion in progress"
+                    finally
+                        release.TrySetResult() |> ignore
+
+                    let! _ = post
+                    do! deletion.WaitAsync limit
+                    use! missing = http.GetAsync url
+                    Expect.equal missing.StatusCode HttpStatusCode.NotFound "deleted"
+                }
+
             hosted "board command and incremental entries over authenticated loopback HTTP and SSE" true
             <| fun tmp _ host _ ->
                 task {
                     let baseUri = Uri $"http://{host.TcpEndpoint.Value}"
                     let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
-                    let client = Client.connectRemote baseUri token
+                    use connection = Client.connectRemote baseUri token
+                    let client = connection.engine
                     let! session = client.createSession (create (tmp.Dir "repo")) ct
                     let id = session.meta.id
                     use timeout = new CancellationTokenSource(limit)
@@ -435,6 +650,7 @@ let private sessions =
                         match result with
                         | CommandReply.BoardPosted(entry, [], []) -> entry
                         | CommandReply.BoardPosted _
+                        | CommandReply.Started _
                         | CommandReply.Accepted
                         | CommandReply.Answer _
                         | CommandReply.Forked _
@@ -505,6 +721,35 @@ let private sessions =
                     use! stored = client.getMedia s.meta.id media.fileId ct
                     Expect.equal stored.Length gif.Length "complete download"
                 }
+            hosted "SSE broadcasts atomic metadata and recovers it without a history change" false
+            <| fun tmp _ _ client ->
+                task {
+                    let! root = client.createSession (create (tmp.Dir "repo")) ct
+                    let id = root.meta.id
+                    use stream = (client.subscribe id 0L ct).GetAsyncEnumerator()
+                    let! first = snapshot stream
+                    Expect.equal first.meta root.meta "initial metadata"
+
+                    let invalid =
+                        SessionCommand.UpdateSettings [ Setting.Plan true; Setting.Model "invalid" ]
+
+                    let! rejected = client.sendCommand id invalid ct
+                    Expect.isTrue rejected.IsRefused "invalid batch"
+                    let changes = [ Setting.Plan true; Setting.Autonomy Autonomy.Full ]
+                    do! command client id (SessionCommand.UpdateSettings changes)
+                    let! status = client.getHistory id first.snapshotSeq ct
+                    let! changed = read stream
+                    Expect.equal changed (ServerEvent.MetadataChanged status.meta) "single publication"
+                    Expect.equal (status.meta.readOnly, status.meta.autonomy) (true, Autonomy.Full) "batch applied"
+                    do! command client id (SessionCommand.Rename "updated")
+                    let! renamed = read stream
+                    use reconnect = (client.subscribe id first.snapshotSeq ct).GetAsyncEnumerator()
+                    let! restored = snapshot reconnect
+                    Expect.equal restored.meta.title "updated" "latest title"
+                    Expect.equal restored.snapshotSeq first.snapshotSeq "same cursor"
+                    Expect.equal renamed (ServerEvent.MetadataChanged restored.meta) "reconnect agrees with live state"
+                }
+
             hosted "sessions, media, settings, commands, history and fork" false
             <| fun tmp provider _ client ->
                 task {
@@ -516,14 +761,15 @@ let private sessions =
                     Expect.equal sessions [ s ] "root metadata"
                     let run = command client id
 
-                    for change in
+                    let settings =
                         [
                             Setting.Model "primary"
                             Setting.Autonomy Autonomy.Full
                             Setting.Plan true
                             Setting.AddDir(tmp.Dir "extra", true)
-                        ] do
-                        do! run (SessionCommand.UpdateSettings change)
+                        ]
+
+                    do! run (SessionCommand.UpdateSettings settings)
 
                     let! ref = client.uploadMedia id { bytes = "GIF89a"B } ct
                     use! image = client.getMedia id ref.fileId ct
@@ -561,6 +807,7 @@ let private sessions =
                         let! copy = client.getHistory f.meta.id 0L ct
                         Expect.equal copy.entries h.entries "fork prefix"
                         do! client.deleteSession f.meta.id ct
+                    | CommandReply.Started _
                     | CommandReply.Accepted
                     | CommandReply.Refused _
                     | CommandReply.BoardPosted _
@@ -595,8 +842,12 @@ let private sessions =
                         let! e = read first
                         events.Add e
 
-                    Expect.contains events (ServerEvent.Delta("root", "first response")) "live delta"
                     let! pending = client.getHistory id 1L ct
+                    let active = pending.activeRunId.Value
+                    Expect.contains events (ServerEvent.Delta(active, id, "root", "first response")) "live delta"
+                    Expect.equal (Seq.exactlyOne pending.pendingApprovals.Values).runId active "approval belongs to run"
+                    let! running = client.getRun id active ct
+                    Expect.equal running RunState.Running "running"
                     Expect.equal pending.pendingApprovals.Count 1 "pending"
                     Expect.equal pending.status SessionStatus.NeedsApproval "paused"
                     let! busy = client.sendCommand id (SessionCommand.UserInput("rejected", [])) ct
@@ -617,7 +868,10 @@ let private sessions =
                         live.Add e
 
                     Expect.contains live (ServerEvent.ApprovalResolved key) "resolved"
-                    Expect.contains live (ServerEvent.Completed(Outcome.Finished "settled")) "completed"
+                    let expected = runResult active (Outcome.Finished "settled")
+                    Expect.contains live (ServerEvent.Completed expected) "completed"
+                    let! cached = client.getRun id active ct
+                    Expect.equal cached (RunState.Completed expected) "same result over HTTP"
                     let! tail = client.getHistory id pending.snapshotSeq ct
                     let committed = tail.entries |> List.map ServerEvent.EntryCommitted
                     Expect.sequenceEqual (live |> Seq.filter _.IsEntryCommitted) committed "no gaps or duplicates"
@@ -664,7 +918,8 @@ let private sessions =
                 task {
                     let endpoint = host.TcpEndpoint.Value
                     let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
-                    let remote = Client.connectRemote (Uri $"http://{endpoint}") token
+                    use connection = Client.connectRemote (Uri $"http://{endpoint}") token
+                    let remote = connection.engine
 
                     let s =
                         { create (tmp.Dir "repo") with
@@ -674,7 +929,7 @@ let private sessions =
 
                     use raw = new HttpClient()
                     raw.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", token)
-                    use body = new ByteArrayContent(Api.encode ScheduleJson.writeSession s)
+                    use body = new ByteArrayContent(Api.encode SessionCreate.write s)
                     use! response = raw.PostAsync($"http://{endpoint}/v1/sessions", body)
                     let! data = response.Content.ReadAsByteArrayAsync()
                     let forged = Api.decode Api.summary data
@@ -738,15 +993,68 @@ let private wire =
     testList
         "unit.server"
         [
+            test "run cancellation has its own wire kind and version checks protect other listeners" {
+                let cancel = SessionCommand.CancelRun runId
+                let data = Api.encode Api.writeCommand cancel
+                Expect.equal (Api.decode (getString "kind") data) "cancel_run" "not the unconditional cancel"
+                Expect.equal (Api.decode (Api.command "session") data) cancel "round trip"
+
+                Expect.equal
+                    (Api.decode (Api.command "session") """{"kind":"cancel"}"""B)
+                    SessionCommand.Cancel
+                    "session cancel"
+
+                for state in
+                    [
+                        RunState.Unknown
+                        RunState.Running
+                        RunState.Completed
+                            { runResult runId Outcome.Cancelled with
+                                spentTokens = 12345678901L
+                            }
+                    ] do
+                    Expect.equal (Api.encode Api.writeRunState state |> Api.decode Api.runState) state "run state"
+
+                let old =
+                    {
+                        protocolVersion = 1
+                        activeSessions = 0
+                        binaryHash = "same"
+                        draining = false
+                        hasTcpListener = false
+                    }
+
+                Expect.isTrue (Protocol.canUpgrade "same" old) "old protocol alone triggers idle upgrade"
+                Expect.isFalse (Protocol.canUpgrade "new" { old with hasTcpListener = true }) "preserve TCP"
+                Expect.isFalse (Protocol.canUpgrade "new" { old with protocolVersion = 3 }) "no downgrade"
+            }
             testCaseTask "single line SSE, comments and all outcome variants survive sequential parsing"
             <| fun () ->
                 task {
                     let events =
                         [
-                            ServerEvent.Delta("a", "alpha\n\rβ")
+                            ServerEvent.Delta(runId, "child-a", "a", "alpha\n\rβ")
+                            ServerEvent.ChildrenChanged
+                                [
+                                    {
+                                        name = "worker"
+                                        sessionId = "child"
+                                        parentId = "root"
+                                    }
+                                ]
+                            ServerEvent.ProcsChanged
+                                [
+                                    {
+                                        procId = "p"
+                                        launchCommand = "cat"
+                                        notifyAt = Some DateTimeOffset.UtcNow
+                                    }
+                                ]
                             ServerEvent.Error "failure"
                             ServerEvent.StatusChanged SessionStatus.Working
                             ServerEvent.ToolEvent(
+                                runId,
+                                "child-b",
                                 "a",
                                 ToolEvent.Started
                                     {
@@ -763,7 +1071,7 @@ let private wire =
                                     Outcome.Failed "error"
                                     Outcome.Exhausted
                                 ] do
-                                ServerEvent.Completed outcome
+                                ServerEvent.Completed(runResult runId outcome)
                         ]
 
                     use raw = new MemoryStream()
@@ -822,9 +1130,27 @@ let private wire =
                         }
 
                     let! actual =
-                        parse "event:delta\r\ndata:{\"agentName\":\"a\",\r\ndata: \"text\":\"ok\"}\r\n\r\n"
+                        parse
+                            "event:delta\r\ndata:{\"runId\":\"00000000000000000000000000000000\",\"agentId\":\"child-a\",\"agentName\":\"a\",\r\ndata: \"text\":\"ok\"}\r\n\r\n"
 
-                    Expect.equal actual (Some(ServerEvent.Delta("a", "ok"))) "multiple data lines"
+                    Expect.equal actual (Some(ServerEvent.Delta(runId, "child-a", "a", "ok"))) "multiple data lines"
+
+                    for kind, body in
+                        [
+                            "delta", "\"text\":\"bad\""
+                            "tool", "\"started\":{\"id\":\"id\",\"name\":\"read\",\"args\":\"{}\"}"
+                        ] do
+                        for field in [ ""; "\"agentId\":null,"; "\"agentId\":42,"; "\"agentId\":\"\"," ] do
+                            let invalid () =
+                                task {
+                                    let! _ =
+                                        parse
+                                            $"event:{kind}\ndata:{{\"runId\":\"{runId}\",\"agentName\":\"worker\",{field}{body}}}\n\n"
+
+                                    ()
+                                }
+
+                            do! TestSupport.throwsTask<Text.Json.JsonException> invalid "agentId required"
 
                     for data in
                         [
@@ -855,9 +1181,27 @@ let private wire =
 
                 let h =
                     {
+                        meta =
+                            {
+                                id = "sample"
+                                role = SessionRole.Root
+                                parentId = None
+                                childName = None
+                                template = None
+                                readOnly = true
+                                title = "sample"
+                                cwd = "/"
+                                addDirs = []
+                                model = "primary"
+                                autonomy = Autonomy.Full
+                                worktree = None
+                                createdAt = DateTimeOffset.UnixEpoch
+                                updatedAt = DateTimeOffset.UtcNow
+                            }
                         snapshotSeq = 3L
                         status = SessionStatus.Working
                         latestNote = Some "note"
+                        activeRunId = Some runId
                         pendingApprovals = Map.empty
                         activeChildren = []
                         activeProcs =

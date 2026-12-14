@@ -90,10 +90,12 @@ let private run home command ct =
                     }
 
             match server with
-            | Some client -> return! action client None
+            | Some connection ->
+                use _owner = connection
+                return! action connection.engine (Some connection.manageSchedules)
             | None ->
                 use owner = engine home
-                return! action (InProcessEngineClient.create owner) (Some owner)
+                return! action (InProcessEngineClient.create owner) None
         }
 
     match command with
@@ -110,16 +112,23 @@ let private run home command ct =
 
         task {
             try
-                return! connect route false (fun client owner -> Cli.print options client owner ct)
+                return! connect route false (fun client _ -> Cli.print options client ct)
             // boundary: Emit a terminal result even if configuration or connection setup fails.
             with ex ->
-                return Cli.startupFailure options ex
+                return Cli.startupFailure options ex ct
         }
     | Interactive(connection, selection, noAlt) ->
-        connect connection true (fun client _ ->
+        connect connection true (fun client manageSchedules ->
             task {
                 let! id = selectSession client selection ct
-                return! Tui.Interactive.run { sessionId = id; noAltScreen = noAlt } connection.IsRemote client ct
+
+                return!
+                    Tui.Interactive.run
+                        { sessionId = id; noAltScreen = noAlt }
+                        connection.IsRemote
+                        client
+                        manageSchedules
+                        ct
             })
     | Background(connection, spec, prompt) ->
         connect connection true (fun client _ ->
@@ -143,7 +152,7 @@ let private run home command ct =
 
                 return 0
             })
-    | Schedules(connection, op) -> connect connection true (fun client _ -> schedules client op ct)
+    | Schedules(connection, op) -> connect connection true (fun _ manageSchedules -> schedules manageSchedules op ct)
     | Server action -> manageServer home action ct
     | Auth(action, file) -> Maintenance.auth home action file ct
     | Doctor -> Maintenance.doctor home ct
@@ -158,6 +167,8 @@ let private run home command ct =
 
 [<EntryPoint>]
 let main argv =
+    use cancellation = new CancellationTokenSource()
+
     try
         UnixFileStatus.raiseOpenFileLimit ()
 
@@ -167,8 +178,6 @@ let main argv =
             match Cli.parse argv with
             | Error why -> fail why
             | Ok command ->
-                use cancellation = new CancellationTokenSource()
-
                 use _signals =
                     Console.CancelKeyPress.Subscribe(fun e ->
                         e.Cancel <- true
@@ -176,6 +185,7 @@ let main argv =
 
                 (run (Config.galateaHome ()) command cancellation.Token).GetAwaiter().GetResult()
     with
-    | :? OperationCanceledException -> 4
+    | :? OperationCanceledException when cancellation.IsCancellationRequested -> 4
+    | :? OperationCanceledException as ex -> fail $"galatea: Request timed out. {ex.Message}"
     // boundary: Translate startup, transport and file failures at the process boundary.
     | ex -> fail $"galatea: {ex.Message}"

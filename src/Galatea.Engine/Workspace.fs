@@ -180,7 +180,7 @@ module Workspace =
             refuse "Expected a regular file."
 
         use stream = new FileStream(file, FileAccess.Read)
-        Storage.readBounded stream limit
+        UnixFileStatus.readBounded stream limit
 
     let private decode (bytes: byte[]) =
         if Array.IndexOf(bytes, 0uy) >= 0 then
@@ -305,7 +305,7 @@ module Workspace =
     let readSpillOutput filesDir fileId startLine endLine maxBytes =
         Storage.protect (fun () -> slice filesDir (Storage.safeName fileId) startLine endLine maxBytes)
 
-    let searchText root relScope pattern maxMatches =
+    let searchText root relScope pattern maxMatches allowPath =
         try
             Storage.protect (fun () ->
                 if maxMatches < 1 || String.length pattern > 4096 then
@@ -318,7 +318,17 @@ module Workspace =
                         TimeSpan.FromSeconds 1.
                     )
 
+                let anchor = Path.GetFullPath root
+
+                let allowed path =
+                    match allowPath with
+                    | None -> true
+                    | Some check -> check (Path.GetFullPath(path, anchor) |> Path.TrimEndingDirectorySeparator)
+
                 let scope = relative relScope
+
+                if not (allowed scope) then
+                    refuse "Cannot search protected path."
 
                 if Array.contains ".git" (scope.Split '/') then
                     refuse "Cannot search .git."
@@ -339,12 +349,11 @@ module Workspace =
 
                                     if name <> ".git" then
                                         try
-                                            use child = openEntry fd name
+                                            let childPath = if path = "." then name else Path.Combine(path, name)
 
-                                            visit
-                                                (depth + 1)
-                                                (if path = "." then name else Path.Combine(path, name))
-                                                child
+                                            if allowed childPath then
+                                                use child = openEntry fd name
+                                                visit (depth + 1) childPath child
                                         with
                                         | :? UnauthorizedAccessException
                                         | :? IOException
@@ -386,6 +395,41 @@ module Workspace =
         | :? NotSupportedException
         | :? RegexMatchTimeoutException as ex -> Error ex.Message
 
+    let private editLimit = 8 * 1024 * 1024
+
+    let private commit fd name (status: FileStatus) (original: byte[]) preserveMode change =
+        // Borrow withParent's descriptor. LockLease issues LOCK_UN in its finally without closing the owner.
+        use lease = new LockLease(new SafeFileHandle(nativeint fd, false))
+        let deadline = Environment.TickCount64 + 2000L
+
+        while not (tryExclusiveLock lease) do
+            if Environment.TickCount64 >= deadline then
+                refuse "Edit conflict: parent directory is busy."
+
+            Thread.Sleep 10
+
+        let matches current =
+            sameEntry status current && (not preserveMode || current.mode = status.mode)
+
+        let unchanged =
+            Storage.protect (fun () ->
+                use file = openEntry fd name
+
+                if not (Option.exists matches (statusHandle file)) then
+                    false
+                else
+                    use stream = new FileStream(file, FileAccess.Read)
+                    let current = UnixFileStatus.readBounded stream editLimit
+
+                    int64 original.Length = stream.Length
+                    && original.AsSpan().SequenceEqual(ReadOnlySpan current)
+                    && Option.exists matches (statusAt fd name))
+
+        if unchanged <> Ok true then
+            refuse "File changed during edit."
+
+        change ()
+
     let private publish fd name expected createMode (bytes: byte[]) =
         let temp = Path.GetRandomFileName()
 
@@ -405,14 +449,11 @@ module Workspace =
             stream.Flush()
 
             match expected with
-            | Some status ->
+            | Some(status, original) ->
                 let mode = uint32 status.mode &&& 0o7777u
                 withDescriptor file (fun raw -> check "set permissions" (fchmod (raw, mode)))
 
-                if not (matchesAt fd name status) then
-                    refuse "File changed during edit."
-
-                check "replace file" (renameat (fd, temp, fd, name))
+                commit fd name status original true (fun () -> check "replace file" (renameat (fd, temp, fd, name)))
             | None -> Storage.publishNew fd temp name
 
             published <- true
@@ -454,8 +495,6 @@ module Workspace =
         Storage.protect (fun () ->
             use handle = openPath root relPath
             readFile handle maxBytes |> saveImage filesDir)
-
-    let private editLimit = 8 * 1024 * 1024
 
     let private replace (text: string) edits =
         if List.isEmpty edits then
@@ -657,8 +696,9 @@ module Workspace =
             let snapshot fd name =
                 use file = openEntry fd name
                 let status = statusHandle file |> Option.get
-                let bom, text = readFile file editLimit |> decode
-                status, bom, text
+                let bytes = readFile file editLimit
+                let bom, text = decode bytes
+                status, bytes, bom, text
 
             match request with
             | EditRequest.Create(path, content) ->
@@ -672,16 +712,12 @@ module Workspace =
                     None, Some content, ResizeArray [ struct (0, 0, content.Length) ])
             | EditRequest.Delete path ->
                 apply path false (fun fd name ->
-                    let status, _, text = snapshot fd name
-
-                    if not (matchesAt fd name status) then
-                        refuse "File changed during edit."
-
-                    check "delete file" (unlinkat (fd, name, 0))
+                    let status, original, _, text = snapshot fd name
+                    commit fd name status original false (fun () -> check "delete file" (unlinkat (fd, name, 0)))
                     Some text, None, ResizeArray [ struct (0, text.Length, -text.Length) ])
             | EditRequest.Replace(path, edits) ->
                 apply path false (fun fd name ->
-                    let status, bom, text = snapshot fd name
+                    let status, original, bom, text = snapshot fd name
                     let result, hunks = replace text edits
-                    publish fd name (Some status) 0o600 (encode bom result)
+                    publish fd name (Some(status, original)) 0o600 (encode bom result)
                     Some text, Some result, hunks))

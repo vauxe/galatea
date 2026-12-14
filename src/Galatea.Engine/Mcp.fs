@@ -240,17 +240,41 @@ module private Mcp =
             return tools |> Seq.sortBy _.qualifiedName |> List.ofSeq
         }
 
-    let arguments (raw: string) =
-        if Encoding.UTF8.GetByteCount raw > limit then
+    let arguments (root: JsonElement) =
+        if root.ValueKind <> JsonValueKind.Object then
+            Error "Expected a JSON object."
+        elif Encoding.UTF8.GetByteCount(root.GetRawText()) > limit then
             Error "MCP arguments too large."
         else
-            parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes raw)) (fun root ->
-                let args = Dictionary<string, JsonElement>()
+            let args = Dictionary<string, JsonElement>()
+            let mutable duplicate = false
 
-                for p in root.EnumerateObject() do
-                    args.Add(p.Name, p.Value.Clone())
+            let rec check (value: JsonElement) =
+                match value.ValueKind with
+                | JsonValueKind.Object ->
+                    let names = HashSet<string>(StringComparer.Ordinal)
 
-                args)
+                    for p in value.EnumerateObject() do
+                        if not (names.Add p.Name) then
+                            duplicate <- true
+                        elif not duplicate then
+                            check p.Value
+                | JsonValueKind.Array ->
+                    for item in value.EnumerateArray() do
+                        if not duplicate then
+                            check item
+                | _ -> ()
+
+            for p in root.EnumerateObject() do
+                if not (args.TryAdd(p.Name, p.Value.Clone())) then
+                    duplicate <- true
+                elif not duplicate then
+                    check p.Value
+
+            if duplicate then
+                Error "Duplicate MCP argument."
+            else
+                Ok args
 
     let output filesDir (response: CallToolResult) =
         let text, images = ResizeArray<string>(), ResizeArray<MediaRef>()
@@ -274,7 +298,7 @@ module private Mcp =
             | Some dir when bytes.Length > Spill.inlineLimit ->
                 Config.ensurePrivateDir dir
                 let id = $"mcp-{Guid.NewGuid():N}.txt"
-                Storage.atomicWrite (Path.Combine(dir, id)) (fun file -> file.Write bytes)
+                UnixFileStatus.atomicWrite (Path.Combine(dir, id)) false (fun file -> file.Write bytes)
                 Some id
             | _ -> None
 
@@ -493,11 +517,11 @@ type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
         |> List.filter (fun t -> matches t.qualifiedName || matches t.description)
         |> List.truncate (max 0 maxResults)
 
-    member _.CallTool(qualifiedName: string, rawArgs: string, ct: CancellationToken, ?filesDir: string) =
+    member _.CallTool(qualifiedName: string, arguments: JsonElement, ct: CancellationToken, ?filesDir: string) =
         match
             Config.mcpServerForTool config.mcpServers qualifiedName
             |> Option.bind (fun target -> servers |> List.tryFind (fun server -> server.Name = target.name)),
-            Mcp.arguments rawArgs
+            Mcp.arguments arguments
         with
         | None, _ -> Task.FromResult(Error "Unknown MCP server.")
         | _, Error e -> Task.FromResult(Error e)

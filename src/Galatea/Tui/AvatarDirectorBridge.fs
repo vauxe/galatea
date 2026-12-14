@@ -31,12 +31,12 @@ module internal AvatarDirectorBridge =
                 IsStreaming = true
                 StreamingChunkCount = input.StreamingChunkCount + 1
             }
-        | ServerEvent.ToolEvent(_, ToolEvent.Started _) ->
+        | ServerEvent.ToolEvent(_, _, _, ToolEvent.Started _) ->
             { input with
                 IsStreaming = false
                 IsRunningTool = true
             }
-        | ServerEvent.ToolEvent(_, ToolEvent.Finished result) ->
+        | ServerEvent.ToolEvent(_, _, _, ToolEvent.Finished result) ->
             { input with
                 IsRunningTool = false
                 HasError = result.output.isError
@@ -45,12 +45,15 @@ module internal AvatarDirectorBridge =
             { input with
                 CompactCompletedRevision = input.CompactCompletedRevision + 1
             }
+        | ServerEvent.MetadataChanged _
+        | ServerEvent.ChildrenChanged _
+        | ServerEvent.ProcsChanged _
         | ServerEvent.BoardPosted _
         | ServerEvent.EntryCommitted _ -> input
         | ServerEvent.ApprovalRequired _ -> { input with HasQuestion = true }
         | ServerEvent.ApprovalResolved _ -> { input with HasQuestion = false }
         | ServerEvent.Error _ -> { input with HasError = true }
-        | ServerEvent.Completed outcome ->
+        | ServerEvent.Completed { outcome = outcome } ->
             let idle = status SessionStatus.Idle input
 
             match outcome with

@@ -49,8 +49,14 @@ module Workspace =
         maxInlineBytes: int ->
             Result<TextSlice, string>
 
+    /// Filter absolute paths before opening either the scope or a descendant.
     val searchText:
-        root: string -> relScope: string -> pattern: string -> maxMatches: int -> Result<SearchMatch list, string>
+        root: string ->
+        relScope: string ->
+        pattern: string ->
+        maxMatches: int ->
+        allowPath: (string -> bool) option ->
+            Result<SearchMatch list, string>
 
     val readSpillOutput:
         filesDir: string ->

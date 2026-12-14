@@ -1,5 +1,6 @@
 namespace Galatea.Engine
 
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
@@ -24,18 +25,33 @@ type ReviewDecision =
         latencyMs: int64
     }
 
-type ReviewAction =
-    {
-        toolName: string
-        rawArgs: string
-        /// For shell.send this is the exact input to append to the process tail.
-        command: string option
-        cwd: string
-        targetPaths: string list
-        shellSendContext: ProcessContext option
-        callerIsSubAgent: bool
-        activeProcs: ProcessSummary list
-    }
+/// Paths retain their requested spelling, including links, until policy has checked both spellings.
+[<RequireQualifiedAccess; NoEquality; NoComparison>]
+type ToolAction =
+    | ReadList of path: string
+    | ReadText of path: string * startLine: int option * endLine: int option
+    | ReadSearch of path: string * pattern: string
+    | ReadOutput of id: string * startLine: int option * endLine: int option
+    | ReadImage of path: string
+    | Edit of EditRequest
+    | ShellExec of ExecRequest
+    | ShellSend of procId: string * input: string * eof: bool * waitMs: int * context: ProcessContext option
+    | ShellWait of procId: string * waitMs: int * stallTimeoutMs: int option
+    | ShellKill of procId: string
+    | BoardPeers
+    | BoardRead of afterSeq: int64
+    | BoardPost of text: string * mentions: string list
+    | AgentSpawn of requestedCwd: string * effective: SpawnRequest
+    | AgentSend of name: string * message: string
+    | AgentWait of names: string list option * mode: WaitMode * timeoutMs: int option
+    | AgentKill of name: string
+    | Note of content: string
+    | MemoryRead of MemoryScope
+    | MemoryUpdate of MemoryScope * sha256: string option * content: string
+    | AskUser of prompt: string
+    | WebFetch of System.Uri
+    | ToolSearch of query: string
+    | Mcp of McpToolInfo * arguments: JsonElement
 
 [<NoEquality; NoComparison>]
 type ReviewContext =
@@ -45,10 +61,12 @@ type ReviewContext =
         workspaceRoot: string
         addDirs: (string * bool) list
         sharedDir: string
-        worktreesDir: string
-        rootEntries: Entry list
-        modifiedFiles: string list
-        gitDirtyFiles: string list
+        callerIsSubAgent: bool
+        readOnly: bool
+        activeProcs: unit -> ProcessSummary list
+        rootEntries: unit -> Entry list
+        modifiedFiles: unit -> string list
+        gitDirtyFiles: CancellationToken -> Task<Result<string list, string>>
         filesDir: string
         config: AppConfig
         reviewSemaphore: SemaphoreSlim
@@ -58,14 +76,15 @@ type ReviewContext =
 
 module SafetyReview =
     val internal expand: home: string -> shared: string -> cwd: string -> value: string -> string
-    val internal targetsBoard: ReviewContext -> ReviewAction -> bool
-    val internal fast: ReviewContext -> ReviewAction -> bool
-    val checkStaticHardBlock: ctx: ReviewContext -> action: ReviewAction -> Result<unit, string>
+    val internal readOnlyPath: ReviewContext -> string -> bool
+    val internal allowSearchPath: ReviewContext -> automatic: bool -> (string -> bool)
+    val internal checkStaticHardBlock: ctx: ReviewContext -> action: ToolAction -> Result<unit, string>
     val isSafeCommand: safeCommands: string list -> command: string -> bool
     val isSensitiveForReviewerRead: home: string -> candidatePath: string -> bool
 
-    /// Auto policy. The caller owns approval, hooks and execution.
-    val review: ctx: ReviewContext -> action: ReviewAction -> ct: CancellationToken -> Task<ReviewDecision>
+    /// Apply invariants and autonomy policy, then audit the verdict. The caller owns approval, hooks and execution.
+    val decide:
+        ctx: ReviewContext -> autonomy: Autonomy -> action: ToolAction -> ct: CancellationToken -> Task<ReviewDecision>
 
     /// Run after pre_tool_use and immediately before execution. Any error requires fresh approval.
     val verifyInspectedFiles: inspected: InspectedFile list -> Result<unit, string>

@@ -6,7 +6,6 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea
 open Galatea.Core
 open Galatea.Engine.JsonPrimitives
 
@@ -16,12 +15,10 @@ type Bindings =
         meta: SessionMeta
         depth: int
         review: ReviewContext
-        rootEntries: unit -> Entry list
         readBoard: int64 -> BoardEntry list
         boardPeers: unit -> string list
         postBoard: string list -> string -> Task<Result<BoardEntry * string list * string list, string>>
         tracker: ModifiedTracker
-        dirtyFiles: CancellationToken -> Task<string list>
         processes: ProcessTable
         agents: AgentTree
         hostEnv: Map<string, string>
@@ -30,13 +27,6 @@ type Bindings =
         approve: ToolCall -> string -> CancellationToken -> Task<Result<unit, ToolExecution>>
         fetch: WebFetchRequest -> CancellationToken -> Task<Result<WebFetchResult, string>>
         spill: string -> byte[] -> Task<string>
-    }
-
-[<NoEquality; NoComparison>]
-type private Prepared =
-    {
-        action: ReviewAction
-        execute: ToolCall -> CancellationToken -> Task<ToolExecution>
     }
 
 let private output content =
@@ -72,36 +62,6 @@ let private milliseconds name root =
             invalid $"Invalid {name}."
         else
             int n)
-
-let private review (b: Bindings) action ct =
-    task {
-        let ctx = b.review
-
-        match b.meta.autonomy with
-        | (Autonomy.Full | Autonomy.Auto | Autonomy.Ask) when SafetyReview.targetsBoard ctx action ->
-            return ReviewVerdict.Deny "Use the board tool. The journal is engine-owned.", []
-        | Autonomy.Full -> return ReviewVerdict.Allow, []
-        | Autonomy.Auto
-        | Autonomy.Ask ->
-            match SafetyReview.checkStaticHardBlock ctx action with
-            | Error e -> return ReviewVerdict.AskUser e, []
-            | Ok() when b.meta.autonomy = Autonomy.Ask && action.toolName = "edit" ->
-                return ReviewVerdict.AskUser "Confirm edit.", []
-            | Ok() when SafetyReview.fast ctx action -> return ReviewVerdict.Allow, []
-            | Ok() when b.meta.autonomy = Autonomy.Ask -> return ReviewVerdict.AskUser "Confirm action.", []
-            | Ok() ->
-                let! dirty = b.dirtyFiles ct
-
-                let context =
-                    { ctx with
-                        rootEntries = b.rootEntries ()
-                        modifiedFiles = b.tracker.Snapshot()
-                        gitDirtyFiles = dirty
-                    }
-
-                let! decision = SafetyReview.review context action ct
-                return decision.verdict, decision.inspected
-    }
 
 let private postHook config hook answer (ct: CancellationToken) =
     task {
@@ -161,10 +121,365 @@ let private withFeedback b (answer: ToolOutput) feedback =
                     }
     }
 
-let private invoke b (call: ToolCall) prepared (ct: CancellationToken) =
-    task {
-        let action = prepared.action
+let private pathFrom b (value: string) =
+    if value.Length > 4096 || value.Split('/').Length > 256 then
+        invalid "Path too long."
 
+    SafetyReview.expand b.review.home b.review.sharedDir b.meta.cwd value
+
+let private read b root =
+    let path () = pathFrom b (getString "path" root)
+
+    let scope () =
+        pathFrom b (defaultArg (tryGetString "path" root) ".")
+
+    let start, finish = milliseconds "start_line" root, milliseconds "end_line" root
+
+    match getString "op" root with
+    | "list" -> ToolAction.ReadList(scope ())
+    | "search" -> ToolAction.ReadSearch(scope (), getString "pattern" root)
+    | "text" -> ToolAction.ReadText(path (), start, finish)
+    | "image" -> ToolAction.ReadImage(path ())
+    | "output" -> ToolAction.ReadOutput(Storage.safeName (getString "id" root), start, finish)
+    | _ -> invalid "Unknown read operation."
+
+let private edit b root =
+    let path = pathFrom b (getString "path" root)
+
+    let span item =
+        {
+            oldText = getString "old" item
+            newText = getString "new" item
+        }
+
+    let req =
+        match getString "op" root with
+        | "create" -> EditRequest.Create(path, getString "content" root)
+        | "delete" -> EditRequest.Delete path
+        | "replace" ->
+            match tryGetProperty "edits" root with
+            | Some _ when (tryGetProperty "old" root).IsSome || (tryGetProperty "new" root).IsSome ->
+                invalid "Use one edit form."
+            | Some itemsArray -> EditRequest.Replace(path, items span itemsArray)
+            | None -> EditRequest.Replace(path, [ span root ])
+        | _ -> invalid "Unknown edit operation."
+
+    ToolAction.Edit req
+
+let private shell b root =
+    let wait = defaultArg (milliseconds "wait_ms" root) 1000
+    let stall = milliseconds "stall_timeout_ms" root
+    let proc () = getString "proc_id" root
+
+    match getString "op" root with
+    | "exec" ->
+        let cwd = pathFrom b (defaultArg (tryGetString "cwd" root) ".")
+
+        let req =
+            {
+                cmd = getString "cmd" root
+                cwd = cwd
+                waitMs = wait
+                pty = flagArg "pty" root
+                background = flagArg "background" root
+                notifyAfterMs = milliseconds "notify_after_ms" root
+                stallTimeoutMs = stall
+                env = Map.add "GALATEA_SHARED" b.review.sharedDir b.shellEnv
+                logDir = b.review.filesDir
+            }
+
+        ToolAction.ShellExec req
+    | "send" ->
+        let id = proc ()
+        let input = defaultArg (tryGetString "input" root) ""
+        ToolAction.ShellSend(id, input, flagArg "eof" root, wait, b.processes.TryGetContext id)
+    | "wait" -> ToolAction.ShellWait(proc (), wait, stall)
+    | "kill" -> ToolAction.ShellKill(proc ())
+    | _ -> invalid "Unknown shell operation."
+
+let private board root =
+    match getString "op" root with
+    | "peers" -> ToolAction.BoardPeers
+    | "read" ->
+        let after = tryGetInt64 "after_seq" root |> Option.defaultValue 0L
+
+        if after < 0L then
+            invalid "Expected a nonnegative after_seq."
+
+        ToolAction.BoardRead after
+    | "post" -> ToolAction.BoardPost(getString "text" root, listOrEmpty "mentions" asString root)
+    | _ -> invalid "Unknown board operation."
+
+let private agent b (root: JsonElement) =
+    if root.TryGetProperty "cleanup_worktree" |> fst then
+        invalid "Unsupported agent parameter: cleanup_worktree."
+
+    let op = getString "op" root
+    let name () = getString "name" root
+
+    match op with
+    | "spawn" ->
+        let req =
+            {
+                name = name ()
+                task = getString "task" root
+                template = tryGetString "template" root
+                worktree = flagArg "worktree" root
+                context =
+                    match tryGetString "context" root with
+                    | None
+                    | Some "fresh" -> SpawnContext.Fresh
+                    | Some "fork" -> SpawnContext.Fork
+                    | Some _ -> invalid "Invalid spawn context."
+                cwd = tryGetString "cwd" root |> Option.map (pathFrom b)
+                model = tryGetString "model" root
+                readOnly = flagArg "readonly" root
+                autonomy = tryGetString "autonomy" root |> Option.map Config.parseAutonomy
+            }
+
+        let effective = b.agents.PrepareSpawn req |> Result.defaultWith invalid
+        ToolAction.AgentSpawn(defaultArg req.cwd b.meta.cwd, effective)
+    | "send" -> ToolAction.AgentSend(name (), getString "message" root)
+    | "kill" -> ToolAction.AgentKill(name ())
+    | "wait" ->
+        let names = tryGetProperty "names" root |> Option.map (items asString)
+        let timeout = milliseconds "timeout_ms" root
+
+        let mode =
+            match tryGetString "mode" root with
+            | None
+            | Some "any" -> WaitMode.Any
+            | Some "all" -> WaitMode.All
+            | Some _ -> invalid "Invalid wait mode."
+
+        ToolAction.AgentWait(names, mode, timeout)
+    | _ -> invalid "Unknown agent operation."
+
+let private memory b root =
+    let scope =
+        match getString "scope" root with
+        | "user" -> MemoryScope.User
+        | "project" -> MemoryScope.Project(Memory.projectIdForWorkspace b.meta.cwd)
+        | _ -> invalid "Invalid memory scope."
+
+    match getString "op" root with
+    | "read" -> ToolAction.MemoryRead scope
+    | "update" -> ToolAction.MemoryUpdate(scope, tryGetString "sha256" root, getString "content" root)
+    | _ -> invalid "Invalid memory operation."
+
+let private processReply =
+    function
+    | Error e -> error e
+    | Ok(r: ProcessReply) ->
+        let status =
+            match r.status with
+            | ProcessStatus.Running -> "running"
+            | ProcessStatus.Stalled -> "stalled"
+            | ProcessStatus.Exited n -> $"exited {n}"
+
+        let content =
+            json (fun w ->
+                str w "proc_id" r.procId
+                str w "status" status
+                str w "output" r.output
+                flag w "truncated" r.truncated
+                str w "log" (Path.GetFileName r.logPath))
+
+        reply content
+
+let private boardPage b after =
+    let entries = b.readBoard after
+    // Keep a complete JSON page and cursor even when large posts would trigger a tool spill.
+    let rec page count =
+        let batch = List.truncate count entries
+        let last = batch |> List.tryLast |> Option.map _.seq |> Option.defaultValue after
+
+        let bytes =
+            writeBytes (fun w ->
+                objects w "entries" batch BoardEntry.write
+                number w "last_seq" last
+                flag w "truncated" (batch.Length < entries.Length))
+
+        if bytes.Length > Spill.inlineLimit && batch.Length > 1 then
+            page (batch.Length / 2)
+        else
+            reply (Encoding.UTF8.GetString bytes)
+
+    page 64
+
+let private execute b call action approved ct =
+    task {
+        let files = b.review.filesDir
+        let relative path = Path.GetRelativePath("/", path)
+
+        let show text truncated =
+            if truncated then text + "\n[truncated]" else text
+
+        let slice response =
+            response |> Result.map (fun (s: TextSlice) -> show s.text s.truncated) |> result
+
+        let memoryText (s: MemorySnapshot) = s.sha256 + "\n" + s.content
+
+        match action with
+        | ToolAction.ReadList path ->
+            return
+                Workspace.listDir "/" (relative path) 512
+                |> Result.map (fun r -> show (String.concat "\n" r.entries) r.truncated)
+                |> result
+        | ToolAction.ReadText(path, start, finish) ->
+            return Workspace.readText "/" (relative path) start finish 32768 |> slice
+        | ToolAction.ReadOutput(id, start, finish) ->
+            return Workspace.readSpillOutput files id start finish 32768 |> slice
+        | ToolAction.ReadSearch(path, pattern) ->
+            let automatic = b.meta.autonomy <> Autonomy.Full && not approved
+            let allow = SafetyReview.allowSearchPath b.review automatic
+
+            return
+                Workspace.searchText "/" (relative path) pattern 100 (Some allow)
+                |> Result.map (List.map (fun m -> $"{m.path}:{m.line}: {m.text}") >> String.concat "\n")
+                |> result
+        | ToolAction.ReadImage path ->
+            match Workspace.readImage "/" (relative path) files (8 * 1024 * 1024) with
+            | Error e -> return error e
+            | Ok image ->
+                return
+                    ToolExecution.Replied
+                        { output image.fileId with
+                            images = [ image ]
+                        }
+        | ToolAction.Edit req ->
+            let target, change =
+                match req with
+                | EditRequest.Create(path, content) -> path, EditRequest.Create(relative path, content)
+                | EditRequest.Delete path -> path, EditRequest.Delete(relative path)
+                | EditRequest.Replace(path, edits) -> path, EditRequest.Replace(relative path, edits)
+
+            if SafetyReview.readOnlyPath b.review target then
+                return error "Read-only directory."
+            else
+                return Workspace.edit "/" b.tracker change |> result
+        | ToolAction.ShellExec req ->
+            let! response = b.processes.Exec(req, ct)
+            return processReply response
+        | ToolAction.ShellSend(id, input, eof, wait, _) ->
+            let! response = b.processes.Send(id, input, eof, wait, ct)
+            return processReply response
+        | ToolAction.ShellWait(id, wait, stall) ->
+            let! response = b.processes.Wait(id, wait, stall, ct)
+            return processReply response
+        | ToolAction.ShellKill id ->
+            let! killed = b.processes.Kill(id, 200)
+            return result (Result.map (fun () -> "Killed.") killed)
+        | ToolAction.BoardPeers -> return reply (json (fun w -> strings w "peers" (b.boardPeers ())))
+        | ToolAction.BoardRead after -> return boardPage b after
+        | ToolAction.BoardPost(text, mentions) ->
+            let! posted = b.postBoard mentions text
+
+            return
+                posted
+                |> Result.map (fun (entry, notified, offline) ->
+                    json (fun w ->
+                        number w "seq" entry.seq
+                        strings w "notified" notified
+                        strings w "offline" offline))
+                |> result
+        | ToolAction.AgentSpawn(requested, req) ->
+            let! child = b.agents.SpawnPrepared(requested, req)
+
+            return
+                child
+                |> Result.map (fun m ->
+                    json (fun w ->
+                        str w "name" req.name
+                        str w "session_id" m.id
+
+                        m.worktree
+                        |> Option.iter (fun t ->
+                            str w "branch" t.branch
+                            str w "worktree_path" t.path)))
+                |> result
+        | ToolAction.AgentSend(name, text) ->
+            let! sent = b.agents.Send(name, text)
+            return result (Result.map (fun () -> "OK") sent)
+        | ToolAction.AgentKill name ->
+            let! killed = b.agents.Kill name
+            return result (Result.map (fun () -> "OK") killed)
+        | ToolAction.AgentWait(names, mode, timeout) ->
+            let! answers = b.agents.Wait(names, mode, timeout, ct)
+
+            return
+                reply (
+                    json (fun w ->
+                        objects w "completed" answers (fun w (name, outcome) ->
+                            str w "name" name
+
+                            match outcome with
+                            | Outcome.Finished s -> str w "answer" s
+                            | Outcome.Failed e
+                            | Outcome.NeedsUser e -> str w "error" e
+                            | Outcome.Cancelled -> str w "error" "Cancelled"
+                            | Outcome.Exhausted -> str w "error" "Exhausted"))
+                )
+        | ToolAction.Note _ -> return reply "Saved."
+        | ToolAction.MemoryRead scope -> return Memory.read b.review.home scope |> Result.map memoryText |> result
+        | ToolAction.MemoryUpdate(scope, hash, content) ->
+            match Memory.update b.review.home scope hash content with
+            | Ok s -> return reply (memoryText s)
+            | Error(MemoryError.Conflict s) -> return error ("Conflict. Latest memory: " + memoryText s)
+            | Error MemoryError.TooLarge -> return error "Memory exceeds 8 KiB."
+            | Error(MemoryError.Failed e) -> return error e
+        | ToolAction.AskUser prompt ->
+            let! response = b.approve call prompt ct
+
+            return
+                match response with
+                | Ok() -> reply "Confirmed."
+                | Error refused -> refused
+        | ToolAction.WebFetch uri ->
+            let allow = Web.isHostAllowlisted b.review.config.webFetchAllowlist
+
+            let req =
+                {
+                    url = uri.AbsoluteUri
+                    timeoutMs = None
+                    maxInlineBytes = Spill.inlineLimit
+                    filesDir = Some b.review.filesDir
+                    allowedHost =
+                        if b.meta.autonomy <> Autonomy.Full && allow uri then
+                            Some allow
+                        else
+                            None
+                }
+
+            let! fetched = b.fetch req ct
+
+            return
+                match fetched with
+                | Error e -> error e
+                | Ok r ->
+                    ToolExecution.Replied
+                        { output r.content with
+                            spillId = r.spillId
+                            isError = r.statusCode >= 400
+                        }
+        | ToolAction.ToolSearch query ->
+            return
+                b.mcp.SearchTools(query, 32)
+                |> List.filter (fun t -> not b.meta.readOnly || t.readOnly)
+                |> List.map (fun t -> t.qualifiedName + " " + t.description)
+                |> String.concat "\n"
+                |> reply
+        | ToolAction.Mcp(info, arguments) ->
+            let! response = b.mcp.CallTool(info.qualifiedName, arguments, ct, filesDir = files)
+
+            return
+                match response with
+                | Ok output -> ToolExecution.Replied output
+                | Error e -> error e
+    }
+
+let private invoke b (call: ToolCall) action (ct: CancellationToken) =
+    task {
         let hook =
             {
                 hostEnv = b.hostEnv
@@ -174,20 +489,25 @@ let private invoke b (call: ToolCall) prepared (ct: CancellationToken) =
             }
 
         let config = b.review.config
-        let ask reason = b.approve call reason ct
+
+        let ask reason =
+            task {
+                let! answer = b.approve call reason ct
+                return Result.map (fun () -> true) answer
+            }
 
         try
-            let! verdict, inspected = review b action ct
+            let! decision = SafetyReview.decide b.review b.meta.autonomy action ct
 
             let! permission =
-                match verdict with
+                match decision.verdict with
                 | ReviewVerdict.Deny reason -> doneWith (Error(error reason))
                 | ReviewVerdict.AskUser reason -> ask reason
-                | ReviewVerdict.Allow -> doneWith (Ok())
+                | ReviewVerdict.Allow -> doneWith (Ok false)
 
             match permission with
             | Error refused -> return refused
-            | Ok() ->
+            | Ok approved ->
                 let! pre = Hooks.runPreToolUse config hook ct
 
                 match pre with
@@ -195,15 +515,15 @@ let private invoke b (call: ToolCall) prepared (ct: CancellationToken) =
                 | HookOutcome.Allow feedback
                 | HookOutcome.Warn feedback ->
                     let! verified =
-                        match SafetyReview.verifyInspectedFiles inspected with
-                        | Ok() -> doneWith (Ok())
+                        match SafetyReview.verifyInspectedFiles decision.inspected with
+                        | Ok() -> doneWith (Ok approved)
                         | Error reason -> ask reason
 
                     match verified with
                     | Error refused -> return refused
-                    | Ok() ->
+                    | Ok approved ->
                         ct.ThrowIfCancellationRequested()
-                        let! execution = prepared.execute call ct
+                        let! execution = execute b call action approved ct
 
                         match execution with
                         | ToolExecution.NeedsUser _ -> return execution
@@ -228,423 +548,6 @@ let private invoke b (call: ToolCall) prepared (ct: CancellationToken) =
         | :? InvalidDataException
         | :? UnauthorizedAccessException
         | :? ArgumentException as ex -> return error ex.Message
-    }
-
-let private pathFrom b (value: string) =
-    if value.Length > 4096 || value.Split('/').Length > 256 then
-        invalid "Path too long."
-
-    SafetyReview.expand b.review.home b.review.sharedDir b.meta.cwd value
-
-let private read b action root =
-    let op = getString "op" root
-    let files = b.review.filesDir
-
-    let path =
-        match op with
-        | "output" ->
-            let id = Storage.safeName (getString "id" root)
-
-            if id.Equals("review.log", StringComparison.OrdinalIgnoreCase) then
-                invalid "Cannot read the safety review log."
-
-            Path.Combine(files, id)
-        | "list"
-        | "search" -> pathFrom b (defaultArg (tryGetString "path" root) ".")
-        | "text"
-        | "image" -> pathFrom b (getString "path" root)
-        | _ -> invalid "Unknown read operation."
-
-    let audit = Path.Combine(files, "review.log")
-
-    if
-        path.Equals(audit, StringComparison.OrdinalIgnoreCase)
-        || (op = "search" && HostPaths.protects path audit)
-    then
-        invalid "Cannot read the safety review log."
-
-    let relative = Path.GetRelativePath("/", path)
-    let start, finish = milliseconds "start_line" root, milliseconds "end_line" root
-    let pattern = if op = "search" then getString "pattern" root else ""
-
-    let show text truncated =
-        if truncated then text + "\n[truncated]" else text
-
-    let execute _ =
-        match op with
-        | "list" ->
-            Workspace.listDir "/" relative 512
-            |> Result.map (fun r -> show (String.concat "\n" r.entries) r.truncated)
-            |> result
-        | "search" ->
-            Workspace.searchText "/" relative pattern 100
-            |> Result.map (List.map (fun m -> $"{m.path}:{m.line}: {m.text}") >> String.concat "\n")
-            |> result
-        | "image" ->
-            match Workspace.readImage "/" relative files (8 * 1024 * 1024) with
-            | Error e -> error e
-            | Ok image ->
-                ToolExecution.Replied
-                    { output image.fileId with
-                        images = [ image ]
-                    }
-        | _ ->
-            let slice =
-                if op = "output" then
-                    Workspace.readSpillOutput files (Path.GetFileName path) start finish 32768
-                else
-                    Workspace.readText "/" relative start finish 32768
-
-            slice |> Result.map (fun s -> show s.text s.truncated) |> result
-        |> doneWith
-
-    {
-        action = { action with targetPaths = [ path ] }
-        execute = fun _ -> execute
-    }
-
-let private edit b action root =
-    let target = pathFrom b (getString "path" root)
-    let path = Path.GetRelativePath("/", target)
-
-    let span item =
-        {
-            oldText = getString "old" item
-            newText = getString "new" item
-        }
-
-    let req =
-        match getString "op" root with
-        | "create" -> EditRequest.Create(path, getString "content" root)
-        | "delete" -> EditRequest.Delete path
-        | "replace" ->
-            match tryGetProperty "edits" root with
-            | Some _ when (tryGetProperty "old" root).IsSome || (tryGetProperty "new" root).IsSome ->
-                invalid "Use one edit form."
-            | Some itemsArray -> EditRequest.Replace(path, items span itemsArray)
-            | None -> EditRequest.Replace(path, [ span root ])
-        | _ -> invalid "Unknown edit operation."
-
-    let execute _ =
-        if List.exists (fun (dir, ro) -> ro && HostPaths.protects dir target) b.meta.addDirs then
-            error "Read-only directory."
-        else
-            Workspace.edit "/" b.tracker req |> result
-        |> doneWith
-
-    {
-        action = { action with targetPaths = [ target ] }
-        execute = fun _ -> execute
-    }
-
-let private shell b (action: ReviewAction) root =
-    let wait = defaultArg (milliseconds "wait_ms" root) 1000
-    let stall = milliseconds "stall_timeout_ms" root
-    let table = b.processes
-
-    let collect start ct =
-        task {
-            let! response = start ct
-
-            match response with
-            | Error e -> return error e
-            | Ok(r: ProcessReply) ->
-                let status =
-                    match r.status with
-                    | ProcessStatus.Running -> "running"
-                    | ProcessStatus.Stalled -> "stalled"
-                    | ProcessStatus.Exited n -> $"exited {n}"
-
-                let content =
-                    json (fun w ->
-                        str w "proc_id" r.procId
-                        str w "status" status
-                        str w "output" r.output
-                        flag w "truncated" r.truncated
-                        str w "log" (Path.GetFileName r.logPath))
-
-                return reply content
-        }
-
-    let op = getString "op" root
-    let action = { action with toolName = "shell." + op }
-    let proc () = getString "proc_id" root
-
-    match op with
-    | "exec" ->
-        let cwd = pathFrom b (defaultArg (tryGetString "cwd" root) ".")
-
-        let req =
-            {
-                cmd = getString "cmd" root
-                cwd = cwd
-                waitMs = wait
-                pty = flagArg "pty" root
-                background = flagArg "background" root
-                notifyAfterMs = milliseconds "notify_after_ms" root
-                stallTimeoutMs = stall
-                env = Map.add "GALATEA_SHARED" b.review.sharedDir b.shellEnv
-                logDir = b.review.filesDir
-            }
-
-        {
-            action =
-                { action with
-                    command = Some req.cmd
-                    cwd = cwd
-                    targetPaths = [ cwd ]
-                }
-            execute = fun _ -> collect (fun ct -> table.Exec(req, ct))
-        }
-    | "send" ->
-        let id, input, eof =
-            proc (), defaultArg (tryGetString "input" root) "", flagArg "eof" root
-
-        {
-            action =
-                { action with
-                    command = Some input
-                    shellSendContext = table.TryGetContext id
-                }
-            execute = fun _ -> collect (fun ct -> table.Send(id, input, eof, wait, ct))
-        }
-    | "wait" ->
-        let id = proc ()
-
-        {
-            action = action
-            execute = fun _ -> collect (fun ct -> table.Wait(id, wait, stall, ct))
-        }
-    | "kill" ->
-        let id = proc ()
-
-        {
-            action = action
-            execute =
-                fun _ _ -> task { let! r = table.Kill(id, 200) in return result (Result.map (fun () -> "Killed.") r) }
-        }
-    | _ -> invalid "Unknown shell operation."
-
-let private board b action root =
-    let execute =
-        match getString "op" root with
-        | "peers" -> fun () -> doneWith (reply (json (fun w -> strings w "peers" (b.boardPeers ()))))
-        | "read" ->
-            let after = tryGetInt64 "after_seq" root |> Option.defaultValue 0L
-
-            if after < 0L then
-                invalid "Expected a nonnegative after_seq."
-
-            fun () ->
-                let entries = b.readBoard after
-                // Keep a complete JSON page and cursor even when large posts would trigger a tool spill.
-                let rec page count =
-                    let batch = List.truncate count entries
-                    let last = batch |> List.tryLast |> Option.map _.seq |> Option.defaultValue after
-
-                    let bytes =
-                        writeBytes (fun w ->
-                            objects w "entries" batch BoardEntry.write
-                            number w "last_seq" last
-                            flag w "truncated" (batch.Length < entries.Length))
-
-                    if bytes.Length > Spill.inlineLimit && batch.Length > 1 then
-                        page (batch.Length / 2)
-                    else
-                        reply (Encoding.UTF8.GetString bytes)
-
-                doneWith (page 64)
-        | "post" ->
-            let text = getString "text" root
-            let mentions = listOrEmpty "mentions" asString root
-
-            fun () ->
-                task {
-                    let! posted = b.postBoard mentions text
-
-                    return
-                        posted
-                        |> Result.map (fun (entry, notified, offline) ->
-                            json (fun w ->
-                                number w "seq" entry.seq
-                                strings w "notified" notified
-                                strings w "offline" offline))
-                        |> result
-                }
-        | _ -> invalid "Unknown board operation."
-
-    {
-        action = action
-        execute = fun _ _ -> execute ()
-    }
-
-let private agent b (action: ReviewAction) root =
-    let op = getString "op" root
-    let action = { action with toolName = "agent." + op }
-    let name () = getString "name" root
-
-    match op with
-    | "spawn" ->
-        let req =
-            {
-                name = name ()
-                task = getString "task" root
-                template = tryGetString "template" root
-                worktree = flagArg "worktree" root
-                context =
-                    match tryGetString "context" root with
-                    | None
-                    | Some "fresh" -> SpawnContext.Fresh
-                    | Some "fork" -> SpawnContext.Fork
-                    | Some _ -> invalid "Invalid spawn context."
-                cwd = tryGetString "cwd" root |> Option.map (pathFrom b)
-                model = tryGetString "model" root
-                readOnly = flagArg "readonly" root
-                autonomy = tryGetString "autonomy" root |> Option.map Config.parseAutonomy
-            }
-
-        let execute _ =
-            task {
-                let! child = b.agents.Spawn req
-
-                return
-                    child
-                    |> Result.map (fun m ->
-                        json (fun w ->
-                            str w "name" req.name
-                            str w "session_id" m.id
-
-                            m.worktree
-                            |> Option.iter (fun t ->
-                                str w "branch" t.branch
-                                str w "worktree_path" t.path)))
-                    |> result
-            }
-
-        {
-            action =
-                { action with
-                    targetPaths = [ defaultArg req.cwd b.meta.cwd ]
-                }
-            execute = fun _ -> execute
-        }
-    | "send"
-    | "kill" ->
-        let id = name ()
-
-        let perform =
-            if op = "send" then
-                let text = getString "message" root
-                fun () -> b.agents.Send(id, text)
-            else
-                let cleanup = flagArg "cleanup_worktree" root
-                fun () -> b.agents.Kill(id, cleanup)
-
-        {
-            action = action
-            execute = fun _ _ -> task { let! r = perform () in return result (Result.map (fun () -> "OK") r) }
-        }
-    | "wait" ->
-        let names = tryGetProperty "names" root |> Option.map (items asString)
-        let timeout = milliseconds "timeout_ms" root
-
-        let mode =
-            match tryGetString "mode" root with
-            | None
-            | Some "any" -> WaitMode.Any
-            | Some "all" -> WaitMode.All
-            | Some _ -> invalid "Invalid wait mode."
-
-        let execute ct =
-            task {
-                let! answers = b.agents.Wait(names, mode, timeout, ct)
-
-                return
-                    reply (
-                        json (fun w ->
-                            objects w "completed" answers (fun w (name, outcome) ->
-                                str w "name" name
-
-                                match outcome with
-                                | Outcome.Finished s -> str w "answer" s
-                                | Outcome.Failed e
-                                | Outcome.NeedsUser e -> str w "error" e
-                                | Outcome.Cancelled -> str w "error" "Cancelled"
-                                | Outcome.Exhausted -> str w "error" "Exhausted"))
-                    )
-            }
-
-        {
-            action = action
-            execute = fun _ -> execute
-        }
-    | _ -> invalid "Unknown agent operation."
-
-let private memory b action root =
-    let scope =
-        match getString "scope" root with
-        | "user" -> MemoryScope.User
-        | "project" -> MemoryScope.Project(Memory.projectIdForWorkspace b.meta.cwd)
-        | _ -> invalid "Invalid memory scope."
-
-    let show (s: MemorySnapshot) = s.sha256 + "\n" + s.content
-    let home = b.review.home
-
-    let execute =
-        match getString "op" root with
-        | "read" -> fun _ -> Memory.read home scope |> Result.map show |> result
-        | "update" when b.meta.readOnly -> fun _ -> error "Read-only session."
-        | "update" ->
-            let hash, content = tryGetString "sha256" root, getString "content" root
-
-            fun _ ->
-                match Memory.update home scope hash content with
-                | Ok s -> reply (show s)
-                | Error(MemoryError.Conflict s) -> error ("Conflict. Latest memory: " + show s)
-                | Error MemoryError.TooLarge -> error "Memory exceeds 8 KiB."
-                | Error(MemoryError.Failed e) -> error e
-        | _ -> invalid "Invalid memory operation."
-
-    {
-        action = action
-        execute = fun _ -> execute >> doneWith
-    }
-
-let private web b action root =
-    let uri = Web.sanitizeUri (getString "url" root) |> Result.defaultWith invalid
-    let allow = Web.isHostAllowlisted b.review.config.webFetchAllowlist
-
-    let req =
-        {
-            url = uri.AbsoluteUri
-            timeoutMs = None
-            maxInlineBytes = Spill.inlineLimit
-            filesDir = Some b.review.filesDir
-            allowedHost =
-                if b.meta.autonomy <> Autonomy.Full && allow uri then
-                    Some allow
-                else
-                    None
-        }
-
-    let execute ct =
-        task {
-            let! fetched = b.fetch req ct
-
-            return
-                match fetched with
-                | Error e -> error e
-                | Ok r ->
-                    ToolExecution.Replied
-                        { output r.content with
-                            spillId = r.spillId
-                            isError = r.statusCode >= 400
-                        }
-        }
-
-    {
-        action = action
-        execute = fun _ -> execute
     }
 
 let private schema ops fields =
@@ -677,8 +580,7 @@ let private schema ops fields =
             | "worktree"
             | "pty"
             | "background"
-            | "eof"
-            | "cleanup_worktree" -> """{"type":"boolean"}"""
+            | "eof" -> """{"type":"boolean"}"""
             | "after_seq"
             | "start_line"
             | "end_line"
@@ -714,7 +616,6 @@ let private schema ops fields =
         flag w "additionalProperties" false)
 
 let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
-    let root = b.depth = 0
     let canWrite = not b.meta.readOnly
 
     let mcp =
@@ -722,56 +623,20 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
         |> List.filter (fun t -> canWrite || t.readOnly)
         |> List.sortBy _.qualifiedName
 
-    let tool name concurrency schema prepare =
-        let decode (raw: string) =
-            let action =
-                {
-                    toolName = name
-                    rawArgs = raw
-                    command = None
-                    cwd = b.meta.cwd
-                    targetPaths = []
-                    shellSendContext = None
-                    callerIsSubAgent = not root
-                    activeProcs = b.processes.ListActive()
-                }
-
-            Storage.protect (fun () ->
-                parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes raw)) (fun args ->
-                    let prepared = prepare action args
-                    // Keep both spellings so aliases cannot evade a sensitive-path check.
-                    let targets =
-                        prepared.action.targetPaths
-                        |> List.collect (fun path ->
-                            let real = HostPaths.resolveRealPath path |> Result.defaultWith invalid
-                            if path = real then [ path ] else [ path; real ])
-
-                    { prepared with
-                        action =
-                            { prepared.action with
-                                targetPaths = targets
-                            }
-                    }))
-            |> Result.bind id
-
+    let tool name concurrency schema decode =
         let def =
             {
                 spec = { name = name; schema = schema }
                 concurrency = concurrency
-                decode = decode
+                decode =
+                    fun raw ->
+                        Storage.protect (fun () ->
+                            parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes raw)) (fun args ->
+                                struct (raw, decode args)))
+                        |> Result.bind id
             }
 
-        bind
-            def
-            (Some(fun id prepared ->
-                invoke
-                    b
-                    {
-                        id = id
-                        name = name
-                        args = prepared.action.rawArgs
-                    }
-                    prepared))
+        bind def (Some(fun id struct (raw, action) -> invoke b { id = id; name = name; args = raw } action))
         |> Option.get
 
     [
@@ -786,75 +651,35 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
                     "exec send wait kill"
                     "cmd cwd wait_ms pty background notify_after_ms stall_timeout_ms proc_id input eof")
                 (shell b)
-        tool "board" Serial (schema "read post peers" "after_seq text mentions") (board b)
+        tool "board" Serial (schema "read post peers" "after_seq text mentions") board
         if b.depth < Agents.maxDepth then
             tool
                 "agent"
                 Serial
                 (schema
                     "spawn send wait kill"
-                    "name task template context worktree cwd model readonly autonomy message names mode timeout_ms cleanup_worktree")
+                    "name task template context worktree cwd model readonly autonomy message names mode timeout_ms")
                 (agent b)
-        tool "note" Serial (schema "" "!content") (fun action args ->
+        tool "note" Serial (schema "" "!content") (fun args ->
             let text = getString "content" args
 
             if Encoding.UTF8.GetByteCount text > 4096 || args.GetPropertyCount() <> 1 then
                 invalid "Expected only content, up to 4 KiB."
 
-            {
-                action = action
-                execute = fun _ _ -> doneWith (reply "Saved.")
-            })
-        if root then
-            let ops = if canWrite then "read update" else "read"
-            tool "memory" Serial (schema ops "!scope content sha256") (memory b)
+            ToolAction.Note text)
+        let ops = if canWrite then "read update" else "read"
+        tool Agents.memoryTool Serial (schema ops "!scope content sha256") (memory b)
+        tool Agents.askUserTool Serial (schema "" "!prompt") (getString "prompt" >> ToolAction.AskUser)
 
-            tool "ask_user" Serial (schema "" "!prompt") (fun action args ->
-                let prompt = getString "prompt" args
+        tool "web_fetch" Parallel (schema "" "!url") (fun args ->
+            Web.sanitizeUri (getString "url" args)
+            |> Result.defaultWith invalid
+            |> ToolAction.WebFetch)
 
-                {
-                    action = action
-                    execute =
-                        fun call ct ->
-                            task {
-                                let! response = b.approve call prompt ct
-
-                                return
-                                    match response with
-                                    | Ok() -> reply "Confirmed."
-                                    | Error refused -> refused
-                            }
-                })
-        tool "web_fetch" Parallel (schema "" "!url") (web b)
         if not mcp.IsEmpty then
-            tool "tool_search" Serial (schema "" "!query") (fun action args ->
-                let query = getString "query" args
+            tool "tool_search" Serial (schema "" "!query") (getString "query" >> ToolAction.ToolSearch)
 
-                {
-                    action = action
-                    execute =
-                        fun _ _ ->
-                            b.mcp.SearchTools(query, 32)
-                            |> List.filter (fun t -> canWrite || t.readOnly)
-                            |> List.map (fun t -> t.qualifiedName + " " + t.description)
-                            |> String.concat "\n"
-                            |> reply
-                            |> doneWith
-                })
         for t in mcp do
-            tool t.qualifiedName Serial t.inputSchema (fun action _ ->
-                {
-                    action = action
-                    execute =
-                        fun _ ct ->
-                            task {
-                                let! r =
-                                    b.mcp.CallTool(t.qualifiedName, action.rawArgs, ct, filesDir = b.review.filesDir)
-
-                                return
-                                    match r with
-                                    | Ok output -> ToolExecution.Replied output
-                                    | Error e -> error e
-                            }
-                })
+            tool t.qualifiedName Serial t.inputSchema (fun args -> ToolAction.Mcp(t, args.Clone()))
     ]
+    |> List.filter (fun t -> b.depth = 0 || not (Agents.rootOnly.Contains (toolSpec t).name))

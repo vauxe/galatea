@@ -62,8 +62,7 @@ let private session (tmp: TempDir) =
             updatedAt = DateTimeOffset.UtcNow
         }
 
-    use writer = SessionWriter.Open(tmp.Root, m.id) |> ok
-    writer.WriteMeta m
+    use _writer = SessionWriter.Create(tmp.Root, m) |> ok
     m
 
 let private spawn name =
@@ -98,17 +97,18 @@ let tests =
                     let controls = Collections.Generic.Dictionary<string, ChildCommand -> bool>()
                     let register (m: SessionMeta) push = controls.Add(m.title, push)
 
-                    let run (m: SessionMeta) (drain: unit -> string list) (token: CancellationToken) =
+                    let run (m: SessionMeta) (child: ChildControl) (token: CancellationToken) =
                         task {
-                            use writer = SessionWriter.Open(tmp.Root, m.id, keepStreamOpen = false) |> ok
-                            let input = drain () |> List.exactlyOne
+                            let drain = child.Drain
+                            use writer = SessionWriter.OpenExisting(tmp.Root, m.id) |> ok |> fst
+                            let input = drain DrainMode.Continue |> List.exactlyOne
                             let! _ = writer.Append(Event.Input(Notice, input, []))
 
                             if Interlocked.Increment(&started) = count then
                                 ready.SetResult()
 
                             do! release.Task.WaitAsync token
-                            Expect.equal (drain ()) [ "broadcast"; "[from parent]: ping" ] m.title
+                            Expect.equal (drain DrainMode.Continue) [ "broadcast"; "[from parent]: ping" ] m.title
                             let! _ = writer.Append(Event.ModelTurn(TurnContent.FinalText [], None))
                             return Outcome.Finished input
                         }
@@ -161,10 +161,13 @@ PATH=${PATH#*:}
 case " $* " in
   *" worktree add "*)
     git "$@" || exit $?
+    if [ -e fail-add ]; then exit 1; fi
     echo started >> started
     while [ ! -e release ]; do /bin/sleep 0.01; done
     exit 0
     ;;
+  *" worktree remove "*) if [ -e fail-add ]; then exit 1; fi ;;
+  *" worktree prune "*) echo prune >> pruned ;;
 esac
 exec git "$@"
 """
@@ -173,9 +176,9 @@ exec git "$@"
                     let host = env.Add("PATH", tmp.Path "bin" + ":" + env["PATH"])
                     let ready = signal<unit>()
 
-                    let run _ (drain: unit -> string list) token =
+                    let run _ (drain: DrainMode -> string list) token =
                         task {
-                            ignore (drain ())
+                            ignore (drain DrainMode.Continue)
                             ready.SetResult()
                             do! Task.Delay(Timeout.Infinite, token)
                             return Outcome.Cancelled
@@ -204,7 +207,7 @@ exec git "$@"
                         Expect.equal duplicate (Error "Name already in use. Use send.") "pending duplicate"
                         let! pending = tree.Wait(None, WaitMode.Any, Some 0, ct).WaitAsync timeout
                         Expect.isEmpty pending "wait remains responsive"
-                        let! killed = tree.Kill("live", false).WaitAsync timeout
+                        let! killed = tree.Kill("live").WaitAsync timeout
                         ok killed
                         do! tree.StopAsync().WaitAsync timeout
                     finally
@@ -230,12 +233,36 @@ exec git "$@"
                                 (fun _ -> Task.FromResult((File.ReadAllLines(tmp.Path "repo/started")).Length = 3))
                                 "checkout created before cancellation"
 
+                        let checkout = Directory.GetDirectories(tmp.Path "worktrees") |> Array.exactlyOne
+                        File.WriteAllText(Path.Combine(checkout, "partial"), "incomplete")
                         stopped.Cancel()
                         let! cancelled = pending.WaitAsync timeout
                         Expect.equal cancelled (Error "Parent stopped.") "cancellation while git is running"
                         Expect.isEmpty (Directory.GetDirectories(tmp.Path "worktrees")) "cancelled checkout removed"
                     finally
                         tmp.Write "repo/release" "" |> ignore
+
+                    tmp.Write "repo/fail-add" "" |> ignore
+                    let! failed = Agents.createWorktree tmp.Root m.cwd "failed" None host ct
+                    Expect.isError failed "add failed after writing the checkout"
+                    Expect.isEmpty (Directory.GetDirectories(tmp.Path "worktrees")) "partial directory removed"
+                    Expect.equal (File.ReadAllLines(tmp.Path "repo/pruned")).Length 2 "both rollbacks prune"
+                }
+
+            testCaseTask "Git status reports command and directory failures through the cache"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let git = tmp.Write "git" "#!/bin/sh\necho status-failed >&2\nexit 1\n"
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                    let host = env.Add("PATH", tmp.Root)
+                    let! raw = Agents.gitDirtyFiles tmp.Root host ct
+                    Expect.equal raw (Error "status-failed") "stderr retained"
+                    let lookup = Agents.cachedGitDirtyFiles (ModifiedTracker()) host ct
+                    let! cached = lookup tmp.Root ct
+                    Expect.equal cached raw "no clean fallback"
+                    let! missing = lookup (tmp.Path "missing") ct
+                    Expect.isError missing "directory lookup failed"
                 }
 
             testCaseTask "Git status is single-flight per canonical directory and refreshed on every edit"
@@ -284,12 +311,12 @@ printf '?? %s\n' "$(cat version)"
                     let! snapshots = (Task.WhenAll jobs).WaitAsync timeout
 
                     for files in snapshots do
-                        Expect.equal files [ "first" ] "shared result"
+                        Expect.equal files (Ok [ "first" ]) "shared result"
 
                     Expect.equal (count ()) 1 "one process"
                     tmp.Write "version" "second" |> ignore
                     let! cached = lookup tmp.Root ct
-                    Expect.equal cached [ "first" ] "short TTL"
+                    Expect.equal cached (Ok [ "first" ]) "short TTL"
 
                     for name in [ "second"; "third" ] do
                         let prior = tracker.Revision
@@ -297,7 +324,7 @@ printf '?? %s\n' "$(cat version)"
                         tracker.Record(tmp.Path "version")
                         Expect.equal tracker.Revision (prior + 1L) "same path also invalidates"
                         let! next = lookup tmp.Root ct
-                        Expect.equal next [ name ] "immediate refresh"
+                        Expect.equal next (Ok [ name ]) "immediate refresh"
 
                     Expect.equal (count ()) 3 "one process per revision"
                 }
@@ -331,7 +358,7 @@ exec /bin/sleep 30
                             "first status in flight"
 
                     // Cancellation callbacks run newest first, before the linked process token is cancelled.
-                    let mutable second = Task.FromResult []
+                    let mutable second = Task.FromResult(Ok [])
                     use _start = owner.Token.Register(fun () -> second <- lookup ct tmp.Root ct)
                     owner.Cancel()
 
@@ -341,7 +368,7 @@ exec /bin/sleep 30
                             "first turn cancelled"
 
                     let! files = second.WaitAsync timeout
-                    Expect.equal files [ "fresh" ] "second turn has its own status"
+                    Expect.equal files (Ok [ "fresh" ]) "second turn has its own status"
                 }
 
             testCaseTask "disposal drains queued Spawn and Send callers before releasing controls"
@@ -423,10 +450,82 @@ exec /bin/sleep 30
 
                     let! duplicate = root.Spawn(spawn "agent_1")
                     Expect.isError duplicate "duplicate"
-                    let! killed = root.Kill("agent_1", false).WaitAsync timeout
+                    let! killed = root.Kill("agent_1").WaitAsync timeout
                     ignore (ok killed)
                     Expect.isTrue stopped.Task.IsCompleted "helper joined"
                     Expect.isEmpty (root.Active()) "worker joined"
+                }
+
+            testCaseTask "a failed cold child scan retries on the same tree after metadata repair"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = session tmp
+
+                    let run _ _ _ =
+                        Task.FromResult(Outcome.Finished "done")
+
+                    let broken = tmp.Write "sessions/invalid/meta.json" "partial"
+                    use tree = new AgentTree(tmp.Root, env, root, 0, [], run, ct)
+
+                    try
+                        let! _ = tree.Spawn(spawn "worker")
+                        failtest "corrupt metadata must fail the first scan"
+                    with :? IOException ->
+                        ()
+
+                    File.Delete broken
+                    let! worker = tree.Spawn(spawn "worker")
+                    Expect.isOk worker "retry after repair"
+                    let! doneRuns = wait tree WaitMode.All
+                    Expect.equal doneRuns [ "worker", Outcome.Finished "done" ] "child launched once"
+                }
+
+            testCaseTask "a shared child index loads once, separates parents and reloads on a new lease"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = session tmp
+                    let index = Agents.childIndex tmp.Root root.id
+
+                    let tree index parent depth =
+                        let run (m: SessionMeta) (_: ChildControl) _ = Task.FromResult(Outcome.Finished m.id)
+                        new AgentTree(tmp.Root, env, parent, depth, [], run, (fun _ _ -> ()), ignore, ct, index = index)
+
+                    use first = tree index root 0
+                    Expect.isNone (index.tryCached ()) "no scan on construction"
+                    let! alpha = first.Spawn(spawn "alpha")
+                    let loaded = index.get ()
+                    let! beta = first.Spawn(spawn "beta")
+                    let! _ = wait first WaitMode.All
+                    do! first.StopAndDisposeControlsAsync()
+
+                    let! workers =
+                        [| ok alpha; ok beta |]
+                        |> Array.map (fun parent ->
+                            task {
+                                use branch = tree index parent 1
+                                let! child = branch.Spawn(spawn "worker")
+                                let! _ = wait branch WaitMode.All
+                                return parent, (ok child).id
+                            })
+                        |> Task.WhenAll
+
+                    Expect.notEqual (snd workers[0]) (snd workers[1]) "different parents"
+
+                    for lease, same in [ index, true; Agents.childIndex tmp.Root root.id, false ] do
+                        use next = tree lease root 0
+                        let! duplicate = next.Spawn(spawn "alpha")
+                        Expect.isError duplicate "persistent name reservation"
+
+                        for parent, id in workers do
+                            use branch = tree lease parent 1
+                            let! sent = branch.Send("worker", "again")
+                            Expect.isOk sent "known during this lease"
+                            let! answers = wait branch WaitMode.All
+                            Expect.equal answers [ "worker", Outcome.Finished id ] "same child"
+
+                        Expect.equal (obj.ReferenceEquals(loaded, lease.get ())) same "one index per lease"
                 }
 
             testCaseTask "live send, exit drain, idle wake, lost-completion guard and cold restart"
@@ -440,9 +539,9 @@ exec /bin/sleep 30
 
                     let run (child: SessionMeta) drain _ =
                         task {
-                            use writer = SessionWriter.Open(tmp.Root, child.id) |> ok
+                            use writer = SessionWriter.OpenExisting(tmp.Root, child.id) |> ok |> fst
                             let! _ = writer.Append(Event.Input(Notice, "open", []))
-                            let inputs = drain ()
+                            let inputs = drain DrainMode.Continue
 
                             for text in inputs do
                                 seen.Enqueue text
@@ -451,9 +550,10 @@ exec /bin/sleep 30
                                 ready.SetResult()
                                 do! release.Task
 
-                                for text in drain () do
+                                for text in drain DrainMode.Continue do
                                     seen.Enqueue text
 
+                                Expect.isEmpty (drain DrainMode.FinishIfEmpty) "admission closed"
                                 finished.SetResult()
 
                             let! _ = writer.Append(Event.ModelTurn(TurnContent.FinalText [], None))
@@ -473,7 +573,7 @@ exec /bin/sleep 30
                             ignore (ok race)
                             let! _ = wait tree WaitMode.All
                             let id = (ok child).id
-                            use _idle = SessionWriter.Open(tmp.Root, id) |> ok
+                            use _idle = SessionWriter.OpenExisting(tmp.Root, id) |> ok |> fst
 
                             Expect.sequenceEqual
                                 (seen.ToArray())
@@ -491,47 +591,75 @@ exec /bin/sleep 30
                     Expect.equal (Journal.readEntries (tmp.Path("sessions/" + id)) |> ok |> List.length) 6 "same id"
                 }
 
-            testCaseTask "board delivery keeps the same child registered across consecutive exit drains"
+            testCaseTask "child board and user steering at FinalText share one loop and step limit"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
-                    let mutable children = Map.empty
-                    let events = ResizeArray<string>()
+                    let mutable push = fun (_: ChildCommand) -> false
+                    let mutable launches = 0
+                    let s = Fixtures.Scenario([], [ Fixtures.final "first"; Fixtures.final "second" ])
 
-                    let register (m: SessionMeta) control =
-                        events.Add "register"
-                        children <- Map.add m.id control children
+                    let run _ (child: ChildControl) token =
+                        launches <- launches + 1
 
-                    let remove id =
-                        events.Add "remove"
-                        children <- Map.remove id children
+                        let inputs mode =
+                            if mode = DrainMode.FinishIfEmpty then
+                                let command =
+                                    if s.Requests.Length = 1 then
+                                        ChildCommand.Board "board"
+                                    else
+                                        ChildCommand.Steer "late"
 
-                    let run (m: SessionMeta) drain _ =
-                        let text = drain () |> List.exactlyOne
-                        events.Add text
+                                Expect.isTrue (push command) "still accepting until final drain"
 
-                        // Arrive after the run's last drain, forcing AgentTree to re-enter.
-                        if text <> "second" then
-                            let next = if text = "worker" then "first" else "second"
-                            let push = Map.find m.id children
-                            Expect.isTrue (push (ChildCommand.Board next)) "targeted delivery accepted"
+                            child.Drain mode |> List.map (fun text -> Notice, text, [])
 
-                        Task.FromResult(Outcome.Finished text)
+                        s.Run({ s.Ports with drainInputs = inputs }, maxSteps = 2, ct = token)
+
+                    let register _ control = push <- control
 
                     use tree =
-                        new AgentTree(tmp.Root, env, session tmp, 0, [], run, register, remove, ct)
+                        new AgentTree(tmp.Root, env, session tmp, 0, [], run, register, ignore, ct)
 
                     let! spawned = tree.Spawn(spawn "worker")
                     Expect.isOk spawned "spawn"
                     let! completed = wait tree WaitMode.All
-                    Expect.equal completed [ "worker", Outcome.Finished "second" ] "one run"
+                    Expect.equal completed [ "worker", Outcome.Exhausted ] "no fresh step budget"
+                    Expect.equal launches 1 "single run"
+                    Expect.equal s.Notices [ "worker"; "board"; "[from user]: late" ] "accepted in order"
+                    Expect.equal (List.last s.Requests[1].messages) (Message.Prompt(Notice, "board", [])) "delivered"
+                    Expect.isFalse (push (ChildCommand.Board "offline")) "closed on exhaustion"
+                }
 
-                    Expect.equal
-                        (List.ofSeq events)
-                        [ "register"; "worker"; "first"; "second"; "remove" ]
-                        "no offline gap"
+            testCaseTask "send waits for a linked cancellation even before the child closes its queue"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    use parent = new CancellationTokenSource()
+                    let stopping, release = signal<unit>(), signal<unit>()
 
-                    Expect.isEmpty children "unregistered on exit"
+                    let run _ drain (token: CancellationToken) =
+                        task {
+                            ignore (drain DrainMode.Continue)
+                            use _cancel = token.Register(fun () -> stopping.TrySetResult() |> ignore)
+                            do! release.Task.WaitAsync timeout
+                            return Outcome.Cancelled
+                        }
+
+                    use tree = new AgentTree(tmp.Root, env, session tmp, 0, [], run, parent.Token)
+                    let! child = tree.Spawn(spawn "worker")
+                    Expect.isOk child "spawn"
+                    parent.Cancel()
+                    do! stopping.Task.WaitAsync timeout
+                    let send = tree.Send("worker", "too late")
+
+                    try
+                        Expect.isFalse send.IsCompleted "join before reporting delivery"
+                    finally
+                        release.TrySetResult() |> ignore
+
+                    let! sent = send.WaitAsync timeout
+                    Expect.isError sent "cancelled parent cannot restart the child"
                 }
 
             testCaseTask "killing a child with 1024 unread messages still permits a new turn"
@@ -540,9 +668,9 @@ exec /bin/sleep 30
                     use tmp = new TempDir()
                     let ready = signal<unit>()
 
-                    let run _ (drain: unit -> string list) token =
+                    let run _ (drain: DrainMode -> string list) token =
                         task {
-                            let input = drain () |> List.exactlyOne
+                            let input = drain DrainMode.Continue |> List.exactlyOne
 
                             if input = "worker" then
                                 ready.SetResult()
@@ -560,7 +688,7 @@ exec /bin/sleep 30
                         let! sent = tree.Send("worker", "pending")
                         ignore (ok sent)
 
-                    let! killed = tree.Kill("worker", false)
+                    let! killed = tree.Kill "worker"
                     ignore (ok killed)
                     let! sent = tree.Send("worker", "resume").WaitAsync timeout
                     ignore (ok sent)
@@ -622,9 +750,9 @@ exec /bin/sleep 30
                     use tmp = new TempDir()
                     let release = signal<unit>()
 
-                    let run _ (drain: unit -> string list) (token: CancellationToken) =
+                    let run _ (drain: DrainMode -> string list) (token: CancellationToken) =
                         task {
-                            let input = drain () |> List.exactlyOne
+                            let input = drain DrainMode.Continue |> List.exactlyOne
 
                             if input = "[from parent]: again" then
                                 do! release.Task.WaitAsync token
@@ -663,8 +791,8 @@ exec /bin/sleep 30
                     use tmp = new TempDir()
                     let m = session tmp
 
-                    let run _ (drain: unit -> string list) _ =
-                        Task.FromResult(Outcome.Finished(String.concat "," (drain ())))
+                    let run _ (drain: DrainMode -> string list) _ =
+                        Task.FromResult(Outcome.Finished(String.concat "," (drain DrainMode.Continue)))
 
                     use tree = new AgentTree(tmp.Root, env, m, 0, [], run, ct)
                     let! child = tree.Spawn(spawn "one")
@@ -687,12 +815,60 @@ exec /bin/sleep 30
                         "no lost completion"
                 }
 
+            testCaseTask "prepared spawns pin template restrictions and refuse a retargeted cwd or stopped parent"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let parent = session tmp
+                    let alias = tmp.Path "repo/alias"
+                    Directory.CreateSymbolicLink(alias, tmp.Dir "first") |> ignore
+
+                    let template =
+                        Catalog.parseFrontmatter
+                            CatalogKind.Agent
+                            false
+                            "reader"
+                            "---\nreadonly: true\nmodel: small\nworktree: true\n---\nread"
+                        |> ok
+
+                    use tree =
+                        new AgentTree(
+                            tmp.Root,
+                            env,
+                            parent,
+                            0,
+                            [ template ],
+                            (fun _ _ _ -> failtest "unexpected launch"),
+                            ct
+                        )
+
+                    let req =
+                        { spawn "copy" with
+                            cwd = Some alias
+                            template = Some "reader"
+                        }
+
+                    let prepared = tree.PrepareSpawn req |> ok
+                    Expect.equal prepared.cwd (Some(tmp.Path "first")) "resolved"
+                    Expect.equal prepared.autonomy (Some parent.autonomy) "attenuated"
+                    Expect.equal prepared.model (Some "small") "template model"
+                    Expect.isTrue (prepared.worktree && prepared.readOnly) "template constraints"
+                    Directory.Delete alias
+                    Directory.CreateSymbolicLink(alias, tmp.Dir "second") |> ignore
+                    let! changed = tree.SpawnPrepared(alias, prepared)
+                    Expect.equal changed (Error "Spawn constraints changed during review.") "alias changed"
+                    let current = tree.PrepareSpawn req |> ok
+                    do! tree.StopAsync()
+                    let! stopped = tree.SpawnPrepared(alias, current)
+                    Expect.equal stopped (Error "Parent stopped.") "recheck at execution"
+                }
+
             testCaseTask "fork redacts private calls in mixed batches and omits the active spawn"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
                     let m = session tmp
-                    use w = SessionWriter.Open(tmp.Root, m.id) |> ok
+                    use w = SessionWriter.OpenExisting(tmp.Root, m.id) |> ok |> fst
 
                     let call id name =
                         TurnBlock.Call { id = id; name = name; args = "{}" }
@@ -723,8 +899,8 @@ exec /bin/sleep 30
                         Catalog.parseFrontmatter CatalogKind.Agent false "reader" "---\nreadonly: true\n---\nread only"
                         |> ok
 
-                    let run _ (drain: unit -> string list) _ =
-                        Task.FromResult(Outcome.Finished(drain () |> List.head))
+                    let run _ (drain: DrainMode -> string list) _ =
+                        Task.FromResult(Outcome.Finished(drain DrainMode.Continue |> List.head))
 
                     use tree = new AgentTree(tmp.Root, env, m, 0, [ template ], run, ct)
 
@@ -761,16 +937,55 @@ exec /bin/sleep 30
                     Expect.isFalse (Directory.Exists tree.path) "managed path recognized"
                 }
 
-            testCaseTask "real commits survive send, idle close and restart. Clean worktrees are reaped"
+            testCaseTask "kill and disposal skip busy children and checkouts no longer owned by the child"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
                     let m = session tmp
                     do! initRepo m.cwd
 
+                    let run _ _ _ =
+                        Task.FromResult(Outcome.Finished "done")
+
+                    use tree = new AgentTree(tmp.Root, env, m, 0, [], run, ct)
+
+                    let checkout name =
+                        task {
+                            let! child = tree.Spawn { spawn name with worktree = true }
+                            let! _ = wait tree WaitMode.All
+                            return ok child
+                        }
+
+                    let! busy = checkout "busy"
+                    let! changed = checkout "changed"
+                    use _held = SessionWriter.OpenExisting(tmp.Root, busy.id) |> ok |> fst
+
+                    do
+                        use writer = SessionWriter.OpenExisting(tmp.Root, changed.id) |> ok |> fst
+                        writer.WriteMeta { changed with worktree = None }
+
+                    for child in [ busy; changed ] do
+                        let! killed = tree.Kill child.childName.Value
+                        ok killed
+                        Expect.isTrue (Directory.Exists child.cwd) "kill preserved checkout"
+
+                    do! (tree :> IAsyncDisposable).DisposeAsync()
+
+                    for child in [ busy; changed ] do
+                        Expect.isTrue (Directory.Exists child.cwd) "disposal preserved checkout"
+                }
+
+            testCaseTask "real commits survive send, idle close and restart. Clean worktrees are reaped"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let m = session tmp
+                    do! initRepo m.cwd
+                    File.AppendAllText(Path.Combine(m.cwd, ".git/info/exclude"), "\nignored\n")
+
                     let run (child: SessionMeta) drain _ =
                         task {
-                            match drain () with
+                            match drain DrainMode.Continue with
                             | [ "commit" ] ->
                                 let git = GitFixture.run child.cwd
                                 git [ "status"; "--porcelain" ]
@@ -785,6 +1000,7 @@ exec /bin/sleep 30
                                         $"from refs/heads/{branch}^0\nM 100644 inline source\ndata 7\nchanged\n"
 
                                 git [ "diff"; "--cached"; "--exit-code" ]
+                            | [ "ignored" ] -> File.WriteAllText(Path.Combine(child.cwd, "ignored"), "local")
                             | [ "dirty" ] -> File.WriteAllText(Path.Combine(child.cwd, "new"), "work")
                             | _ -> ()
 
@@ -797,7 +1013,7 @@ exec /bin/sleep 30
                         task {
                             use tree = new AgentTree(tmp.Root, env, m, 0, [], run, ct)
 
-                            for name in [ "clean"; "commit"; "dirty"; "close" ] do
+                            for name in [ "clean"; "commit"; "dirty"; "ignored"; "close" ] do
                                 let! spawned = tree.Spawn { spawn name with worktree = true }
                                 let child = ok spawned
                                 paths[name] <- child.cwd
@@ -809,7 +1025,7 @@ exec /bin/sleep 30
                                 Expect.equal again doneRun "worktree reused"
 
                                 if name <> "close" then
-                                    let! killed = tree.Kill(name, false)
+                                    let! killed = tree.Kill name
                                     ignore (ok killed)
                                     Expect.equal (Directory.Exists child.cwd) (name <> "clean") "clean only"
                         }
@@ -823,10 +1039,10 @@ exec /bin/sleep 30
                     Expect.equal reopened [ "close", Outcome.Finished paths["close"] ] "recreated clean checkout"
                     Expect.isTrue (Directory.Exists paths["close"]) "same checkout"
 
-                    for name in [ "commit"; "dirty" ] do
+                    for name in [ "commit"; "dirty"; "ignored" ] do
                         Expect.isTrue (Directory.Exists paths[name]) "work preserved"
-                        let! removed = tree.Kill(name, true)
-                        ignore (ok removed)
-                        Expect.isFalse (Directory.Exists paths[name]) "explicit cleanup"
+                        let! killed = tree.Kill name
+                        ok killed
+                        Expect.isTrue (Directory.Exists paths[name]) "kill after restart preserves work"
                 }
         ]

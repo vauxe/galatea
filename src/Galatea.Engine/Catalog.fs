@@ -131,7 +131,9 @@ module Catalog =
 
                 use stream = new FileStream(handle, FileAccess.Read)
                 let limit = if fromRepo then 32768 else 262144
-                let text = UTF8Encoding(false, true).GetString(Storage.readBounded stream limit)
+
+                let text =
+                    UTF8Encoding(false, true).GetString(UnixFileStatus.readBounded stream limit)
 
                 if text.Contains '\000' then
                     invalid "Binary catalog entry."

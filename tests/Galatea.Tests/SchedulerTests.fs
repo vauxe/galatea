@@ -113,6 +113,16 @@ let private timers =
     testList
         "integration.scheduler"
         [
+            fixture "reject an oversized default approval TTL at construction"
+            <| fun _ home engine _ ->
+                task {
+                    for ttl in [ TimeSpan.FromMilliseconds(float UInt32.MaxValue); TimeSpan.FromDays 60. ] do
+                        try
+                            use _scheduler = new Scheduler(home, engine, defaultTtl = ttl)
+                            failtest "accepted an oversized TTL"
+                        with :? ArgumentException as ex ->
+                            Expect.equal ex.ParamName "defaultTtl" "constructor parameter"
+                }
             testCaseTask "reject links, writable-by-others files, oversized and malformed stores"
             <| fun () ->
                 task {
@@ -174,14 +184,15 @@ let private timers =
 
                     let file = tmp.Path "home/schedules.json"
 
-                    PrivateFiles.replace
-                        file
-                        (Galatea.Engine.JsonPrimitives.writeBytes (fun w ->
+                    let data =
+                        Galatea.Engine.JsonPrimitives.writeBytes (fun w ->
                             Galatea.Engine.JsonPrimitives.objects
                                 w
                                 "entries"
                                 [ missed; repeat ]
-                                ScheduleJson.writeEntry))
+                                ScheduleJson.writeEntry)
+
+                    UnixFileStatus.atomicWrite file true (fun stream -> stream.Write data)
 
                     use scheduler = new Scheduler(home, engine)
                     scheduler.Start()
@@ -304,7 +315,7 @@ let private timers =
             <| fun tmp home engine listener ->
                 task {
                     use! _host = Host.StartAsync(home, engine, binaryHash = "old")
-                    let client = Client.connectUnix home
+                    use client = Client.connectUnix home
                     let cron = entry tmp future
 
                     let once =
@@ -326,11 +337,12 @@ let private timers =
                     let! health = Client.getHealth home ct
                     Expect.isFalse health.draining "admission still open"
                     reply request 200 "text/event-stream" (answer "done")
-                    let! _ = idle client (started run)
+                    let! _ = idle client.engine (started run)
                     do! TestSupport.waitUntil limit upgrade "200 OK on idle"
                     use replacement = new SessionEngine(home, Config.parseConfig "{}"B |> ok)
                     use! _restart = Host.StartAsync(home, replacement, binaryHash = "new")
-                    let! listed = (Client.connectUnix home).manageSchedules ScheduleOp.List ct
+                    use next = Client.connectUnix home
+                    let! listed = next.manageSchedules ScheduleOp.List ct
                     Expect.equal listed (ScheduleReply.Entries [ cron; once ]) "pending timer preserved"
                 }
             fixture "failed one-shot disarm prevents admission"
@@ -372,6 +384,8 @@ let private timers =
                         |> started
 
                     Expect.equal (Array.filter (fun (r: ScheduleReply) -> r.IsRefused) replies).Length 7 "single winner"
+                    let! current = engine.GetHistory(id, 0L, ct)
+                    let runId = current.activeRunId.Value
                     let! _ = exchange listener (calls [ shell ])
                     let! overlap = run ()
                     Expect.isTrue overlap.IsRefused "still active"
@@ -379,9 +393,91 @@ let private timers =
                     Expect.stringContains body "Unattended approval TTL expired." "explicit denial"
                     let! h = idle (InProcessEngineClient.create engine) id
                     Expect.isEmpty h.pendingApprovals "resolved"
+                    Expect.isNone h.activeRunId "scheduled run has settled"
+                    let! result = engine.GetRun(id, runId, ct)
+                    Expect.isTrue result.IsCompleted "scheduled run retained"
                     let! sessions = engine.ListSessions ct
                     Expect.equal sessions.Length 1 "one admission"
                 }
+            fixture "a failed git probe refuses a writable schedule before session creation"
+            <| fun tmp home engine _ ->
+                task {
+                    use scheduler = new Scheduler(home, engine)
+                    let e = entry tmp future
+                    GitFixture.run e.session.cwd [ "init"; "-q" ]
+                    do! add scheduler e
+                    let! reply = scheduler.Manage(ScheduleOp.Run e.id, ct)
+
+                    match reply with
+                    | ScheduleReply.Refused reason -> Expect.stringContains reason "Git probe failed" "unborn HEAD"
+                    | ScheduleReply.Started _
+                    | ScheduleReply.Entries _ -> failtest "ran in the unverified checkout"
+
+                    let! sessions = engine.ListSessions ct
+                    Expect.isEmpty sessions "no fallback in the original directory"
+                }
+
+            fixture "scheduled completion and idle drain wait for background process cleanup"
+            <| fun tmp home engine listener ->
+                task {
+                    use scheduler = new Scheduler(home, engine)
+                    let job = entry tmp future
+
+                    let e =
+                        { job with
+                            session =
+                                { job.session with
+                                    autonomy = Some Autonomy.Full
+                                }
+                        }
+
+                    do! add scheduler e
+
+                    let run () =
+                        scheduler.Manage(ScheduleOp.Run e.id, ct)
+
+                    let! reply = run ()
+                    let id = started reply
+
+                    let! _ =
+                        exchange
+                            listener
+                            (calls
+                                [
+                                    "shell",
+                                    """{"op":"exec","cmd":"trap '' TERM; echo $$ > pid; exec sleep 30","background":true}"""
+                                ])
+
+                    let! pending = accept listener
+                    let! _ = readBody pending
+                    let pidFile = tmp.Path "repo/pid"
+
+                    do!
+                        TestSupport.waitUntil
+                            limit
+                            (fun _ -> Task.FromResult(File.Exists pidFile && File.ReadAllText(pidFile).Trim() <> ""))
+                            "process started"
+
+                    let pid = int (File.ReadAllText pidFile)
+                    let! live = engine.GetHistory(id, 0L, ct)
+                    Expect.equal live.activeProcs.Length 1 "visible while running"
+                    let! overlap = run ()
+                    Expect.isTrue overlap.IsRefused "single-flight"
+                    ProviderFixture.reply pending 200 "text/event-stream" (answer "done")
+                    let! settled = idle (InProcessEngineClient.create engine) id
+                    Expect.isEmpty settled.activeProcs "no live handle"
+
+                    Expect.throwsT<ArgumentException>
+                        (fun () -> Diagnostics.Process.GetProcessById pid |> ignore)
+                        "reaped before idle"
+
+                    do!
+                        TestSupport.waitUntil
+                            limit
+                            (fun _ -> Task.FromResult(scheduler.TryBeginIdleDrain()))
+                            "reservation released"
+                }
+
             fixture "writable git sessions run in worktrees, read-only sessions stay in place"
             <| fun tmp home engine listener ->
                 task {
@@ -422,7 +518,7 @@ let private timers =
             <| fun tmp home engine listener ->
                 task {
                     use! _host = Host.StartAsync(home, engine)
-                    let client = Client.connectUnix home
+                    use client = Client.connectUnix home
                     let manage op = client.manageSchedules op ct
                     let e = entry tmp future
 
@@ -446,7 +542,7 @@ let private timers =
                     Expect.isTrue busy.IsRefused "single flight"
                     let! body = exchange listener (answer "done")
                     Expect.stringContains body updated.prompt "new input"
-                    let! _ = idle client (started reply)
+                    let! _ = idle client.engine (started reply)
                     let! removed = manage (ScheduleOp.Remove e.id)
                     Expect.equal removed (ScheduleReply.Entries []) "removed"
                     let! missing = manage (ScheduleOp.Run e.id)

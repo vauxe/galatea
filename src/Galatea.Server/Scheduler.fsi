@@ -6,19 +6,34 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Engine
 
-module internal PrivateFiles =
-    val geteuid: unit -> uint32
-    val read: path: string -> limit: int -> privateMode: bool -> byte[] option
-    val replace: path: string -> bytes: byte[] -> unit
+[<RequireQualifiedAccess>]
+type ScheduleTrigger =
+    | Once of DateTimeOffset
+    | Cron of string
 
-// Shared by the schedule store and HTTP. Session environments are filtered in both directions.
+type ScheduleEntry =
+    {
+        id: string
+        trigger: ScheduleTrigger
+        session: SessionCreate
+        prompt: string
+        enabled: bool
+    }
+
+[<RequireQualifiedAccess>]
+type ScheduleOp =
+    | List
+    | Add of ScheduleEntry
+    | Remove of string
+    | Run of string
+
+[<RequireQualifiedAccess>]
+type ScheduleReply =
+    | Entries of ScheduleEntry list
+    | Started of SessionId
+    | Refused of string
+
 module internal ScheduleJson =
-    val autonomy: Autonomy -> string
-    val parseAutonomy: string -> Autonomy
-    val writeDirs: Utf8JsonWriter -> (string * bool) list -> unit
-    val dirs: JsonElement -> (string * bool) list
-    val writeSession: Utf8JsonWriter -> SessionCreate -> unit
-    val session: JsonElement -> SessionCreate
     val writeEntry: Utf8JsonWriter -> ScheduleEntry -> unit
     val entry: JsonElement -> ScheduleEntry
 

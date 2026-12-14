@@ -115,6 +115,15 @@ module internal Spawn =
             for p in vec do
                 Marshal.FreeCoTaskMem p
 
+    let invoke exe args vars cwd mode pdeathsig =
+        let fds = Array.zeroCreate 3
+
+        let spawn argv envp =
+            galatea_spawn (exe, argv, envp, cwd, mode, pdeathsig, fds)
+
+        let pid = withVector args (fun argv -> withVector vars (spawn argv))
+        pid, fds
+
     module PollReactor =
         [<Struct; StructLayout(LayoutKind.Sequential)>]
         type Descriptor =
@@ -417,6 +426,8 @@ module internal Spawn =
         | Pty
         | Separate
 
+    let hasNul = List.exists (fun (s: string) -> s.Contains '\000')
+
     let launch streams command args (cwd: string) env (ct: CancellationToken) =
         let reply =
             TaskCompletionSource<Result<int * int[], string>>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -450,7 +461,6 @@ module internal Spawn =
                 | Separate -> 2, Map.add "PATH" (String.Join(":", searchPaths)) clean
 
             let vars = Map.toList childEnv |> List.map (fun (k, v) -> k + "=" + v)
-            let hasNul = List.exists (fun (s: string) -> s.Contains '\000')
 
             if hasNul (cwd :: command :: args) || hasNul vars then
                 Error "NUL in launch arguments."
@@ -458,12 +468,7 @@ module internal Spawn =
                 match resolveExecutable searchPaths command with
                 | None -> Error $"Executable not found: {command}"
                 | Some exe ->
-                    let fds = Array.zeroCreate 3
-
-                    let invoke argv envp =
-                        galatea_spawn (exe, argv, envp, cwd, mode, 9, fds)
-
-                    let pid = withVector (command :: args) (fun argv -> withVector vars (invoke argv))
+                    let pid, fds = invoke exe (command :: args) vars cwd mode 9
 
                     if pid < 0 then
                         Error $"Cannot spawn {command} (errno {-pid}): {(Win32Exception(-pid)).Message}"
@@ -686,6 +691,27 @@ module internal Spawn =
             }
 
 module Process =
+    let spawnDetached exe args env cwd =
+        if Spawn.hasNul (cwd :: exe :: args) || Spawn.hasNul env then
+            raise (ArgumentException "NUL in launch arguments.")
+
+        let pid, pipes = Spawn.invoke exe (exe :: args) env cwd 0 0
+
+        if pid < 0 then
+            raise (Win32Exception(-pid))
+
+        for fd in pipes do
+            if fd >= 0 then
+                Spawn.close fd |> ignore
+
+        pid
+
+    let waitDetached pid block =
+        let mutable code = 0
+        Spawn.galatea_waitpid (pid, (if block then 1 else 0), &code) <> 0
+
+    let killDetached pid signal = Spawn.kill (pid, signal) |> ignore
+
     // Replacing each invalid byte with at most one byte preserves output budgets.
     let internal outputEncoding =
         Encoding.GetEncoding(65001, EncoderFallback.ReplacementFallback, DecoderReplacementFallback("?"))
@@ -899,7 +925,7 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
 
     let openLog () =
         Directory.CreateDirectory req.logDir |> ignore
-        Storage.createPrivateFile path
+        UnixFileStatus.createPrivateFile path
 
     // The table reserves the slot synchronously. Opening the per-process
     // log must not hold up admission or lifecycle operations for other slots.
@@ -926,7 +952,7 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
 
                     match! ready with
                     | Error reason ->
-                        Storage.deleteTemp path
+                        UnixFileStatus.deleteTemp path
                         return Error reason
                     | Ok child ->
                         let! status = child.Completion
@@ -1043,26 +1069,61 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
         }
 
 [<Sealed; NoEquality; NoComparison>]
-type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int) =
+type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessSummary list -> unit) =
     let cap = defaultArg maxLogBytes (16 * 1024 * 1024)
     let gate = Lock()
     let sessions = Dictionary<string, Session>()
     let finished = Queue<string>()
     let mutable shutdown: Task option = None
 
+    let listActive () =
+        Sync.withLock gate (fun () ->
+            [
+                for s in sessions.Values do
+                    if not s.Finished then
+                        s.Summary
+            ])
+
+    // Only one publisher at a time. Coalesce concurrent exits and never call back under gate.
+    let mutable changes = 0
+
+    let notify () =
+        match onChanged with
+        | Some publish when Interlocked.Increment(&changes) = 1 ->
+            let mutable more = true
+
+            while more do
+                let count = Volatile.Read &changes
+
+                try
+                    publish (listActive ())
+                with _ ->
+                    Interlocked.Exchange(&changes, 0) |> ignore
+                    reraise ()
+
+                more <- Interlocked.Add(&changes, -count) > 0
+        | Some _
+        | None -> ()
+
     // Trim at completion, including when an entire burst exits after the last Exec.
-    let retain id (session: Session) =
+    let retain (session: Session) =
         task {
             try
                 let! _ = session.Completion
                 ()
             finally
-                Sync.withLock gate (fun () ->
-                    if shutdown.IsNone then
-                        finished.Enqueue id
+                let changed =
+                    Sync.withLock gate (fun () ->
+                        if shutdown.IsNone then
+                            finished.Enqueue session.Summary.procId
 
-                        if finished.Count > 256 then
-                            sessions.Remove(finished.Dequeue()) |> ignore)
+                            if finished.Count > 256 then
+                                sessions.Remove(finished.Dequeue()) |> ignore
+
+                        shutdown.IsNone)
+
+                if changed then
+                    notify ()
         }
         |> Sync.observeFault
 
@@ -1101,12 +1162,14 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int) =
                         let id = Guid.NewGuid().ToString "N"
                         let session = Session(id, req, cap, ct)
                         sessions.Add(id, session)
-                        retain id session
                         Ok session)
 
             match start with
             | Error reason -> return Error reason
             | Ok session ->
+                retain session
+                notify ()
+
                 try
                     return! session.Collect((if req.background then 0 else req.waitMs), req.stallTimeoutMs, false, ct)
                 with :? OperationCanceledException ->
@@ -1130,26 +1193,27 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int) =
     member _.Kill(procId, graceMs) =
         withSession procId (fun s -> s.Kill graceMs)
 
-    member _.ListActive() =
-        Sync.withLock gate (fun () ->
-            [
-                for s in sessions.Values do
-                    if not s.Finished then
-                        s.Summary
-            ])
+    member _.ListActive() = listActive ()
 
     member _.TryGetContext(procId) = find procId |> Option.map _.Context
 
     member _.DisposeAsync() =
-        Sync.withLock gate (fun () ->
-            match shutdown with
-            | Some work -> ValueTask work
-            | None ->
-                let work = Task.WhenAll [| for s in sessions.Values -> s.Kill 100 |]
-                shutdown <- Some work
-                sessions.Clear()
-                finished.Clear()
-                ValueTask(work :> Task))
+        let work, changed =
+            Sync.withLock gate (fun () ->
+                match shutdown with
+                | Some work -> work, false
+                | None ->
+                    let work = Task.WhenAll [| for s in sessions.Values -> s.Kill 100 |] :> Task
+                    shutdown <- Some work
+                    let changed = sessions.Count > finished.Count
+                    sessions.Clear()
+                    finished.Clear()
+                    work, changed)
+
+        if changed then
+            notify ()
+
+        ValueTask work
 
     interface IAsyncDisposable with
         member this.DisposeAsync() = this.DisposeAsync()

@@ -8,6 +8,7 @@ open System.Threading.Tasks
 open Galatea
 open Galatea.Core
 open Galatea.Engine
+open Galatea.Server
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
@@ -15,11 +16,10 @@ type internal CommandEffect =
     | Sent
     | Info of string
     | Panel of TranscriptKind * title: string * body: string
-    | Switch of SessionMeta * HistorySnapshot
-    | Metadata of SessionMeta
+    | Switch of HistorySnapshot
     | Preferences of TuiPreferences
     | Search of string
-    | FocusAgent of string option
+    | FocusAgent of SessionId option
     | Draft of string
     | Paste of string
     | Attach of MediaRef
@@ -30,6 +30,7 @@ type internal LocalActions =
     {
         home: string
         remote: bool
+        manageSchedules: (ScheduleOp -> CancellationToken -> Task<ScheduleReply>) option
         copy: string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>
         edit: string * string -> CancellationToken -> Task<Result<string, string>>
         ask: string -> string -> CancellationToken -> Task<string>
@@ -278,6 +279,7 @@ module internal SlashCommands =
                     title <-
                         title
                         + (match reply with
+                           | CommandReply.Started _
                            | CommandReply.Accepted -> " · shared"
                            | CommandReply.Refused e -> " · " + e
                            | CommandReply.BoardPosted _
@@ -519,12 +521,14 @@ module internal SlashCommands =
         let switch (root: SessionSummary) =
             task {
                 let! snapshot = client.getHistory root.meta.id 0L ct
-                return Ok(CommandEffect.Switch(root.meta, snapshot))
+                return Ok(CommandEffect.Switch snapshot)
             }
 
         let send id cmd =
             task {
                 match! client.sendCommand id cmd ct with
+                | CommandReply.Accepted when cmd.IsRename || cmd.IsUpdateSettings -> return info "Session updated."
+                | CommandReply.Started _
                 | CommandReply.Accepted -> return Ok CommandEffect.Sent
                 | CommandReply.Refused e -> return Error e
                 | CommandReply.Forked summary -> return! switch summary
@@ -548,18 +552,8 @@ module internal SlashCommands =
 
         let run cmd = send m.id cmd
 
-        let change cmd =
-            task {
-                let! result = run cmd
-
-                match result with
-                | Error e -> return Error e
-                | Ok _ ->
-                    let! roots = client.listSessions ct
-                    return resolve m.id roots |> Result.map (fun r -> CommandEffect.Metadata r.meta)
-            }
-
-        let setting = SessionCommand.UpdateSettings >> change
+        let setting item =
+            run (SessionCommand.UpdateSettings [ item ])
 
         let submit text images =
             match h.status with
@@ -577,7 +571,7 @@ module internal SlashCommands =
                 let! root =
                     client.createSession
                         {
-                            cwd = m.cwd
+                            cwd = m.worktree |> Option.map _.baseRepo |> Option.defaultValue m.cwd
                             title = ""
                             model = nonempty m.model
                             autonomy = Some m.autonomy
@@ -615,7 +609,7 @@ module internal SlashCommands =
                 | _, None -> return Error "Expected a settled sequence. List them with /rewind."
                 | "/rewind", Some n -> return! run (SessionCommand.Rewind n)
                 | _, Some n -> return! run (SessionCommand.Fork n)
-            | "/rename", _ when args <> "" -> return! change (SessionCommand.Rename args)
+            | "/rename", _ when args <> "" -> return! run (SessionCommand.Rename args)
             | ("/exit" | "/quit"), "" -> return Ok CommandEffect.Exit
             | ("/exit" | "/quit"), "stop" ->
                 let! result = run SessionCommand.Cancel
@@ -673,7 +667,7 @@ module internal SlashCommands =
                 | ("steer" | "kill" | "focus") when target <> "" && (op = "steer") = (message <> "") ->
                     match resolveChild target h.activeChildren with
                     | Error e -> return Error e
-                    | Ok child when op = "focus" -> return Ok(CommandEffect.FocusAgent(Some child.name))
+                    | Ok child when op = "focus" -> return Ok(CommandEffect.FocusAgent(Some child.sessionId))
                     | Ok child when op = "kill" -> return! send child.sessionId SessionCommand.Cancel
                     | Ok child -> return! send child.sessionId (SessionCommand.Steer message)
                 | "stop"
@@ -709,10 +703,11 @@ module internal SlashCommands =
 
                         return lines (List.append rows background)
             | "/schedules", _ ->
-                match schedule env.remote s args with
-                | Error e -> return Error e
-                | Ok op ->
-                    match! client.manageSchedules op ct with
+                match env.manageSchedules, schedule env.remote s args with
+                | None, _ -> return Error Cli.schedulesUnavailable
+                | Some _, Error e -> return Error e
+                | Some manage, Ok op ->
+                    match! manage op ct with
                     | ScheduleReply.Refused e -> return Error e
                     | ScheduleReply.Started id -> return info $"Started {id}"
                     | ScheduleReply.Entries jobs ->

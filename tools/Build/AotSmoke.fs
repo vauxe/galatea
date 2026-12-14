@@ -22,7 +22,10 @@ let private socketPath home =
     else
         // The isolated daemon has no XDG_RUNTIME_DIR.
         let digest = SHA256.HashData(Encoding.UTF8.GetBytes realHome)
-        let name = $"galatea-{HostFilePath.geteuid ()}-{Convert.ToHexString(digest, 0, 6)}"
+
+        let name =
+            $"galatea-{UnixFileStatus.geteuid ()}-{Convert.ToHexString(digest, 0, 6)}"
+
         Path.Combine("/tmp", name, "server.sock")
 
 let private respond (listener: HttpListener) (prompt: string) (ct: CancellationToken) =

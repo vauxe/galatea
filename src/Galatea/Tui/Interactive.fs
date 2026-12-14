@@ -70,6 +70,7 @@ module Interactive =
 
                                 match reply with
                                 | CommandReply.Refused reason -> Console.Error.WriteLine(Cli.display reason)
+                                | CommandReply.Started _
                                 | CommandReply.Accepted -> ()
                                 | CommandReply.Answer _
                                 | CommandReply.BoardPosted _
@@ -78,10 +79,10 @@ module Interactive =
                                 pending <- pending.Remove key
                         elif running then
                             match! Cli.nextEvent stream with
-                            | ServerEvent.Delta("root", text) ->
+                            | ServerEvent.Delta(_, agentId, _, text) when agentId = id ->
                                 Console.Write(Cli.display text)
                                 streaming <- true
-                            | ServerEvent.Completed outcome ->
+                            | ServerEvent.Completed { outcome = outcome } ->
                                 if streaming then
                                     Console.WriteLine()
 
@@ -98,15 +99,18 @@ module Interactive =
                             | ServerEvent.StatusChanged SessionStatus.Idle when pending.IsEmpty -> running <- false
                             | ServerEvent.ApprovalRequired a -> pending <- pending.Add(a.approvalId, a)
                             | ServerEvent.ApprovalResolved key -> pending <- pending.Remove key
-                            | ServerEvent.ToolEvent(_, ToolEvent.Started call) ->
+                            | ServerEvent.ToolEvent(_, agentId, _, ToolEvent.Started call) when agentId = id ->
                                 Console.Error.WriteLine($"[{Cli.display call.name}]")
                             | ServerEvent.BoardPosted entry ->
                                 Console.Error.WriteLine(Cli.display (Cli.boardTitle entry + " · " + entry.text))
                             | ServerEvent.EntryCommitted e -> cursor <- max cursor e.seq
                             | ServerEvent.Delta _
                             | ServerEvent.Error _
+                            | ServerEvent.MetadataChanged _
+                            | ServerEvent.ChildrenChanged _
+                            | ServerEvent.ProcsChanged _
                             | ServerEvent.Snapshot _
-                            | ServerEvent.ToolEvent(_, ToolEvent.Finished _)
+                            | ServerEvent.ToolEvent _
                             | ServerEvent.StatusChanged _ -> ()
                         else
                             match! read "> " ct with
@@ -181,8 +185,7 @@ module Interactive =
 
             while not ct.IsCancellationRequested do
                 try
-                    use subscription = CancellationTokenSource.CreateLinkedTokenSource ct
-                    use stream = Cli.subscribe client id cursor subscription.Token
+                    use stream = Cli.subscribe client id cursor ct
                     let! snapshot = Cli.snapshot stream
 
                     if hasGap cursor snapshot then
@@ -210,85 +213,24 @@ module Interactive =
                         delay <- 200
                         cursor <- snapshot.snapshotSeq
 
-                        let mutable polling =
-                            snapshot.status <> SessionStatus.Idle || not snapshot.activeProcs.IsEmpty
+                        while not ct.IsCancellationRequested do
+                            let! event = Cli.nextEvent stream
+                            let! _ = post (TuiState.advance event)
 
-                        let mutable refresh = false
-                        let mutable last = Stopwatch.GetTimestamp()
-
-                        let mutable pending: Task<ServerEvent> option = None
-
-                        let drain () =
-                            task {
-                                subscription.Cancel()
-
-                                match pending with
-                                | Some read -> do! (read :> Task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
-                                | None -> ()
-                            }
-
-                        // Async finally runs before the enumerator is disposed, even on a failed post or poll.
-                        use _drain =
-                            { new IAsyncDisposable with
-                                member _.DisposeAsync() = ValueTask(drain ())
-                            }
-
-                        let poll () =
-                            task {
-                                let! live = client.getHistory id Int64.MaxValue ct
-                                last <- Stopwatch.GetTimestamp()
-                                polling <- live.status <> SessionStatus.Idle || not live.activeProcs.IsEmpty
-                                let! _ = post (TuiState.updateLive live)
-                                ()
-                            }
-
-                        while not subscription.IsCancellationRequested do
-                            if refresh && pending.IsNone then
-                                refresh <- false
-                                do! poll ()
-
-                            let read =
-                                match pending with
-                                | Some existing -> existing
-                                | None ->
-                                    let next = Cli.nextEvent stream
-                                    pending <- Some next
-                                    next
-
-                            if polling && not read.IsCompleted then
-                                use timer = CancellationTokenSource.CreateLinkedTokenSource ct
-                                let! _ = Task.WhenAny(read, Task.Delay(1000, timer.Token))
-                                timer.Cancel()
-
-                            if ct.IsCancellationRequested then
-                                ct.ThrowIfCancellationRequested()
-                            elif polling && not read.IsCompleted then
-                                do! poll ()
-                            else
-                                pending <- None
-                                let! event = read
-
-                                match event with
-                                | ServerEvent.EntryCommitted e ->
-                                    cursor <- max cursor e.seq
-                                    refresh <- e.event.IsRewind || e.event.IsCompaction
-                                | ServerEvent.StatusChanged status ->
-                                    polling <- status <> SessionStatus.Idle
-                                    refresh <- not polling
-                                | ServerEvent.BoardPosted _
-                                | ServerEvent.ToolEvent _
-                                | ServerEvent.Delta _
-                                | ServerEvent.Completed _
-                                | ServerEvent.Error _
-                                | ServerEvent.ApprovalRequired _
-                                | ServerEvent.ApprovalResolved _
-                                | ServerEvent.Snapshot _ -> ()
-
-                                refresh <-
-                                    refresh || (polling && Stopwatch.GetElapsedTime last > TimeSpan.FromSeconds 1.)
-
-                                let! _ = post (TuiState.advance event)
-                                ()
+                            match event with
+                            | ServerEvent.EntryCommitted e -> cursor <- max cursor e.seq
+                            | ServerEvent.MetadataChanged _
+                            | ServerEvent.ChildrenChanged _
+                            | ServerEvent.ProcsChanged _
+                            | ServerEvent.StatusChanged _
+                            | ServerEvent.BoardPosted _
+                            | ServerEvent.ToolEvent _
+                            | ServerEvent.Delta _
+                            | ServerEvent.Completed _
+                            | ServerEvent.Error _
+                            | ServerEvent.ApprovalRequired _
+                            | ServerEvent.ApprovalResolved _
+                            | ServerEvent.Snapshot _ -> ()
                 with
                 | :? OperationCanceledException when ct.IsCancellationRequested -> ()
                 // boundary: Recover a closed or interrupted subscription without replaying commands.
@@ -343,6 +285,7 @@ module Interactive =
             try
                 match! client.sendCommand id command token with
                 | CommandReply.Refused e -> return Some e
+                | CommandReply.Started _
                 | CommandReply.Accepted -> return None
                 | CommandReply.Answer _
                 | CommandReply.BoardPosted _
@@ -390,22 +333,16 @@ module Interactive =
         remote
         (options: InteractiveOptions)
         (client: EngineClient)
+        manageSchedules
         (device: ITerminalDevice)
         (ct: CancellationToken)
         =
         task {
-            let! roots = client.listSessions ct
-
-            let root =
-                roots
-                |> List.tryFind (fun r -> r.meta.id = options.sessionId)
-                |> Option.defaultWith (fun () -> raise (InvalidDataException "Unknown session."))
-
             let! initial = client.getHistory options.sessionId 0L ct
             let loaded = TuiPreferences.load home
 
             let mutable state =
-                TuiState.create root.meta initial (Result.defaultValue TuiPreferences.defaults loaded)
+                TuiState.create initial (Result.defaultValue TuiPreferences.defaults loaded)
 
             let tell message = state <- TuiState.info message state
 
@@ -433,12 +370,35 @@ module Interactive =
 
             let mutable handle: UiAction -> unit = ignore
 
+            // Input can prepare newer layouts while the terminal is still writing an older one.
+            let approvals =
+                Runtime.CompilerServices.ConditionalWeakTable<Element, ApprovalFrame * int * bool>()
+
+            let mutable committed = None
+            let mutable size = device.Size
+
             let view () =
-                let reading, frame =
-                    TuiView.frame stage runner caps palette device.Size state handle
+                let current = device.Size
+
+                if current <> size then
+                    committed <- None
+                    size <- current
+
+                let shortcuts = TuiState.actionable state committed
+
+                let (reading, shown), frame =
+                    TuiView.frame stage runner caps palette size state shortcuts handle
 
                 state <- { state with transcript = reading }
+                shown |> Option.iter (fun info -> approvals.Add(frame.Element, info))
                 frame
+
+            let frameCommitted (_, layout: PresentedLayout) =
+                committed <-
+                    match approvals.TryGetValue layout.Root.Element with
+                    | true, info when device.Size = struct (layout.Root.Bounds.Width, layout.Root.Bounds.Height) ->
+                        TuiView.visibleApproval layout.Root info
+                    | _ -> None
 
             let beforeFrame () =
                 // Sweep once per frame, even when one keystroke sends many decisions.
@@ -465,8 +425,12 @@ module Interactive =
                     view,
                     noAltScreen = options.noAltScreen,
                     userActivity = runner.NotifyUserActivity,
-                    capabilitiesChanged = configure,
+                    capabilitiesChanged =
+                        (fun caps ->
+                            committed <- None
+                            configure caps),
                     beforeFrame = beforeFrame,
+                    frameCommitted = frameCommitted,
                     frameDrawn = (fun cells -> stage.Drawn cells)
                 )
 
@@ -474,6 +438,7 @@ module Interactive =
                 {
                     home = home
                     remote = remote
+                    manageSchedules = manageSchedules
                     ask = ask
                     edit = ClientExternalEditor.run
                     copy =
@@ -486,32 +451,6 @@ module Interactive =
                 }
 
             let mutable current: CancellationTokenSource option = None
-
-            let subscribe () =
-                current |> Option.iter _.Cancel()
-                let source = CancellationTokenSource.CreateLinkedTokenSource token
-                current <- Some source
-                let session = source.Token
-
-                let post update =
-                    app.PostAsync(
-                        (fun () ->
-                            if not session.IsCancellationRequested then
-                                state <- update state),
-                        session
-                    )
-
-                let id, cursor = state.meta.id, state.history.snapshotSeq
-
-                start (fun () ->
-                    task {
-                        use _source = source
-
-                        try
-                            do! pump client id cursor post session
-                        with :? OperationCanceledException when session.IsCancellationRequested ->
-                            ()
-                    })
 
             let post apply =
                 task {
@@ -561,6 +500,36 @@ module Interactive =
                                         tell ex.Message
 
                                     configure caps)
+                    })
+
+            let subscribe () =
+                current |> Option.iter _.Cancel()
+                let source = CancellationTokenSource.CreateLinkedTokenSource token
+                current <- Some source
+                let session = source.Token
+
+                let post update =
+                    app.PostAsync(
+                        (fun () ->
+                            if not session.IsCancellationRequested then
+                                let model = state.meta.model
+                                state <- update state
+
+                                if state.meta.model <> model && state.prefs.avatarMode = AvatarMode.Companion then
+                                    reload ()),
+                        session
+                    )
+
+                let id, cursor = state.meta.id, state.history.snapshotSeq
+
+                start (fun () ->
+                    task {
+                        use _source = source
+
+                        try
+                            do! pump client id cursor post session
+                        with :? OperationCanceledException when session.IsCancellationRequested ->
+                            ()
                     })
 
             let mutable busy = false
@@ -632,11 +601,9 @@ module Interactive =
 
                             match effect with
                             | CommandEffect.Sent -> ()
-                            | CommandEffect.Metadata meta ->
-                                state <- { state with meta = meta }
-                                tell "Session updated."
-                            | CommandEffect.Switch(meta, snapshot) ->
-                                state <- TuiState.create meta snapshot state.prefs |> TuiState.edit state.editor
+                            | CommandEffect.Switch snapshot ->
+                                committed <- None
+                                state <- TuiState.create snapshot state.prefs |> TuiState.edit state.editor
 
                                 state <-
                                     { state with
@@ -652,7 +619,8 @@ module Interactive =
                                 state <- TuiState.focusAgent target state
 
                                 match target with
-                                | Some agent -> tell $"Following root and {agent}."
+                                | Some agent ->
+                                    tell $"Following root and {TuiState.agentLabel state.history.activeChildren agent}."
                                 | None -> tell "Following root only."
                             | CommandEffect.Draft text -> state <- TuiState.edit (TextEditor text) state
                             | CommandEffect.Paste text -> state <- TuiState.edit (state.editor.Insert text) state
@@ -695,8 +663,11 @@ module Interactive =
                                 do! post apply
                             })
 
-                    let started, next =
-                        beginCommand line shortcut submitted (fun () -> app.Suspend work) background
+                    let suspend () =
+                        committed <- None
+                        app.Suspend work
+
+                    let started, next = beginCommand line shortcut submitted suspend background
 
                     busy <- started
                     state <- next
@@ -740,21 +711,19 @@ module Interactive =
                             { state with
                                 transcript = state.transcript.Scroll n
                             }
-                    | UiAction.Decide(key, decision) ->
-                        match TuiState.currentApproval state with
-                        | Some(id, _, false) when id = key ->
-                            control (SessionCommand.Approve(key, decision)) key
+                    | UiAction.Decide decision ->
+                        match TuiState.actionable state committed with
+                        | Some shown ->
+                            control (SessionCommand.Approve(shown.approvalId, decision)) shown.approvalId
                             state <- TuiState.stream state
-                        | Some _
                         | None -> ()
-                    | UiAction.DecideBatch(toolName, decision) ->
+                    | UiAction.DecideBatch decision ->
                         let id = state.meta.id
 
-                        let matches key =
-                            TuiState.isUndecided state key
-                            && Option.forall (fun name -> name = state.history.pendingApprovals[key].toolName) toolName
-
-                        let keys = List.filter matches state.approvalOrder
+                        let keys =
+                            match TuiState.actionable state committed with
+                            | Some shown -> TuiState.batchIds state shown decision
+                            | None -> []
 
                         if not keys.IsEmpty then
                             let deciding = List.fold (fun acc key -> Set.add (id, key) acc) state.deciding keys
@@ -807,9 +776,6 @@ module Interactive =
                                 update (AvatarAction.SetPan(pmx.Pan(w, h, x, y, scene)))
                             | Backdrop.Off
                             | Backdrop.Companion _ -> ()
-                        | StageAction.CyclePmxDisplay
-                        | StageAction.ToggleColor
-                        | StageAction.SetCompanionDisplay _ -> ()
 
             use _join =
                 { new IAsyncDisposable with
@@ -839,11 +805,17 @@ module Interactive =
             return 0
         }
 
-    let run (options: InteractiveOptions) remote (client: EngineClient) (ct: CancellationToken) : Task<int> =
+    let run
+        (options: InteractiveOptions)
+        remote
+        (client: EngineClient)
+        manageSchedules
+        (ct: CancellationToken)
+        : Task<int> =
         task {
             if Console.IsInputRedirected || Console.IsOutputRedirected then
                 return! runLines options client ct
             else
                 use terminal = new UnixTerminalDevice()
-                return! runTerminal (Config.galateaHome ()) remote options client terminal ct
+                return! runTerminal (Config.galateaHome ()) remote options client manageSchedules terminal ct
         }

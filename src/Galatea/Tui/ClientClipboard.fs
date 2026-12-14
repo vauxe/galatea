@@ -5,7 +5,6 @@ open System.ComponentModel
 open System.Diagnostics
 open System.IO
 open System.Runtime.ExceptionServices
-open System.Runtime.InteropServices
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -198,17 +197,6 @@ module ClientClipboard =
     let private imageLimit = "Clipboard image exceeds 20 MiB."
     let private maximumMetadataBytes = 16_384
     let private metadataLimit = "Clipboard metadata exceeds limit."
-    let private privateFile = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-
-    module private Native =
-        [<DllImport("libc")>]
-        extern uint32 geteuid()
-
-    let private createPrivateFile path =
-        new FileStream(
-            path,
-            FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = privateFile)
-        )
 
     let private imageExtension =
         function
@@ -219,7 +207,7 @@ module ClientClipboard =
         | media -> invalidArg (nameof media) "Expected a supported image media type."
 
     let private stagingPrefix () =
-        "galatea-clip-" + string<uint32>(Native.geteuid ()) + "-"
+        "galatea-clip-" + string<uint32>(UnixFileStatus.geteuid ()) + "-"
 
     let internal deleteStaged path =
         let normalize (path: string) =
@@ -275,7 +263,7 @@ module ClientClipboard =
 
             try
                 do
-                    use file = createPrivateFile path
+                    use file = UnixFileStatus.createPrivateFile path
                     file.Write bytes
 
                 completed <- true
@@ -610,7 +598,7 @@ end run"""
                         let path = Path.Combine(directory.FullName, "paste")
 
                         do
-                            use _file = createPrivateFile path
+                            use _file = UnixFileStatus.createPrivateFile path
                             ()
 
                         match!

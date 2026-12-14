@@ -19,26 +19,20 @@ open Galatea.Tui
 open Galatea.Tests.EngineFixture
 
 let private ct = CancellationToken.None
+let private runId = Guid.Empty.ToString "N"
+
+let private completed text =
+    ServerEvent.Completed
+        {
+            runId = runId
+            outcome = Outcome.Finished text
+            spentTokens = 0L
+        }
 
 let private entry n event = { seq = n; event = event }
 
 let private reply text =
     Event.ModelTurn(TurnContent.FinalText [ ContentBlock.Text text ], None)
-
-let private snapshot =
-    {
-        status = SessionStatus.Idle
-        pendingApprovals = Map.empty
-        activeChildren = []
-        activeProcs = []
-        latestNote = Some "remember this"
-        snapshotSeq = 2L
-        entries =
-            [
-                entry 1L (Event.Input(User, "Original request", []))
-                entry 2L (reply "**Answer**\n\n```fs\nlet x = 1\n```")
-            ]
-    }
 
 let private root cwd : SessionSummary =
     {
@@ -62,12 +56,35 @@ let private root cwd : SessionSummary =
             }
     }
 
+let private snapshot =
+    {
+        meta = (root "/").meta
+        status = SessionStatus.Idle
+        activeRunId = None
+        pendingApprovals = Map.empty
+        activeChildren = []
+        activeProcs = []
+        latestNote = Some "remember this"
+        snapshotSeq = 2L
+        entries =
+            [
+                entry 1L (Event.Input(User, "Original request", []))
+                entry 2L (reply "**Answer**\n\n```fs\nlet x = 1\n```")
+            ]
+    }
+
 let private fake (tmp: TempDir) =
     let session = root (tmp.Dir "repo")
+
+    let schedules = ResizeArray<_>()
 
     let env =
         {
             home = tmp.Dir "home"
+            manageSchedules =
+                Some(fun op _ ->
+                    schedules.Add op
+                    Task.FromResult(ScheduleReply.Entries []))
             remote = false
             copy = fun _ _ -> Task.FromResult(Ok ClipboardDelivery.Terminal)
             edit = fun (draft, _) _ -> Task.FromResult(Ok(draft + " edited"))
@@ -75,7 +92,6 @@ let private fake (tmp: TempDir) =
         }
 
     let commands = ResizeArray<_>()
-    let schedules = ResizeArray<_>()
 
     let client =
         {
@@ -102,13 +118,21 @@ let private fake (tmp: TempDir) =
                         }
             deleteSession = fun _ _ -> failtest "Unexpected delete"
             getBoard = fun _ _ _ -> Task.FromResult []
-            getHistory = fun _ _ _ -> Task.FromResult snapshot
+            getHistory =
+                fun id _ _ ->
+                    Task.FromResult
+                        { snapshot with
+                            meta = { session.meta with id = id }
+                        }
+            getRun = fun _ _ _ -> Task.FromResult RunState.Unknown
             sendCommand =
                 fun id cmd _ ->
                     commands.Add(id, cmd)
 
                     Task.FromResult(
                         match cmd with
+                        | SessionCommand.UserInput _
+                        | SessionCommand.NoticeInput _ -> CommandReply.Started runId
                         | SessionCommand.Fork _ -> CommandReply.Forked session
                         | SessionCommand.Btw _ -> CommandReply.Answer "Ephemeral"
                         | _ -> CommandReply.Accepted
@@ -123,13 +147,9 @@ let private fake (tmp: TempDir) =
                         }
             getMedia = fun _ _ _ -> failtest "Unexpected download"
             subscribe = fun _ _ _ -> failtest "Unexpected subscription"
-            manageSchedules =
-                fun op _ ->
-                    schedules.Add op
-                    Task.FromResult(ScheduleReply.Entries [])
         }
 
-    env, client, TuiState.create session.meta snapshot TuiPreferences.defaults, commands, schedules
+    env, client, TuiState.create { snapshot with meta = session.meta } TuiPreferences.defaults, commands, schedules
 
 let private dispatch env client state line =
     task {
@@ -170,6 +190,8 @@ let private commands =
                             ts = DateTimeOffset.UnixEpoch
                             rootSeq = 2L
                             author = "user"
+                            authorId = None
+                            mentionIds = []
                             mentions = [ "a"; "b" ]
                             text = "Switch pagination"
                         }
@@ -209,6 +231,43 @@ let private commands =
                     Expect.equal (anchor, row.kind, row.text) (2L, TranscriptKind.Notice, post.text) "notice"
                     Expect.stringContains (snd row.summary.parts.Head) "Board #9 · user -> @a @b" "heading"
                 }
+            testCaseTask "new and clear leave a managed checkout with its original owner"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, state, _, _ = fake tmp
+
+                    let tree =
+                        {
+                            path = tmp.Dir "home/worktrees/one"
+                            branch = "galatea/one"
+                            baseRepo = state.meta.cwd
+                            baseCommit = "base"
+                        }
+
+                    let managed =
+                        TuiState.advance
+                            (ServerEvent.MetadataChanged
+                                { state.meta with
+                                    worktree = Some tree
+                                    cwd = tree.path
+                                })
+                            state
+
+                    let checkedClient =
+                        { client with
+                            createSession =
+                                fun spec ct ->
+                                    Expect.equal spec.cwd tree.baseRepo "original repository"
+                                    Expect.isFalse spec.worktree "independent session"
+                                    client.createSession spec ct
+                        }
+
+                    for line in [ "/new"; "/clear" ] do
+                        let! result = dispatch env checkedClient managed line
+                        Expect.isTrue result.IsSwitch line
+                }
+
             testCaseTask "session navigation and settled cutpoints"
             <| fun () ->
                 task {
@@ -255,6 +314,15 @@ let private commands =
                     use tmp = new TempDir()
                     let env, client, s, seen, _ = fake tmp
 
+                    let client =
+                        { client with
+                            listSessions = fun _ -> failtest "unexpected metadata lookup"
+                        }
+
+                    let! _ = dispatch env client s "/rename local"
+                    Expect.equal (Seq.exactlyOne seen |> snd) (SessionCommand.Rename "local") "rename"
+                    seen.Clear()
+
                     for line in
                         [
                             "/model"
@@ -287,7 +355,7 @@ let private commands =
 
                     Expect.equal
                         (seen |> Seq.map snd |> List.ofSeq)
-                        (List.map SessionCommand.UpdateSettings expected)
+                        (List.map (List.singleton >> SessionCommand.UpdateSettings) expected)
                         "settings"
                 }
             testCaseTask "observers, child controls, procs, schedules and ephemeral answers"
@@ -345,6 +413,11 @@ let private commands =
                         ] do
                         let! _ = run line
                         ()
+
+                    let! unavailable =
+                        SlashCommands.dispatch { env with manageSchedules = None } client s "/schedules" ct
+
+                    Expect.equal unavailable (Error "Schedules require Galatea.Server.") "standalone"
 
                     match List.ofSeq schedules with
                     | [ ScheduleOp.List
@@ -425,12 +498,7 @@ let private commands =
                                         ]
                         }
 
-                    let state =
-                        TuiState.updateLive
-                            { snapshot with
-                                activeChildren = children
-                            }
-                            s
+                    let state = TuiState.advance (ServerEvent.ChildrenChanged children) s
 
                     let run = dispatch env withBackground state
 
@@ -501,12 +569,7 @@ let private commands =
                             child "other" "session-longer"
                         ]
 
-                    let state =
-                        TuiState.updateLive
-                            { snapshot with
-                                activeChildren = children
-                            }
-                            s
+                    let state = TuiState.advance (ServerEvent.ChildrenChanged children) s
 
                     let run = dispatch env client state
 
@@ -525,14 +588,61 @@ let private commands =
 
                     for target, expected in
                         [
-                            "abcdef1", Some "worker"
-                            "abcdef22-long", Some "worker"
-                            "session", Some "unique"
-                            "other", Some "other"
+                            "abcdef1", Some "abcdef11-long"
+                            "abcdef22-long", Some "abcdef22-long"
+                            "session", Some "session"
+                            "other", Some "session-longer"
                             "off", None
                         ] do
                         let! focus = run ("/agents focus " + target)
                         Expect.equal focus (CommandEffect.FocusAgent expected) target
+
+                    let! focus = run "/agents focus abcdef22-long"
+
+                    let focused =
+                        match focus with
+                        | CommandEffect.FocusAgent target -> TuiState.focusAgent target state
+                        | _ -> failtest "Expected a focus command"
+
+                    let delta id text =
+                        TuiState.advance (ServerEvent.Delta(runId, id, "worker", text))
+
+                    let live =
+                        focused |> delta "abcdef11-long" "hidden" |> delta "abcdef22-long" "selected"
+
+                    Expect.equal live.streams (Map [ "abcdef22-long", [ "selected" ] ]) "only the selected worker"
+                    Expect.equal live.childStreaming (Set.singleton "abcdef11-long") "distinct activity"
+                    Expect.equal (List.last live.transcript.Entries).text "selected" "visible stream"
+
+                    let call =
+                        {
+                            id = "same"
+                            name = "read"
+                            args = "{}"
+                        }
+
+                    let tool agent event =
+                        TuiState.advance (ServerEvent.ToolEvent(runId, agent, "worker", event))
+
+                    let running =
+                        live
+                        |> tool "abcdef11-long" (ToolEvent.Started call)
+                        |> tool "abcdef22-long" (ToolEvent.Started call)
+
+                    Expect.equal running.childTools (Set.singleton ("abcdef11-long", call.id)) "hidden worker"
+
+                    let doneHidden =
+                        running
+                        |> tool
+                            "abcdef11-long"
+                            (ToolEvent.Finished
+                                {
+                                    callId = call.id
+                                    output = Fixtures.output "hidden"
+                                })
+
+                    Expect.equal doneHidden.tools (Map [ ("abcdef22-long", call.id), call ]) "visible call remains"
+                    Expect.isEmpty doneHidden.childTools "hidden call removed"
 
                     Expect.isEmpty seen "local focus and ambiguous commands never reach the engine"
                     let! _ = run "/agents steer abcdef1 keep\ngoing"
@@ -702,6 +812,11 @@ let private commands =
 
                     let! _ =
                         dispatch env client s $"/schedules add --id later --once 2099-01-01 --cwd '{alias}' check"
+
+                    let! unavailable =
+                        SlashCommands.dispatch { env with manageSchedules = None } client s "/schedules" ct
+
+                    Expect.equal unavailable (Error "Schedules require Galatea.Server.") "standalone"
 
                     match List.ofSeq schedules with
                     | [ ScheduleOp.Add job ] ->
@@ -966,7 +1081,7 @@ let private commands =
                                     real.sendCommand id decoded ct)
                         }
 
-                    let s = TuiState.create root.meta snapshot TuiPreferences.defaults
+                    let s = TuiState.create { snapshot with meta = root.meta } TuiPreferences.defaults
                     let! _ = dispatch env client s "!printf private"
                     Expect.isEmpty seen "local default"
                     let! shared = dispatch env client s "!share"
@@ -1009,6 +1124,7 @@ let private commands =
 
 let private approval key =
     {
+        runId = runId
         approvalId = key
         sessionId = "abcd1234"
         callId = "call"
@@ -1046,6 +1162,33 @@ let private screen (device: TestTerminalDevice) text =
             failtestf "No %s in:\n%s" text device.Text
     }
 
+let private approvalLayout runner width height s =
+    let (_, shown), frame =
+        TuiView.frame
+            Backdrop.Off
+            runner
+            TerminalCapabilities.Unknown
+            TerminalTheme.avatarPalette
+            (struct (100, height))
+            s
+            None
+            ignore
+
+    let bounds =
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = height
+        }
+
+    let root = UiLayout.arrange UiViewState.Empty "composer" frame.Element bounds bounds
+
+    let heading =
+        UiLayout.tryFind (fun node -> node.Element.Key = "approval") root |> Option.get
+
+    root, heading, shown
+
 let private views =
     testList
         "unit.views"
@@ -1055,7 +1198,7 @@ let private views =
                 let _, _, s, _, _ = fake tmp
                 let step = TuiState.advance
                 let working = step (ServerEvent.StatusChanged SessionStatus.Working) s
-                let typing = step (ServerEvent.Delta("root", "streaming")) working
+                let typing = step (ServerEvent.Delta(runId, s.meta.id, "root", "streaming")) working
                 Expect.isTrue (typing.director.IsThinking && typing.director.IsStreaming) "active"
                 Expect.equal (List.last typing.transcript.Entries).text "streaming" "delta"
 
@@ -1064,7 +1207,7 @@ let private views =
                 let tools =
                     typing
                     |> step (ServerEvent.EntryCommitted(entry 3L turn))
-                    |> step (ServerEvent.ToolEvent("root", ToolEvent.Started call))
+                    |> step (ServerEvent.ToolEvent(runId, s.meta.id, "root", ToolEvent.Started call))
 
                 Expect.isTrue tools.director.IsRunningTool "running tool"
                 Expect.equal tools.transcript.Entries.Length 3 "one tool, stream replaced"
@@ -1081,8 +1224,8 @@ let private views =
 
                 let doneState =
                     committed
-                    |> step (ServerEvent.ToolEvent("root", ToolEvent.Finished result))
-                    |> step (ServerEvent.Completed(Outcome.Finished "ok"))
+                    |> step (ServerEvent.ToolEvent(runId, s.meta.id, "root", ToolEvent.Finished result))
+                    |> step (completed "ok")
 
                 Expect.equal doneState.director.CompletedTurnRevision 1 "completed"
                 let card = List.last doneState.transcript.Entries
@@ -1094,6 +1237,34 @@ let private views =
 
                 Expect.equal rewound.history.entries s.history.entries "active path only"
                 Expect.equal rewound.history.snapshotSeq 5L "watermark remains monotonic"
+            }
+            test "reconnect replaces uncommitted activity when only the run ID changes" {
+                use tmp = new TempDir()
+                let _, _, s, _, _ = fake tmp
+                let step = TuiState.advance
+                let active = step (ServerEvent.StatusChanged SessionStatus.Working) s
+                let tool = ServerEvent.ToolEvent(runId, s.meta.id, "root", ToolEvent.Started call)
+                let delta = ServerEvent.Delta(runId, s.meta.id, "root", "uncommitted")
+
+                for first in [ delta; tool; ServerEvent.ApprovalRequired(approval "pending") ] do
+                    Expect.equal (step first active).history.activeRunId (Some runId) "remember the first run event"
+
+                let previous = active |> step tool |> step delta
+
+                let reconnect id =
+                    step
+                        (ServerEvent.Snapshot
+                            { active.history with
+                                activeRunId = Some id
+                            })
+                        previous
+
+                let same = reconnect runId
+                Expect.equal (same.streams, same.tools) (previous.streams, previous.tools) "same run"
+                let next = reconnect (Guid.NewGuid().ToString "N")
+                Expect.isEmpty next.streams "discard prior text"
+                Expect.isEmpty next.tools "discard prior calls"
+                Expect.isFalse next.director.IsRunningTool "clear tool indicator"
             }
             test "1,024 active children stream and run parallel tools without touching the transcript" {
                 use tmp = new TempDir()
@@ -1112,6 +1283,7 @@ let private views =
                 let live =
                     { snapshot with
                         status = SessionStatus.Working
+                        activeRunId = Some runId
                         activeChildren = children
                     }
 
@@ -1120,7 +1292,7 @@ let private views =
                 let root =
                     s
                     |> step (ServerEvent.Snapshot live)
-                    |> step (ServerEvent.Delta("root", "root only"))
+                    |> step (ServerEvent.Delta(runId, s.meta.id, "root", "root only"))
 
                 let unchanged (state: TuiState) =
                     Expect.isTrue (obj.ReferenceEquals(root.transcript, state.transcript)) "no transcript rebuild"
@@ -1133,22 +1305,29 @@ let private views =
 
                 for child in children do
                     for _ in 1..3 do
-                        burst <- step (ServerEvent.Delta(child.name, "hidden")) burst
+                        burst <- step (ServerEvent.Delta(runId, child.sessionId, child.name, "hidden")) burst
 
                 unchanged burst
                 Expect.equal burst.childStreaming.Count 1024 "one marker per streaming child"
 
                 for child in children do
                     for tool in [ call; { call with id = "other" } ] do
-                        burst <- step (ServerEvent.ToolEvent(child.name, ToolEvent.Started tool)) burst
+                        burst <-
+                            step
+                                (ServerEvent.ToolEvent(runId, child.sessionId, child.name, ToolEvent.Started tool))
+                                burst
 
                 unchanged burst
                 Expect.isEmpty burst.childStreaming "tool start retires the stream"
                 Expect.equal burst.childTools.Count 2048 "agent and call ID distinguish parallel calls"
 
                 for child in children do
-                    burst <- step (ServerEvent.ToolEvent(child.name, ToolEvent.Finished result)) burst
-                    burst <- step (ServerEvent.Delta(child.name, "more")) burst
+                    burst <-
+                        step
+                            (ServerEvent.ToolEvent(runId, child.sessionId, child.name, ToolEvent.Finished result))
+                            burst
+
+                    burst <- step (ServerEvent.Delta(runId, child.sessionId, child.name, "more")) burst
 
                 unchanged burst
                 Expect.isTrue burst.director.IsRunningTool "other calls still active"
@@ -1159,21 +1338,21 @@ let private views =
                         activeChildren = [ children.Head ]
                     }
 
-                let polled = TuiState.updateLive reduced burst
-                unchanged polled
+                let changed = step (ServerEvent.ChildrenChanged reduced.activeChildren) burst
+                unchanged changed
 
-                for state in [ polled; step (ServerEvent.Snapshot reduced) burst ] do
-                    Expect.equal state.childStreaming (Set.singleton "worker-1") "pruned streams"
-                    Expect.equal state.childTools (Set.singleton ("worker-1", "other")) "pruned calls"
+                for state in [ changed; step (ServerEvent.Snapshot reduced) burst ] do
+                    Expect.equal state.childStreaming (Set.singleton "child-1") "pruned streams"
+                    Expect.equal state.childTools (Set.singleton ("child-1", "other")) "pruned calls"
 
-                let empty = TuiState.updateLive { live with activeChildren = [] } polled
+                let empty = step (ServerEvent.ChildrenChanged []) changed
                 unchanged empty
 
                 for state in
                     [
                         empty
                         step (ServerEvent.StatusChanged SessionStatus.Idle) burst
-                        step (ServerEvent.Completed(Outcome.Finished "done")) burst
+                        step (completed "done") burst
                         step (ServerEvent.Snapshot { live with snapshotSeq = 3L }) burst
                     ] do
                     Expect.isEmpty state.childTools "tool markers cleared"
@@ -1185,13 +1364,27 @@ let private views =
                 let _, _, s, _, _ = fake tmp
 
                 let delta name =
-                    TuiState.advance (ServerEvent.Delta(name, name))
+                    TuiState.advance (ServerEvent.Delta(runId, (if name = "root" then s.meta.id else name), name, name))
 
                 let start name =
-                    TuiState.advance (ServerEvent.ToolEvent(name, ToolEvent.Started call))
+                    TuiState.advance (
+                        ServerEvent.ToolEvent(
+                            runId,
+                            (if name = "root" then s.meta.id else name),
+                            name,
+                            ToolEvent.Started call
+                        )
+                    )
 
                 let finish name =
-                    TuiState.advance (ServerEvent.ToolEvent(name, ToolEvent.Finished result))
+                    TuiState.advance (
+                        ServerEvent.ToolEvent(
+                            runId,
+                            (if name = "root" then s.meta.id else name),
+                            name,
+                            ToolEvent.Finished result
+                        )
+                    )
 
                 let focus = TuiState.focusAgent
 
@@ -1209,8 +1402,8 @@ let private views =
                 Expect.equal (first.tools.Count, first.streams.Count) (2, 2) "visible root and focused activity"
                 Expect.isEmpty first.childStreaming "focused stream is not counted twice"
                 let switched = focus (Some "second") first
-                Expect.equal switched.streams (Map [ "root", [ "root" ] ]) "root stream retained"
-                Expect.equal switched.tools (Map [ ("root", call.id), call ]) "root call retained"
+                Expect.equal switched.streams (Map [ s.meta.id, [ "root" ] ]) "root stream retained"
+                Expect.equal switched.tools (Map [ (s.meta.id, call.id), call ]) "root call retained"
                 Expect.equal switched.childStreaming (Set.singleton "first") "hidden stream tracked"
                 let finished = switched |> finish "first" |> finish "second"
                 Expect.isEmpty finished.childTools "calls retired across focus changes"
@@ -1221,7 +1414,7 @@ let private views =
                 for event in
                     [
                         ServerEvent.StatusChanged SessionStatus.Idle
-                        ServerEvent.Completed(Outcome.Finished "done")
+                        completed "done"
                         ServerEvent.EntryCommitted(entry 3L (Event.Rewind 1L))
                         ServerEvent.Snapshot
                             { snapshot with
@@ -1237,11 +1430,12 @@ let private views =
 
                 for pruned in
                     [
-                        TuiState.updateLive snapshot visible
+                        TuiState.advance (ServerEvent.ChildrenChanged []) visible
                         TuiState.advance
                             (ServerEvent.Snapshot
                                 { snapshot with
                                     status = SessionStatus.Working
+                                    activeRunId = Some runId
                                 })
                             visible
                     ] do
@@ -1251,6 +1445,93 @@ let private views =
                         (pruned.transcript.Entries
                          |> List.exists (fun row -> row.id = "tool-second-tool"))
                         "removed from cached rows"
+            }
+            test "child events and continuing snapshots disambiguate focused streams, tools and approvals" {
+                use tmp = new TempDir()
+                let _, _, s, _, _ = fake tmp
+                let id = "abcdef11-long"
+
+                let worker =
+                    {
+                        name = "worker"
+                        sessionId = id
+                        parentId = "alpha"
+                    }
+
+                let other =
+                    { worker with
+                        sessionId = "abcdef22-long"
+                        parentId = "beta"
+                    }
+
+                let step = TuiState.advance
+
+                let tool event =
+                    step (ServerEvent.ToolEvent(runId, id, worker.name, event))
+
+                let delta = step (ServerEvent.Delta(runId, id, worker.name, "typing"))
+
+                let request =
+                    { approval "one" with
+                        sessionId = id
+                        agentName = worker.name
+                        action = "one\ntwo"
+                    }
+
+                let focused =
+                    s
+                    |> step (ServerEvent.ChildrenChanged [ worker ])
+                    |> TuiState.focusAgent (Some id)
+
+                let title key (state: TuiState) =
+                    let row = state.transcript.Entries |> List.find (fun row -> row.id = key)
+                    snd row.summary.parts.Head
+
+                let streaming = delta focused
+
+                let running =
+                    focused
+                    |> tool (ToolEvent.Started call)
+                    |> delta
+                    |> step (ServerEvent.ApprovalRequired request)
+
+                let runner = AvatarDirectorRunner 120.
+                let label = "worker·abcdef11"
+                Expect.equal (title $"stream-{id}" streaming) "worker" "unique at first"
+
+                for update in
+                    [
+                        (fun (h: HistorySnapshot) -> step (ServerEvent.ChildrenChanged h.activeChildren))
+                        ServerEvent.Snapshot >> step
+                    ] do
+                    let duplicate (state: TuiState) =
+                        update
+                            { state.history with
+                                status = SessionStatus.NeedsApproval
+                                activeChildren = [ worker; other ]
+                            }
+                            state
+
+                    let live = duplicate streaming
+                    Expect.equal (title $"stream-{id}" live) label "stream alone"
+                    Expect.isTrue (obj.ReferenceEquals(live.stable, streaming.stable)) "reuse committed rows"
+                    let both = duplicate running
+                    Expect.equal (title $"tool-{id}-{call.id}" both) $"{label} · read" "running tool"
+                    Expect.equal (title $"stream-{id}" both) label "stream alongside tool"
+                    Expect.equal (title "approval-one" both) $"{label} · shell" "expanded approval"
+                    let _, heading, _ = approvalLayout runner 100 24 both
+
+                    match heading.Element.Node with
+                    | Label([ [ span ] ], _) -> Expect.stringContains span.Text $"{label} · shell" "approval tray"
+                    | _ -> failtest "expected approval heading"
+
+                let gone =
+                    running
+                    |> step (ServerEvent.ChildrenChanged [])
+                    |> tool (ToolEvent.Finished result)
+
+                Expect.equal (title "approval-one" gone) "worker · shell" "approval retains the submitted name"
+                Expect.equal (title "local-1" gone) "worker · tool" "finished tool retains the event name"
             }
             test "only the current oversized approval expands in the transcript" {
                 use tmp = new TempDir()
@@ -1312,23 +1593,26 @@ let private views =
                     { snapshot with
                         activeChildren = [ child ]
                         status = SessionStatus.NeedsApproval
+                        activeRunId = Some runId
                         pendingApprovals = pending.history.pendingApprovals.Add("a", approval "a")
                     }
 
                 let delta name =
-                    TuiState.advance (ServerEvent.Delta(name, "text"))
+                    TuiState.advance (
+                        ServerEvent.Delta(runId, (if name = "root" then s.meta.id else name), name, "text")
+                    )
 
                 let restored =
                     pending
-                    |> TuiState.focusAgent (Some "active")
+                    |> TuiState.focusAgent (Some child.sessionId)
                     |> delta "root"
-                    |> delta "active"
+                    |> delta child.sessionId
                     |> delta "gone"
                     |> TuiState.advance (ServerEvent.Snapshot live)
 
                 Expect.equal restored.approvalOrder [ "z"; "m"; "a" ] "new IDs append once"
-                Expect.equal restored.focusedAgent (Some "active") "continuing snapshot preserves focus"
-                Expect.equal (Map.keys restored.streams |> List.ofSeq) [ "active"; "root" ] "still streaming"
+                Expect.equal restored.focusedAgent (Some child.sessionId) "continuing snapshot preserves focus"
+                Expect.equal (Map.keys restored.streams |> List.ofSeq) [ s.meta.id; child.sessionId ] "still streaming"
                 Expect.isEmpty restored.childStreaming "inactive hidden child removed"
 
                 let deciding =
@@ -1337,6 +1621,20 @@ let private views =
                     }
 
                 Expect.equal (TuiState.currentApproval deciding) (Some("m", approval "m", false)) "next undecided"
+
+                let shown = TuiState.approvalFrame pending (approval "z")
+
+                let switched =
+                    { restored with
+                        history =
+                            { restored.history with
+                                meta = { restored.meta with id = "different" }
+                            }
+                    }
+
+                Expect.isNone (TuiState.actionable switched (Some shown)) "same ID in a different session"
+                Expect.isNone (TuiState.actionable deciding (Some shown)) "next approval awaits its own frame"
+                Expect.equal (TuiState.batchIds restored shown (Deny None)) [ "z"; "m" ] "deny excludes new arrivals"
 
                 let next =
                     deciding
@@ -1347,16 +1645,123 @@ let private views =
                                 pendingApprovals = Map [ "z", approval "z" ]
                             }
                     )
-                    |> TuiState.updateLive { live with activeChildren = [] }
+                    |> TuiState.advance (ServerEvent.ChildrenChanged [])
 
                 Expect.equal next.approvalOrder [ "z" ] "missing and resolved IDs removed"
                 Expect.equal (TuiState.currentApproval next) (Some("z", approval "z", true)) "all deciding"
-                Expect.equal (Map.keys next.streams |> List.ofSeq) [ "root" ] "poll prunes child"
+                Expect.equal (Map.keys next.streams |> List.ofSeq) [ s.meta.id ] "child removal prunes streams"
 
                 Expect.isFalse
-                    (List.exists (fun (row: TranscriptEntry) -> row.id = "stream-active") next.transcript.Entries)
+                    (List.exists (fun (row: TranscriptEntry) -> row.id = "stream-child") next.transcript.Entries)
                     "no stale row"
             }
+            test "approval shortcuts require the full heading, action and any nonempty reason in the final layout" {
+                use tmp = new TempDir()
+                let _, _, state, _, _ = fake tmp
+                let runner = AvatarDirectorRunner 120.
+
+                let actionable width height reason =
+                    let request = { approval "one" with reason = reason }
+                    let s = TuiState.advance (ServerEvent.ApprovalRequired request) state
+
+                    let root, heading, shown = approvalLayout runner width height s
+                    Expect.equal heading.Clip.Height 1 "heading visible"
+                    shown |> Option.bind (TuiView.visibleApproval root) |> TuiState.actionable s
+
+                Expect.isNone (actionable 100 2 "") "action clipped"
+                Expect.isNone (actionable 100 3 "why") "reason clipped"
+                Expect.isSome (actionable 100 3 "") "no reason required"
+                Expect.isNone (actionable 30 10 "why") "width shrank after preparing the heading"
+                Expect.isSome (actionable 100 10 "why") "all visible"
+            }
+
+            testCaseTask "approval shortcuts use the committed frame even while a newer frame is writing"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, s, _, _ = fake tmp
+                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    use first = new ManualResetEventSlim()
+                    use third = new ManualResetEventSlim()
+                    let events = Channel.CreateBounded<ServerEvent> 8
+                    let sent = Channel.CreateBounded<SessionCommand> 8
+
+                    let emit e =
+                        Expect.isTrue (events.Writer.TryWrite e) "feed"
+
+                    let next () = sent.Reader.ReadAsync(timeout.Token)
+                    let mutable pause = ignore
+
+                    // The virtual screen has changed, but Write has not returned to UiApp yet.
+                    let device = TestTerminalDevice(100, 28, afterWrite = fun _ token -> pause token)
+
+                    pause <-
+                        fun (token: CancellationToken) ->
+                            if device.Contains "[d] Deny 3" then
+                                third.Wait token
+                            elif device.Contains "echo hello" then
+                                first.Wait token
+
+                    let client =
+                        { client with
+                            subscribe = fun _ _ token -> events.Reader.ReadAllAsync token
+                            sendCommand =
+                                fun _ cmd _ ->
+                                    Expect.isTrue (sent.Writer.TryWrite cmd) "request"
+                                    Task.FromResult CommandReply.Accepted
+                        }
+
+                    let run =
+                        Interactive.runTerminal
+                            env.home
+                            false
+                            {
+                                sessionId = s.meta.id
+                                noAltScreen = true
+                            }
+                            client
+                            None
+                            device
+                            timeout.Token
+
+                    try
+                        emit (ServerEvent.Snapshot { snapshot with entries = [] })
+                        emit (ServerEvent.ApprovalRequired(approval "one"))
+                        do! screen device "echo hello"
+                        device.Push "y"
+                        device.Push "es\r"
+                        let! probe = next ()
+                        Expect.equal probe (SessionCommand.UserInput("yes", [])) "y before commit stayed in the draft"
+                        first.Set()
+                        emit (ServerEvent.ApprovalRequired(approval "two"))
+                        do! screen device "[a] Approve 2 shell  [d] Deny 2"
+
+                        emit (
+                            ServerEvent.ApprovalRequired
+                                { approval "three" with
+                                    action = "late request"
+                                }
+                        )
+
+                        do! screen device "[d] Deny 3"
+                        device.Push "a"
+
+                        for key in [ "one"; "two" ] do
+                            let! decision = next ()
+                            Expect.equal decision (SessionCommand.Approve(key, Approve)) "only the committed batch"
+
+                        third.Set()
+                        do! screen device "late request"
+                        device.Push "/exit\r"
+                        let! code = run.WaitAsync timeout.Token
+                        Expect.equal code 0 "detached"
+                        Expect.equal sent.Reader.Count 0 "no approval of the late request"
+                    finally
+                        first.Set()
+                        third.Set()
+                        timeout.Cancel()
+                }
+
             testCaseTask
                 "batch approvals start in FIFO order, limit concurrency and reopen only failures with one notice"
             <| fun () ->
@@ -1418,6 +1823,7 @@ let private views =
                                 subscribe = subscribe
                                 sendCommand = send
                             }
+                            None
                             device
                             timeout.Token
 
@@ -1446,7 +1852,7 @@ let private views =
 
                         do! screen device "2 approvals failed: review failed"
                         Expect.equal (device.Text.Split("review failed", StringSplitOptions.None).Length) 2 "one notice"
-                        do! screen device "[d] Deny all"
+                        do! screen device "[d] Deny 2"
                         device.Push "d"
 
                         for key in [ keys[0]; keys[7] ] do
@@ -1475,7 +1881,7 @@ let private views =
                         Expect.isTrue (events.Writer.TryWrite event) "feed"
 
                     let live =
-                        { snapshot with
+                        { s.history with
                             activeChildren =
                                 [
                                     for name in [ "worker"; "helper" ] ->
@@ -1530,6 +1936,7 @@ let private views =
                                 noAltScreen = true
                             }
                             client
+                            None
                             device
                             timeout.Token
 
@@ -1550,15 +1957,39 @@ let private views =
                         do! screen device "/rename"
                         device.Push "\u0015@exa\t"
                         do! screen device "@example.fs"
-                        emit (ServerEvent.Delta("worker", "hidden delta"))
-                        emit (ServerEvent.ToolEvent("helper", ToolEvent.Started call))
+
+                        emit (
+                            ServerEvent.MetadataChanged
+                                { s.meta with
+                                    title = "Renamed"
+                                    readOnly = true
+                                }
+                        )
+
+                        do! screen device "Renamed"
+                        do! screen device "PLAN"
+
+                        emit (
+                            ServerEvent.ProcsChanged
+                                [
+                                    {
+                                        procId = "p"
+                                        launchCommand = "cat"
+                                        notifyAt = None
+                                    }
+                                ]
+                        )
+
+                        do! screen device "1 proc"
+                        emit (ServerEvent.Delta(runId, "worker-id", "worker", "hidden delta"))
+                        emit (ServerEvent.ToolEvent(runId, "helper-id", "helper", ToolEvent.Started call))
                         do! screen device "2 agents"
                         do! screen device "1 streaming"
                         do! screen device "1 tool"
                         Expect.isFalse (device.Contains "hidden delta") "unfocused child hidden"
                         device.Push "\u0015/agents focus worker-id\r"
                         do! screen device "@worker"
-                        emit (ServerEvent.Delta("worker", "focused delta"))
+                        emit (ServerEvent.Delta(runId, "worker-id", "worker", "focused delta"))
                         do! screen device "focused delta"
                         device.Push "/agents focus off\r"
                         do! screen device "Following root only."
@@ -1567,7 +1998,7 @@ let private views =
                         device.Push "\u0015draft"
                         do! screen device "draft"
                         emit (ServerEvent.StatusChanged SessionStatus.Working)
-                        emit (ServerEvent.Delta("root", "incoming"))
+                        emit (ServerEvent.Delta(runId, s.meta.id, "root", "incoming"))
                         do! screen device "incoming"
 
                         emit (ServerEvent.ApprovalRequired(approval "z"))
@@ -1583,8 +2014,7 @@ let private views =
                         for expected in
                             [
                                 "(1/2)"
-                                "[y] Approve"
-                                "[n] Deny"
+                                "Clear draft for shortcuts"
                                 "reviewer"
                                 "shell"
                                 "echo hello"
@@ -1599,16 +2029,24 @@ let private views =
 
                         singleOnly ()
                         device.Push "y"
+                        do! screen device "drafty"
+                        device.Push "n"
+                        do! screen device "draftyn"
+                        Expect.equal requests.Reader.Count 0 "draft letters never decide"
+                        device.Push "\u0015"
+                        do! screen device "[a] Approve 2 shell  [d] Deny 2"
+                        device.Push "y"
                         let! first = next ()
                         Expect.equal first (SessionCommand.Approve("z", Approve)) "new smaller UUID did not take focus"
                         do! screen device "second action"
-                        device.Push "\u0015"
-                        do! screen device "Steer this turn"
+                        do! screen device "[n] Deny"
                         singleOnly ()
                         device.Push "d"
                         do! screen device "› d"
                         device.Push "raft"
                         do! screen device "draft"
+                        device.Push "\u0015"
+                        do! screen device "[n] Deny"
                         device.Push "n"
                         let! second = next ()
 
@@ -1619,7 +2057,7 @@ let private views =
 
                         do! screen device "Deciding"
                         do! screen device "echo hello"
-                        device.Push "y\r"
+                        device.Push "draft\r"
                         let! cmd = next ()
 
                         Expect.equal
@@ -1649,7 +2087,7 @@ let private views =
                             )
 
                         do! screen device "(1/5)"
-                        do! screen device "[a] Approve shell  [d] Deny all"
+                        do! screen device "[a] Approve 3 shell  [d] Deny 5"
                         device.Push "adapt"
                         do! screen device "adapt"
                         device.Push "a"
@@ -1700,7 +2138,7 @@ let private views =
                         timeout.Cancel()
                 }
             testSequenced
-            <| testCaseTask "multiline and tab editor submissions suspend and re-enter raw mode" (fun () ->
+            <| testCaseTask "editor submissions re-enter raw mode and wait for fresh approval shortcuts" (fun () ->
                 task {
                     use tmp = new TempDir()
                     let env, client, s, _, _ = fake tmp
@@ -1708,15 +2146,31 @@ let private views =
                     File.SetUnixFileMode(script, enum<UnixFileMode> 0o700)
                     let previous = Environment.GetEnvironmentVariable "VISUAL"
 
-                    let subscribe _ _ token =
-                        let events = Channel.CreateBounded<ServerEvent> 1
+                    let events = Channel.CreateBounded<ServerEvent> 2
 
+                    let sent =
+                        TaskCompletionSource<SessionCommand>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use release = new ManualResetEventSlim()
+
+                    let resumed =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let subscribe _ _ token =
                         events.Writer.TryWrite(ServerEvent.Snapshot { snapshot with entries = [] })
                         |> ignore
 
                         events.Reader.ReadAllAsync token
 
-                    let device = TestTerminalDevice(90, 24)
+                    let mutable pause = ignore
+                    let device = TestTerminalDevice(90, 24, afterWrite = fun _ token -> pause token)
+
+                    pause <-
+                        fun (token: CancellationToken) ->
+                            if device.Starts = 4 && device.Contains "[y] Approve" then
+                                resumed.TrySetResult() |> ignore
+                                release.Wait token
+
                     use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                     try
@@ -1730,7 +2184,14 @@ let private views =
                                     sessionId = s.meta.id
                                     noAltScreen = false
                                 }
-                                { client with subscribe = subscribe }
+                                { client with
+                                    subscribe = subscribe
+                                    sendCommand =
+                                        fun _ cmd _ ->
+                                            sent.TrySetResult cmd |> ignore
+                                            Task.FromResult CommandReply.Accepted
+                                }
+                                None
                                 device
                                 timeout.Token
 
@@ -1742,10 +2203,22 @@ let private views =
                             do! screen device (draft + " edited")
                             Expect.equal device.Starts (before + 1) "terminal resumed"
 
+                        Environment.SetEnvironmentVariable("VISUAL", "/bin/true")
+                        device.Push "\u0015"
+                        events.Writer.TryWrite(ServerEvent.ApprovalRequired(approval "one")) |> ignore
+                        do! screen device "[y] Approve"
+                        device.Push "\u0005"
+                        do! resumed.Task.WaitAsync timeout.Token
+                        device.Push "y"
+                        device.Push "es\r"
+                        let! cmd = sent.Task.WaitAsync timeout.Token
+                        Expect.equal cmd (SessionCommand.UserInput("yes", [])) "old frame no longer actionable"
+                        release.Set()
                         device.Push "\u0015/exit\r"
                         let! code = run.WaitAsync(timeout.Token)
                         Expect.equal code 0 "exit"
                     finally
+                        release.Set()
                         timeout.Cancel()
                         Environment.SetEnvironmentVariable("VISUAL", previous)
                 })
@@ -1772,6 +2245,7 @@ let private views =
 
                         let history =
                             { snapshot with
+                                meta = { snapshot.meta with id = id }
                                 status = SessionStatus.Working
                                 entries = snapshot.entries |> List.filter (fun e -> e.seq > after)
                             }
@@ -1798,6 +2272,7 @@ let private views =
                                 subscribe = subscribe
                                 sendCommand = send
                             }
+                            None
                             device
                             timeout.Token
 
@@ -1859,6 +2334,7 @@ let private views =
                             TerminalTheme.avatarPalette
                             size
                             s
+                            None
                             ignore
                         |> snd
 
@@ -1904,6 +2380,24 @@ let private views =
                                 ServerEvent.Snapshot
                                     { snapshot with
                                         snapshotSeq = 4L
+                                        meta = { s.meta with title = "restored" }
+                                        activeChildren =
+                                            [
+                                                {
+                                                    name = "worker"
+                                                    sessionId = "child"
+                                                    parentId = s.meta.id
+                                                }
+                                            ]
+                                        activeProcs =
+                                            [
+                                                {
+                                                    procId = "p"
+                                                    launchCommand = "cat"
+                                                    notifyAt = None
+                                                }
+                                            ]
+                                        latestNote = Some "recovered"
                                         pendingApprovals = Map [ "x", approval "x" ]
                                     }
                             )
@@ -1925,122 +2419,117 @@ let private views =
                     Expect.equal (List.ofSeq cursors) [ 2L; 3L; 0L ] "afterSeq on disconnect"
                     Expect.equal state.history.entries snapshot.entries "no stale tail"
                     Expect.isTrue (state.history.pendingApprovals.ContainsKey "x") "restored question"
+                    Expect.equal state.meta.title "restored" "metadata"
+                    Expect.equal state.history.latestNote (Some "recovered") "note"
+
+                    Expect.equal
+                        (state.history.activeChildren.Length, state.history.activeProcs.Length)
+                        (1, 1)
+                        "live lists"
                 }
-            testCaseTask
-                "pump keeps SSE alive across timed polls, drains a late read fault on poll error and cancels cleanly"
+            testCaseTask "pump follows live state while working and idle without polling history"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
                     let _, client, s, _, _ = fake tmp
-                    use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                    let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-                    let polls = ResizeArray<int64 * int>()
-                    let disposals = ResizeArray<bool * int>()
-                    let mutable subscribed = 0
-                    let mutable reading = 0
+                    use stop = new CancellationTokenSource(TimeSpan.FromSeconds 6.)
+                    let events = Channel.CreateBounded<ServerEvent> 8
 
-                    let subscribe _ _ (token: CancellationToken) =
-                        subscribed <- subscribed + 1
-                        let attempt = subscribed
-                        let mutable moves = 0
+                    let emit event =
+                        Expect.isTrue (events.Writer.TryWrite event) "queued"
 
-                        let mutable current =
-                            ServerEvent.Snapshot
-                                { snapshot with
-                                    entries = []
-                                    status = SessionStatus.Working
-                                }
+                    let mutable reads = 0
 
-                        let wait () =
-                            task {
-                                Interlocked.Increment(&reading) |> ignore
-
-                                try
-                                    if attempt = 3 then
-                                        ready.TrySetResult() |> ignore
-
-                                    try
-                                        do! Task.Delay(Timeout.Infinite, token)
-                                        return false
-                                    with :? OperationCanceledException ->
-                                        do! Task.Yield()
-
-                                        if attempt = 2 then
-                                            return raise (IOException "late read failure")
-                                        else
-                                            return raise (OperationCanceledException token)
-                                finally
-                                    Interlocked.Decrement(&reading) |> ignore
-                            }
-
-                        { new IAsyncEnumerable<ServerEvent> with
-                            member _.GetAsyncEnumerator _ =
-                                { new IAsyncEnumerator<ServerEvent> with
-                                    member _.Current = current
-
-                                    member _.MoveNextAsync() =
-                                        moves <- moves + 1
-
-                                        match moves with
-                                        | 1 -> ValueTask<bool>(true)
-                                        | 2 when attempt = 1 ->
-                                            current <- ServerEvent.StatusChanged SessionStatus.Idle
-                                            ValueTask<bool>(true)
-                                        | _ -> ValueTask<bool>(wait ())
-
-                                    member _.DisposeAsync() =
-                                        disposals.Add(token.IsCancellationRequested, Volatile.Read(&reading))
-                                        ValueTask()
-                                }
+                    let client =
+                        { client with
+                            subscribe = fun _ _ token -> events.Reader.ReadAllAsync token
+                            getHistory =
+                                fun _ _ _ ->
+                                    Interlocked.Increment(&reads) |> ignore
+                                    Task.FromResult snapshot
                         }
 
-                    let mutable pollCalls = 0
+                    let meta =
+                        { s.meta with
+                            title = "changed"
+                            readOnly = true
+                        }
 
-                    let getHistory _ after _ =
-                        pollCalls <- pollCalls + 1
-                        polls.Add(after, Volatile.Read(&reading))
+                    let child =
+                        {
+                            name = "worker"
+                            sessionId = "worker-id"
+                            parentId = meta.id
+                        }
 
-                        if pollCalls = 2 then
-                            Task.FromResult
-                                { snapshot with
-                                    entries = []
-                                    status = SessionStatus.Working
-                                }
-                        else
-                            Task.FromException<HistorySnapshot>(IOException "poll failed")
+                    let proc =
+                        {
+                            procId = "proc"
+                            launchCommand = "cat"
+                            notifyAt = None
+                        }
+
+                    let ready =
+                        TaskCompletionSource<TuiState>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let mutable state = s
 
                     let post change =
                         state <- change state
+
+                        if state.history.activeProcs = [ proc ] then
+                            ready.TrySetResult state |> ignore
+
+                        if state.history.snapshotSeq = 4L then
+                            stop.Cancel()
+
                         Task.FromResult true
 
-                    let run =
-                        Interactive.pump
-                            { client with
-                                subscribe = subscribe
-                                getHistory = getHistory
+                    emit (
+                        ServerEvent.Snapshot
+                            { s.history with
+                                entries = []
+                                status = SessionStatus.Working
                             }
-                            s.meta.id
-                            2L
-                            post
-                            stop.Token
+                    )
 
-                    do! ready.Task.WaitAsync(stop.Token)
-                    stop.Cancel()
-                    do! run.WaitAsync(TimeSpan.FromSeconds 2.)
+                    emit (ServerEvent.MetadataChanged meta)
+                    emit (ServerEvent.ChildrenChanged [ child ])
+                    emit (ServerEvent.ProcsChanged [ proc ])
+                    let work = Interactive.pump client meta.id 2L post stop.Token
+                    let! live = ready.Task.WaitAsync stop.Token
+                    Expect.equal live.meta meta "title and mode"
+                    Expect.equal live.history.activeChildren [ child ] "children"
+                    do! Task.Delay(1100, stop.Token)
+                    emit (ServerEvent.ChildrenChanged [])
+                    emit (ServerEvent.StatusChanged SessionStatus.Idle)
+                    emit (ServerEvent.ProcsChanged [])
 
-                    Expect.equal
-                        (List.ofSeq polls)
-                        [ Int64.MaxValue, 0; Int64.MaxValue, 1; Int64.MaxValue, 1 ]
-                        "forced poll precedes read; timed polls keep the single SSE read alive"
+                    let note =
+                        { call with
+                            name = "note"
+                            args = """{"content":"updated"}"""
+                        }
 
-                    Expect.equal
-                        (List.ofSeq disposals)
-                        (List.replicate 3 (true, 0))
-                        "all pending reads settled before disposal"
+                    emit (
+                        ServerEvent.EntryCommitted(
+                            entry 3L (Event.ModelTurn(TurnContent.ToolCalls [ TurnBlock.Call note ], None))
+                        )
+                    )
 
-                    Expect.isTrue state.director.Connected "recovered from poll errors"
+                    emit (ServerEvent.EntryCommitted(entry 4L (Event.ToolResult result)))
+                    do! work
+                    Expect.equal reads 0 "no history requests"
+                    Expect.isEmpty state.history.activeProcs "process exited after idle"
+                    Expect.equal state.history.latestNote (Some "updated") "note projected"
+
+                    let commit n event =
+                        TuiState.advance (ServerEvent.EntryCommitted(entry n event))
+
+                    let compacted = commit 5L (Event.Compaction(4L, "summary", None)) state
+                    Expect.isNone compacted.history.latestNote "compaction"
+                    let restored = commit 6L (Event.Rewind 4L) compacted
+                    Expect.equal restored.history.latestNote (Some "updated") "rewind restores note"
                 }
             testSequenced
             <| testCaseTask
@@ -2060,9 +2549,9 @@ let private views =
                             | 1 ->
                                 emit (ServerEvent.Snapshot snapshot)
                                 emit (ServerEvent.EntryCommitted(entry 3L (Event.Input(User, "prompt", []))))
-                                emit (ServerEvent.Delta("root", "root-"))
-                                emit (ServerEvent.Delta("worker", "hidden-child"))
-                                emit (ServerEvent.Delta("root", "answer"))
+                                emit (ServerEvent.Delta(runId, s.meta.id, "renamed", "root-"))
+                                emit (ServerEvent.Delta(runId, "worker-id", "root", "hidden-child"))
+                                emit (ServerEvent.Delta(runId, s.meta.id, "root", "answer"))
                             | 2 ->
                                 emit (
                                     ServerEvent.Snapshot
@@ -2074,8 +2563,8 @@ let private views =
                                         }
                                 )
 
-                                emit (ServerEvent.Delta("worker", "hidden-child"))
-                                emit (ServerEvent.Completed(Outcome.Finished "final root answer"))
+                                emit (ServerEvent.Delta(runId, "worker-id", "root", "hidden-child"))
+                                emit (completed "final root answer")
                             | 3 ->
                                 emit (
                                     ServerEvent.Snapshot
@@ -2145,7 +2634,8 @@ let private active =
             let home = tmp.Dir "home"
             use engine = new SessionEngine(home, ServerTests.config url)
             use! _host = Host.StartAsync(home, engine, binaryHash = "tui")
-            let client = Client.connectUnix home
+            use connection = Client.connectUnix home
+            let client = connection.engine
             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
             let token = timeout.Token
             let! session = client.createSession (ServerTests.create (tmp.Dir "repo")) token
@@ -2154,7 +2644,11 @@ let private active =
             let send target cmd =
                 task {
                     let! response = client.sendCommand target cmd token
-                    Expect.equal response CommandReply.Accepted "accepted"
+
+                    if cmd.IsUserInput then
+                        Expect.isTrue response.IsStarted "started"
+                    else
+                        Expect.equal response CommandReply.Accepted "accepted"
                 }
 
             do! send id (SessionCommand.UserInput("original", []))

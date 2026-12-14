@@ -400,6 +400,73 @@ module internal UnixFileStatus =
             | 2 -> None
             | error -> raise (IOException($"Cannot open '{relative}': {(Win32Exception error).Message}"))
 
+    let createPrivateFile (path: string) =
+        let options =
+            FileStreamOptions(
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                UnixCreateMode = enum<UnixFileMode> 0o600
+            )
+
+        new FileStream(path, options)
+
+    let deleteTemp path =
+        try
+            File.Delete path
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
+    let atomicWrite (path: string) strictFsync write =
+        let temp =
+            Path.Combine(Path.GetDirectoryName path |> nonNull, Path.GetRandomFileName())
+
+        use stream = createPrivateFile temp
+
+        try
+            write stream
+            stream.Flush strictFsync
+            File.Move(temp, path, true)
+        with _ ->
+            deleteTemp temp
+            reraise ()
+
+    let readBounded (stream: FileStream) maxBytes =
+        let length = stream.Length
+
+        if length > int64 maxBytes then
+            raise (InvalidDataException $"File exceeds {maxBytes} bytes.")
+
+        let bytes = Array.zeroCreate<byte>(int length)
+        stream.ReadExactly bytes
+        bytes
+
+    [<DllImport("libc", ExactSpelling = true)>]
+    extern uint32 geteuid()
+
+    let isOwnedFile privateMode handle =
+        match statusHandle handle with
+        | Some s when s.owner = geteuid () && int s.mode &&& 0xf000 = 0x8000 ->
+            if privateMode then
+                int s.mode &&& 0o7777 = 0o600
+            else
+                int s.mode &&& 0o022 = 0
+        | _ -> false
+
+    let readOwned (path: string) limit privateMode =
+        if path.Contains '\000' then
+            invalidArg "path" "Invalid file name."
+
+        tryOpenAt (cwd ()) path path
+        |> Option.map (fun handle ->
+            use file = handle
+
+            if not (isOwnedFile privateMode file) then
+                raise (UnauthorizedAccessException $"Expected a user-owned regular file at {path}.")
+
+            use stream = new FileStream(file, FileAccess.Read)
+            readBounded stream limit)
+
     [<DllImport("libc", SetLastError = true)>]
     extern nativeint private fdopendir(int fd)
 
@@ -527,8 +594,24 @@ module internal UnixFileStatus =
 
     let private wouldBlock = if OperatingSystem.IsMacOS() then 35 else 11
 
-    let tryExclusiveLock handle =
-        if flock (handle, int StoreLockMode.Exclusive ||| 4 (* LOCK_NB *) ) = 0 then
+    // Unlock the open file description before closing so a concurrent child between fork() and execve()
+    // cannot keep the flock held after the parent releases it.
+    let private releaseLock (handle: SafeFileHandle) =
+        try
+            if not handle.IsInvalid && not handle.IsClosed then
+                flock (handle, 8 (* LOCK_UN *) ) |> ignore
+        finally
+            handle.Dispose()
+
+    [<Sealed; NoEquality; NoComparison>]
+    type LockLease(handle: SafeFileHandle) =
+        member _.Handle = handle
+
+        interface IDisposable with
+            member _.Dispose() = releaseLock handle
+
+    let tryExclusiveLock (lease: LockLease) =
+        if flock (lease.Handle, int StoreLockMode.Exclusive ||| 4 (* LOCK_NB *) ) = 0 then
             true
         else
             match Marshal.GetLastPInvokeError() with
@@ -558,6 +641,7 @@ module internal UnixFileStatus =
             FileLockError.Failed failure
 
     let private lockHandle name (mode: StoreLockMode) (handle: SafeFileHandle) validate =
+        let lease = new LockLease(handle)
         let mutable transferred = false
 
         try
@@ -587,18 +671,12 @@ module internal UnixFileStatus =
                     Error(FileLockError.Failed(IOException $"The {name} file changed while opening it."))
                 else
                     transferred <- true
-                    Ok handle
+                    Ok lease
             with :? IOException as failure ->
                 Error(FileLockError.Failed failure)
         finally
             if not transferred then
-                handle.Dispose()
-
-    let tryLock parent path mode =
-        tryOpenAt parent path path
-        |> Option.map (fun handle ->
-            lockHandle (Path.GetFileName path) mode handle (fun _ -> true)
-            |> Result.defaultWith (lockException >> raise))
+                (lease :> IDisposable).Dispose()
 
     let matchesEntry handle path =
         withDescriptor handle (fun fd -> inspect fd "" = entry path)
@@ -649,12 +727,3 @@ module internal UnixFileStatus =
 
     let openLock path mode createNew =
         claimLock path mode createNew |> Result.defaultWith (lockException >> raise)
-
-    // Unlock the open file description before closing so a concurrent child between fork() and execve()
-    // cannot keep the flock held after the parent releases it.
-    let releaseLock (handle: SafeFileHandle) =
-        try
-            if not handle.IsInvalid && not handle.IsClosed then
-                flock (handle, 8 (* LOCK_UN *) ) |> ignore
-        finally
-            handle.Dispose()

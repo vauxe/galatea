@@ -438,8 +438,6 @@ type internal CompanionView
         | _ -> false
 
     let backdropElement height (avatar: AvatarInteraction) dispatch onPoke draw frame =
-        let nextMode = options.Display.Next
-
         let configurePointer (bindings: Bindings) =
             bindings.Click <-
                 Some(fun args ->
@@ -460,11 +458,7 @@ type internal CompanionView
         |> Ui.fill
         |> Ui.bind (fun bindings ->
             if avatar.uiHidden then
-                TerminalKeys.configureStage
-                    bindings
-                    (fun () -> dispatch (StageAction.SetCompanionDisplay nextMode))
-                    (fun () -> dispatch (StageAction.ToggleColor))
-                    None)
+                TerminalKeys.configureStage bindings None)
         |> Ui.bind configurePointer
 
     let disposal =

@@ -557,7 +557,10 @@ type UiApp
                         frameCompleted |> Option.iter (fun observe -> observe timing)
 
                         match frameCommitted, presentation.Displayed with
-                        | Some observe, Some layout -> observe (timing, layout)
+                        | Some observe, Some layout ->
+                            observe (timing, layout)
+                            // The committed frame can change bindings on an already prepared view.
+                            invalidateLayout ()
                         | _ -> ())
                 CapabilitiesChanged = onUpdate (defaultArg capabilitiesChanged ignore)
             }

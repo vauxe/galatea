@@ -213,9 +213,9 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
 
         let notice msg = append (Event.Input(Notice, msg, []))
 
-        let drain () =
+        let drain mode =
             task {
-                let inputs = ports.drainInputs ()
+                let inputs = ports.drainInputs mode
 
                 for input in inputs do
                     do! append (Event.Input input)
@@ -230,6 +230,14 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
         let mutable steps, truncated, warned = 0, 0, false
         let mutable streak = None, 0
 
+        let finishIfEmpty result =
+            task {
+                let! arrived = drain DrainMode.FinishIfEmpty
+
+                if not arrived then
+                    outcome <- Some result
+            }
+
         try
             while outcome.IsNone && steps < config.maxSteps do
                 ct.ThrowIfCancellationRequested()
@@ -238,11 +246,12 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
                 match budget with
                 | BudgetStatus.Exhausted -> outcome <- Some Outcome.Exhausted
                 | (BudgetStatus.SoftWarning _ | BudgetStatus.Ok) ->
-                    let beforeInputs = newest
-                    let! arrived = drain ()
+                    let! arrived = drain DrainMode.Continue
 
                     if not arrived then
-                        outcome <- idle beforeInputs
+                        match idle newest with
+                        | Some result -> do! finishIfEmpty result
+                        | None -> ()
 
                 if outcome.IsNone then
                     match budget with
@@ -289,12 +298,7 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
                             outcome <- Some(Outcome.Failed reason)
                         | TurnContent.FinalText blocks ->
                             do! append model
-                            truncated <- 0
-                            streak <- None, 0
-                            let! arrived = drain ()
-
-                            if not arrived then
-                                outcome <- Some(Outcome.Finished(extractText blocks))
+                            do! finishIfEmpty (Outcome.Finished(extractText blocks))
 
             return Option.defaultValue Outcome.Exhausted outcome
         with :? OperationCanceledException when ct.IsCancellationRequested ->

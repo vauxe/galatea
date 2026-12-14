@@ -5,7 +5,6 @@ open System.Collections.Generic
 open System.Globalization
 open System.IO
 open System.Net
-open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -167,6 +166,8 @@ let private validId (id: string) =
     && id <> "."
     && id <> ".."
     && not (id.Contains '/' || id.Contains '\\')
+
+let schedulesUnavailable = "Schedules require Galatea.Server."
 
 let parse (args: string array) : Result<Command, string> =
     let flags = Dictionary<string, string>(StringComparer.Ordinal)
@@ -455,6 +456,7 @@ let parse (args: string array) : Result<Command, string> =
             | [ "server"; "stop" ] ->
                 do! only [ "--if-idle" ]
                 return Server(Stop(has "--if-idle"))
+            | "schedules" :: _ when has "--no-daemon" -> return! Error schedulesUnavailable
             | [ "schedules"; "list" ] -> return! routed [] (fun c -> Schedules(c, ScheduleOp.List))
             | [ "schedules"; ("run" | "remove" as verb); id ] when validId id ->
                 return!
@@ -548,27 +550,34 @@ let private jsonLine write =
 let boardTitle (entry: BoardEntry) =
     $"Board #{entry.seq} · {entry.author}{BoardEntry.mentionSuffix entry}"
 
-let private emit (sessionId: string) (event: ServerEvent) =
-    let line (agent: string) (kind: string) body =
+let private emit (sessionId: string) runId (event: ServerEvent) =
+    let line (agentId: SessionId) (agent: string) (kind: string) body =
         jsonLine (fun w ->
             w.WriteString("type", kind)
             w.WriteString("sessionId", sessionId)
+            w.WriteString("agentId", agentId)
             w.WriteString("agent", agent)
             body w)
 
     match event with
-    | ServerEvent.Delta(agent, text) -> line agent "delta" (fun w -> w.WriteString("text", text))
-    | ServerEvent.ToolEvent(agent, ToolEvent.Started call) ->
-        line agent "tool-started" (fun w ->
+    | ServerEvent.Delta(id, agentId, agent, text) when id = runId ->
+        line agentId agent "delta" (fun w -> w.WriteString("text", text))
+    | ServerEvent.ToolEvent(id, agentId, agent, ToolEvent.Started call) when id = runId ->
+        line agentId agent "tool-started" (fun w ->
             w.WriteString("callId", call.id)
             w.WriteString("name", call.name)
             w.WriteString("args", call.args))
-    | ServerEvent.ToolEvent(agent, ToolEvent.Finished reply) ->
-        line agent "tool-finished" (fun w ->
+    | ServerEvent.ToolEvent(id, agentId, agent, ToolEvent.Finished reply) when id = runId ->
+        line agentId agent "tool-finished" (fun w ->
             w.WriteString("callId", reply.callId)
             w.WriteBoolean("isError", reply.output.isError)
             w.WriteString("text", reply.output.content))
-    | ServerEvent.BoardPosted entry -> line entry.author "board-posted" (fun w -> BoardEntry.write w entry)
+    | ServerEvent.Delta _
+    | ServerEvent.ToolEvent _
+    | ServerEvent.MetadataChanged _
+    | ServerEvent.ChildrenChanged _
+    | ServerEvent.ProcsChanged _
+    | ServerEvent.BoardPosted _
     | ServerEvent.Snapshot _
     | ServerEvent.ApprovalRequired _
     | ServerEvent.ApprovalResolved _
@@ -640,6 +649,7 @@ let readPrompt (value: string option) (ct: CancellationToken) =
 
 let requireAccepted reply =
     match reply with
+    | CommandReply.Started _
     | CommandReply.Accepted -> ()
     | CommandReply.Refused message -> raise (InvalidDataException message)
     | CommandReply.BoardPosted _
@@ -668,8 +678,8 @@ let selectSession (client: EngineClient) selection ct =
                 if template.IsSome && template <> session.meta.template then
                     raise (InvalidDataException "--agent differs from the existing session template.")
 
-            for setting in settings do
-                let! reply = client.sendCommand id (SessionCommand.UpdateSettings setting) ct
+            if not settings.IsEmpty then
+                let! reply = client.sendCommand id (SessionCommand.UpdateSettings settings) ct
                 requireAccepted reply
 
             return id
@@ -692,6 +702,9 @@ let snapshot (stream: IAsyncEnumerator<ServerEvent>) =
     task {
         match! nextEvent stream with
         | ServerEvent.Snapshot state -> return state
+        | ServerEvent.MetadataChanged _
+        | ServerEvent.ChildrenChanged _
+        | ServerEvent.ProcsChanged _
         | ServerEvent.BoardPosted _
         | ServerEvent.EntryCommitted _
         | ServerEvent.Delta _
@@ -703,161 +716,158 @@ let snapshot (stream: IAsyncEnumerator<ServerEvent>) =
         | ServerEvent.ApprovalResolved _ -> return raise (InvalidDataException "Missing initial session snapshot.")
     }
 
-let private runDirect (engine: SessionEngine) client format (request: HeadlessRequest) (ct: CancellationToken) =
+let private pollRun (client: EngineClient) id runId cancel (ct: CancellationToken) =
     task {
-        if format <> StreamJson then
-            match engine.TryStartHeadless(request, ct) with
-            | Error reason -> return Error reason
-            | Ok work ->
-                let! outcome = work
-                return Ok outcome
-        else
-            use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
-            let token = deadline.Token
-            use stream = subscribe client request.sessionId Int64.MaxValue token
-            let! _ = snapshot stream
-            request.maxTime |> Option.iter deadline.CancelAfter
+        let mutable state = RunState.Running
+        let mutable cancelPending = cancel
 
-            match engine.TryStartHeadless(request, token) with
-            | Error reason -> return Error reason
-            | Ok work ->
-                // Only admitted turns publish Completed, after their last queued event.
+        while state.IsRunning do
+            if cancelPending then
                 try
-                    let mutable reading = true
+                    let! _ = client.sendCommand id (SessionCommand.CancelRun runId) ct
+                    cancelPending <- false
+                with
+                | :? Net.Http.HttpRequestException
+                | :? IOException
+                | :? OperationCanceledException ->
+                    // A lost reply is ambiguous. Retry only if this run is still running.
+                    ct.ThrowIfCancellationRequested()
 
-                    while reading do
-                        let! event = nextEvent stream
-                        emit request.sessionId event
-                        reading <- not event.IsCompleted
-                with ex ->
-                    let cancelled = token.IsCancellationRequested
-                    deadline.Cancel()
-                    let! _ = work
+            use query = CancellationTokenSource.CreateLinkedTokenSource ct
+            query.CancelAfter(TimeSpan.FromSeconds 30.)
+            let! next = client.getRun id runId query.Token
+            state <- next
 
-                    if cancelled then
-                        token.ThrowIfCancellationRequested()
+            if state.IsRunning then
+                do! Task.Delay(100, ct)
 
-                    ExceptionDispatchInfo.Throw ex
-
-                let! outcome = work
-                return Ok outcome
+        return
+            match state with
+            | RunState.Completed result when result.runId = runId -> Some result
+            | RunState.Completed _
+            | RunState.Unknown
+            | RunState.Running -> None
     }
 
-let private entrySpend (entry: Entry) =
-    match entry.event with
-    | Event.ModelTurn(_, Some u)
-    | Event.Compaction(_, _, Some u) -> u.input + u.output
-    | Event.ModelTurn(_, None)
-    | Event.Compaction(_, _, None)
-    | Event.Input _
-    | Event.Rewind _
-    | Event.ToolResult _ -> 0L
-
-let private cancelAndSettle (client: EngineClient) id =
+let private cancelAndSettle (client: EngineClient) id runId forced =
     task {
-        // The caller's deadline may already have torn down its SSE reader.
-        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+        let timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
         let token = timeout.Token
+        let fallback = defaultArg forced Outcome.Cancelled
 
         let settlement =
             task {
-                try
-                    let! _ = client.sendCommand id SessionCommand.Cancel token
-                    ()
-                // boundary: A lost cancel reply must not replace NeedsUser or Cancelled.
-                with _ ->
-                    ()
-
-                token.ThrowIfCancellationRequested()
-                use stream = subscribe client id Int64.MaxValue token
-                let! state = snapshot stream
-                let mutable settled = state.status = SessionStatus.Idle
-
-                while not settled do
-                    match! nextEvent stream with
-                    | ServerEvent.Completed _
-                    | ServerEvent.StatusChanged SessionStatus.Idle -> settled <- true
-                    | ServerEvent.BoardPosted _
-                    | ServerEvent.Snapshot _
-                    | ServerEvent.EntryCommitted _
-                    | ServerEvent.ApprovalRequired _
-                    | ServerEvent.ApprovalResolved _
-                    | ServerEvent.StatusChanged _
-                    | ServerEvent.Delta _
-                    | ServerEvent.ToolEvent _
-                    | ServerEvent.Error _ -> ()
+                use _timeout = timeout
+                return! pollRun client id runId true token
             }
 
         try
-            do! settlement.WaitAsync token
-        // boundary: Bound the entire exchange even if the transport is slow to observe cancellation.
+            match! settlement.WaitAsync token with
+            | Some result -> return Ok(defaultArg forced result.outcome, result.spentTokens)
+            | None -> return Ok(fallback, 0L)
+        // boundary: bound settlement even when the transport is slow to observe cancellation.
         with _ ->
             Sync.observeFault settlement
+            return Ok(fallback, 0L)
     }
 
-let private runConnected (client: EngineClient) format (request: HeadlessRequest) charge (ct: CancellationToken) =
+let private runPrint (client: EngineClient) format (request: HeadlessRequest) (ct: CancellationToken) =
     task {
         let id = request.sessionId
         use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
         let token = deadline.Token
         use stream = subscribe client id Int64.MaxValue token
-        let! state = snapshot stream
+        let! _ = snapshot stream
 
-        if state.status <> SessionStatus.Idle then
-            return Error "SessionBusy"
-        else
-            // Wait for the admission decision even if the caller cancels in flight.
-            // Only the client whose input was accepted may cancel the active turn.
-            ct.ThrowIfCancellationRequested()
-            use admission = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-            let! reply = client.sendCommand id (SessionCommand.Print request) admission.Token
+        // The snapshot is a subscription barrier. Only the atomic admission reply identifies our run.
+        ct.ThrowIfCancellationRequested()
 
-            match reply with
-            | CommandReply.Refused why -> return Error why
-            | CommandReply.BoardPosted _
-            | CommandReply.Forked _
-            | CommandReply.Answer _ -> return Error "Unexpected server reply."
-            | CommandReply.Accepted ->
-                request.maxTime |> Option.iter deadline.CancelAfter
+        let! reply =
+            task {
+                use admission = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+                // Leave time to receive a run ID so Ctrl+C can cancel an admitted turn.
+                use _cancel = ct.Register(fun () -> admission.CancelAfter(TimeSpan.FromSeconds 2.))
+                return! client.sendCommand id (SessionCommand.Print request) admission.Token
+            }
 
-                try
-                    let mutable outcome = None
+        match reply with
+        | CommandReply.Refused why -> return Error why
+        | CommandReply.Accepted
+        | CommandReply.BoardPosted _
+        | CommandReply.Forked _
+        | CommandReply.Answer _ -> return Error "Expected a run ID from the server."
+        | CommandReply.Started runId ->
+            request.maxTime |> Option.iter deadline.CancelAfter
 
-                    while outcome.IsNone do
+            try
+                let mutable terminal = None
+
+                while terminal.IsNone do
+                    token.ThrowIfCancellationRequested()
+
+                    let! more =
+                        task {
+                            try
+                                return! stream.MoveNextAsync().AsTask()
+                            with
+                            | :? OperationCanceledException
+                            | :? Net.Http.HttpRequestException
+                            | :? IOException
+                            | :? InvalidDataException
+                            | :? JsonException -> return false
+                        }
+
+                    if not more then
                         token.ThrowIfCancellationRequested()
-                        let! event = nextEvent stream
 
-                        if format = StreamJson then
-                            emit id event
+                        match! pollRun client id runId false token with
+                        | Some result -> terminal <- Some(Ok(result.outcome, result.spentTokens))
+                        | None -> terminal <- Some(Error $"Cannot confirm the outcome of run {runId}.")
+                    else
+                        let event = stream.Current
 
                         match event with
-                        | ServerEvent.EntryCommitted entry -> charge (entrySpend entry)
-                        | ServerEvent.Completed value -> outcome <- Some value
-                        | ServerEvent.ApprovalRequired req when req.sessionId <> id ->
-                            let decision = Deny(Some("[Approval required] " + req.reason))
+                        | ServerEvent.Completed result when result.runId = runId ->
+                            terminal <- Some(Ok(result.outcome, result.spentTokens))
+                        | ServerEvent.ApprovalRequired req when req.runId = runId ->
+                            if req.sessionId = id then
+                                let! result = cancelAndSettle client id runId (Some(Outcome.NeedsUser req.reason))
+                                terminal <- Some result
+                            else
+                                let decision = Deny(Some("[Approval required] " + req.reason))
 
-                            let! _ =
-                                client.sendCommand id (SessionCommand.Approve(req.approvalId, decision)) token
+                                let! _ =
+                                    client.sendCommand id (SessionCommand.Approve(req.approvalId, decision)) token
 
-                            ()
-                        | ServerEvent.ApprovalRequired req ->
-                            do! cancelAndSettle client id
-                            outcome <- Some(Outcome.NeedsUser req.reason)
+                                ()
+                        | ServerEvent.Delta _
+                        | ServerEvent.ToolEvent _ ->
+                            if format = StreamJson then
+                                emit id runId event
+                        | ServerEvent.Completed _
+                        | ServerEvent.ApprovalRequired _
+                        | ServerEvent.EntryCommitted _
+                        | ServerEvent.MetadataChanged _
+                        | ServerEvent.ChildrenChanged _
+                        | ServerEvent.ProcsChanged _
                         | ServerEvent.BoardPosted _
                         | ServerEvent.Snapshot _
                         | ServerEvent.ApprovalResolved _
                         | ServerEvent.StatusChanged _
-                        | ServerEvent.Delta _
-                        | ServerEvent.ToolEvent _
                         | ServerEvent.Error _ -> ()
 
-                    return Ok outcome.Value
-                with
-                | :? OperationCanceledException
-                | :? Net.Http.HttpRequestException
-                | :? IOException when token.IsCancellationRequested ->
-                    do! cancelAndSettle client id
-                    return Ok Outcome.Cancelled
+                return terminal.Value
+            with
+            | :? OperationCanceledException
+            | :? Net.Http.HttpRequestException
+            | :? IOException when token.IsCancellationRequested ->
+                let forced =
+                    if ct.IsCancellationRequested then
+                        Some Outcome.Cancelled
+                    else
+                        None
+
+                return! cancelAndSettle client id runId forced
     }
 
 let private initialId (options: PrintOptions) =
@@ -865,32 +875,19 @@ let private initialId (options: PrintOptions) =
     | Resume(id, _, _, _) -> id
     | Create _ -> ""
 
-let startupFailure (options: PrintOptions) (error: exn) =
-    let outcome =
-        match error with
-        | :? OperationCanceledException -> Outcome.Cancelled
-        | _ -> Outcome.Failed error.Message
+let private failure (error: exn) (ct: CancellationToken) =
+    match error with
+    | :? OperationCanceledException when ct.IsCancellationRequested -> Outcome.Cancelled
+    | :? OperationCanceledException -> Outcome.Failed $"Request timed out. {error.Message}"
+    | _ -> Outcome.Failed error.Message
 
-    finish options.format (initialId options) 0L (Ok outcome)
+let startupFailure (options: PrintOptions) error ct =
+    finish options.format (initialId options) 0L (Ok(failure error ct))
 
-let print
-    (options: PrintOptions)
-    (client: EngineClient)
-    (engine: SessionEngine option)
-    (ct: CancellationToken)
-    : Task<int> =
+let print (options: PrintOptions) (client: EngineClient) (ct: CancellationToken) : Task<int> =
     task {
         let mutable id = initialId options
-
-        let mutable spent = 0L
-
-        let report outcome =
-            let total =
-                match engine with
-                | None -> spent
-                | Some e -> e.SpentTokens
-
-            finish options.format id total outcome
+        let report outcome = finish options.format id 0L outcome
 
         try
             let! prompt = readPrompt options.prompt ct
@@ -932,19 +929,15 @@ let print
                     fallbackModels = options.fallbackModels
                 }
 
-            let! outcome =
-                match engine with
-                | Some owner -> runDirect owner client options.format request ct
-                | None -> runConnected client options.format request (fun n -> spent <- spent + n) ct
-
-            return report outcome
+            match! runPrint client options.format request ct with
+            | Ok(outcome, spent) -> return finish options.format id spent (Ok outcome)
+            | Error reason -> return report (Error reason)
         with
-        | :? OperationCanceledException -> return report (Ok Outcome.Cancelled)
         // A locked journal can refuse the subscription or a settings update before submission.
         | :? IOException
         | :? InvalidDataException as ex -> return report (Error ex.Message)
         // boundary: Even I/O failures must produce one terminal record in machine-readable modes.
-        | ex -> return report (Ok(Outcome.Failed ex.Message))
+        | ex -> return report (Ok(failure ex ct))
     }
 
 let showEntry (entry: Entry) =
@@ -983,7 +976,7 @@ let logs (client: EngineClient) id follow ct =
 
             while not ct.IsCancellationRequested do
                 match! nextEvent stream with
-                | ServerEvent.Delta("root", text) ->
+                | ServerEvent.Delta(_, agentId, _, text) when agentId = id ->
                     streaming <- true
                     Console.Write(display text)
                 | ServerEvent.EntryCommitted e ->
@@ -1002,6 +995,9 @@ let logs (client: EngineClient) id follow ct =
                         streaming <- false
 
                     Console.WriteLine(display (boardTitle entry + " · " + entry.text))
+                | ServerEvent.MetadataChanged _
+                | ServerEvent.ChildrenChanged _
+                | ServerEvent.ProcsChanged _
                 | ServerEvent.Delta _
                 | ServerEvent.Snapshot _
                 | ServerEvent.ToolEvent _
@@ -1047,23 +1043,26 @@ let agents (client: EngineClient) ct =
         return 0
     }
 
-let schedules (client: EngineClient) op ct =
+let schedules (manageSchedules: (ScheduleOp -> CancellationToken -> Task<ScheduleReply>) option) op ct =
     task {
-        match! client.manageSchedules op ct with
-        | ScheduleReply.Refused why -> return fail why
-        | ScheduleReply.Started id ->
-            Console.WriteLine id
-            return 0
-        | ScheduleReply.Entries entries ->
-            for entry in entries do
-                let trigger =
-                    match entry.trigger with
-                    | ScheduleTrigger.Once d -> d.ToString("O")
-                    | ScheduleTrigger.Cron expression -> expression
+        match manageSchedules with
+        | None -> return fail schedulesUnavailable
+        | Some manage ->
+            match! manage op ct with
+            | ScheduleReply.Refused why -> return fail why
+            | ScheduleReply.Started id ->
+                Console.WriteLine id
+                return 0
+            | ScheduleReply.Entries entries ->
+                for entry in entries do
+                    let trigger =
+                        match entry.trigger with
+                        | ScheduleTrigger.Once d -> d.ToString("O")
+                        | ScheduleTrigger.Cron expression -> expression
 
-                Console.WriteLine(
-                    display $"{entry.id}\t{trigger}\t{entry.enabled}\t{entry.session.cwd}\t{entry.prompt}"
-                )
+                    Console.WriteLine(
+                        display $"{entry.id}\t{trigger}\t{entry.enabled}\t{entry.session.cwd}\t{entry.prompt}"
+                    )
 
-            return 0
+                return 0
     }

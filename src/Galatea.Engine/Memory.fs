@@ -47,7 +47,7 @@ module Memory =
                 None
             else
                 use stream = new FileStream(file, FileAccess.Read)
-                let text = utf8.GetString(Storage.readBounded stream 4096).Trim()
+                let text = utf8.GetString(UnixFileStatus.readBounded stream 4096).Trim()
 
                 if text.Length = 0 || text.Contains '\n' then
                     None
@@ -133,7 +133,7 @@ module Memory =
                 |> Result.defaultWith (IOException >> raise)
 
             use stream = new FileStream(file, FileAccess.Read)
-            snapshot true (Storage.readBounded stream 8192)
+            snapshot true (UnixFileStatus.readBounded stream 8192)
         | Some _ -> raise (IOException "Expected a regular memory file.")
 
     let read home scope =
@@ -153,13 +153,14 @@ module Memory =
 
                 Sync.withLock updates (fun () ->
                     // Lock the stable directory inode, not the file that rename replaces.
-                    use folder =
+                    let folder =
                         Workspace.openNoFollowUnderRoot dir "."
                         |> Result.defaultWith (IOException >> raise)
 
+                    use lease = new UnixFileStatus.LockLease(folder)
                     let deadline = Environment.TickCount64 + 2000L
 
-                    while not (UnixFileStatus.tryExclusiveLock folder) do
+                    while not (UnixFileStatus.tryExclusiveLock lease) do
                         if Environment.TickCount64 >= deadline then
                             raise (IOException "Memory is busy.")
 
@@ -174,7 +175,7 @@ module Memory =
 
                     if matches then
                         let bytes = utf8.GetBytes content
-                        Storage.atomicWrite (Path.Combine(dir, name)) (fun stream -> stream.Write bytes)
+                        UnixFileStatus.atomicWrite (Path.Combine(dir, name)) false (fun stream -> stream.Write bytes)
                         Ok(snapshot true bytes)
                     else
                         Error(MemoryError.Conflict current)))

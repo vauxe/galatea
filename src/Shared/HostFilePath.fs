@@ -10,13 +10,6 @@ module internal HostFilePath =
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int private access([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int mode)
 
-    [<DllImport("libc")>]
-    extern uint32 geteuid()
-
-    let isOwnedRegularFile (input: FileStream) =
-        Galatea.UnixFileStatus.statusHandle input.SafeFileHandle
-        |> Option.exists (fun status -> status.mode &&& 0xf000us = 0x8000us && status.owner = geteuid ())
-
     let linuxExecutable path =
         Galatea.UnixFileStatus.tryExecutableMode path
         |> Option.exists (fun mode -> mode &&& 0xF000us = 0x8000us && mode &&& 0o111us <> 0us && access (path, 1) = 0)
