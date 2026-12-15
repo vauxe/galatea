@@ -1,7 +1,0 @@
-<Project>
-  <!-- Import in the publishing executable. Engine stages the archive at build time. -->
-  <ItemGroup Condition="'$(PublishAot)' == 'true'">
-    <DirectPInvoke Include="galatea_spawn" />
-    <NativeLibrary Include="$(OutputPath)libgalatea_spawn.a" />
-  </ItemGroup>
-</Project>

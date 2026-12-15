@@ -6,7 +6,6 @@ open System.IO
 open System.Text
 open System.Text.Json
 open Galatea.Avatar
-open Galatea.Terminal
 
 let private invalid message = raise (InvalidDataException message)
 
@@ -54,7 +53,7 @@ let compile (path: string) =
             if
                 not (GlyphAtlas.isIndependentScalar cp)
                 || Rune.GetUnicodeCategory(Rune cp) = Globalization.UnicodeCategory.PrivateUse
-                || TextWidth.measure (Char.ConvertFromUtf32 cp) <> 1
+                || Wcwidth.UnicodeCalculator.GetWidth(Rune cp) <> 1
             then
                 invalid (sprintf "Glyph U+%04X is not admitted." cp)
 

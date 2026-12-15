@@ -1,32 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../../src/Galatea/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
-    <Compile Include="../../src/Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
-    <Compile Include="../../src/Shared/HostPaths.fs" Link="HostPaths.fs" />
-    <Compile Include="../../src/Shared/HostFilePath.fs" Link="HostFilePath.fs" />
-    <Compile Include="../../src/Galatea/Terminal/TextWidth.fs" Link="TextWidth.fs" />
-    <Compile Include="TestProcess.fs" />
+    <Compile Include="ProcessRunner.fs" />
     <Compile Include="LocalInstall.fs" />
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
-    <Compile Include="../../src/Galatea/Terminal/UnixTerminalNative.fs" Link="UnixTerminalNative.fs" />
-    <Compile Include="../../tests/TerminalSupport/UnixPty.fs" Link="UnixPty.fs" />
-    <Compile Include="../../tests/LoopbackHttp.fs" Link="LoopbackHttp.fs" />
-    <Compile Include="AotProcess.fs" />
     <Compile Include="AotSmoke.fs" />
     <Compile Include="Aot.fs" />
-    <Compile Include="DocChecks.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" />
     <PackageReference Include="Wcwidth" />
-    <PackageReference Include="Markdig" />
   </ItemGroup>
 </Project>

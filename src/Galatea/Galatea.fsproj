@@ -1,11 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <Import Project="../AvatarNative.props" />
-  <Import Project="../Galatea.Engine/Galatea.Engine.SpawnShim.targets" />
-
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>galatea</AssemblyName>
     <IsAotCompatible>true</IsAotCompatible>
+    <AvatarNativeRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</AvatarNativeRid>
+    <AvatarNativeRid Condition="'$(AvatarNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</AvatarNativeRid>
+    <AvatarNativeDir>$(MSBuildProjectDirectory)/../../artifacts/avatar-native/gpu/$(AvatarNativeRid)</AvatarNativeDir>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(PublishAot)' == 'true'">
@@ -21,6 +21,8 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <DirectPInvoke Include="galatea_spawn" />
+    <NativeLibrary Include="$(OutputPath)libgalatea_spawn.a" />
     <DirectPInvoke Include="galatea-avatar-gpu" />
     <StaticAotInput Include="$(AvatarNativeDir)/libgalatea-avatar-gpu.a;$(AvatarNativeDir)/libwgpu_native.a" BuildTarget="avatar-native" />
     <NativeLibrary Include="@(StaticAotInput)" />
@@ -28,6 +30,10 @@
     <NativeSystemLibrary Include="objc" Condition="$(RuntimeIdentifier.StartsWith('osx-'))" />
     <NativeFramework Include="Metal;QuartzCore;Foundation;CoreGraphics;AppKit;IOKit;CoreFoundation;CoreVideo;IOSurface" Condition="$(RuntimeIdentifier.StartsWith('osx-'))" />
   </ItemGroup>
+
+  <Target Name="RequireAvatarStudio" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="'$(PublishAot)' == 'true' and !Exists('$(AvatarNativeDir)/studio.bin')">
+    <Error Text="Missing $(AvatarNativeDir)/studio.bin. Run dotnet run --project tools/Build -- --target avatar-native before the AOT build." />
+  </Target>
 
   <Target Name="RequireStaticLibraries" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="'$(PublishAot)' == 'true'">
     <Error Condition="!Exists('%(StaticAotInput.Identity)')" Text="Missing %(StaticAotInput.Identity). Run dotnet run --project tools/Build -- --target %(StaticAotInput.BuildTarget) before the AOT build." />

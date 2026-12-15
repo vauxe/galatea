@@ -4,29 +4,39 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Net
-open System.Security.Cryptography
+open System.Net.Sockets
 open System.Text
 open System.Threading
 open System.Threading.Tasks
-open AotProcess
-open Galatea
+open ProcessRunner
 
-let private socketPath home =
-    let realHome =
-        HostPaths.resolveRealPath home |> Result.defaultWith (IOException >> raise)
+let private require condition message =
+    if not condition then
+        invalidOp message
 
-    let direct = Path.Combine(realHome, "server.sock")
+let private listen () =
+    let rec bind attempts =
+        use probe = new TcpListener(IPAddress.Loopback, 0)
+        probe.Start()
+        let port = (probe.LocalEndpoint :?> IPEndPoint).Port
+        let url = $"http://127.0.0.1:{port}/"
+        probe.Stop()
+        let server = new HttpListener()
 
-    if Encoding.UTF8.GetByteCount direct <= 100 then
-        direct
-    else
-        // The isolated daemon has no XDG_RUNTIME_DIR.
-        let digest = SHA256.HashData(Encoding.UTF8.GetBytes realHome)
+        try
+            server.Prefixes.Add url
+            server.Start()
+            server, url
+        with
+        | :? HttpListenerException when attempts > 0 ->
+            server.Close()
+            bind (attempts - 1)
+        | _ ->
+            // boundary: Release the listener before propagating the bind failure.
+            server.Close()
+            reraise ()
 
-        let name =
-            $"galatea-{UnixFileStatus.geteuid ()}-{Convert.ToHexString(digest, 0, 6)}"
-
-        Path.Combine("/tmp", name, "server.sock")
+    bind 15
 
 let private respond (listener: HttpListener) (prompt: string) (ct: CancellationToken) =
     task {
@@ -62,7 +72,7 @@ let run (token: CancellationToken) binary root =
             Directory.CreateDirectory(Path.Combine(root, "home"), enum<UnixFileMode> 0o700).FullName
 
         let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
-        let server, url = LoopbackHttp.listenHttp ()
+        let server, url = listen ()
         use _listener = server
 
         let config =
@@ -76,7 +86,7 @@ let run (token: CancellationToken) binary root =
         File.SetUnixFileMode(path, enum<UnixFileMode> 0o600)
 
         let env =
-            Map.ofList [ "PATH", "/usr/bin:/bin"; "HOME", root; "GALATEA_HOME", home; "LC_ALL", "C" ]
+            [ "PATH", "/usr/bin:/bin"; "HOME", root; "GALATEA_HOME", home; "LC_ALL", "C" ]
 
         let cli = capture token work env executable
 
@@ -84,8 +94,23 @@ let run (token: CancellationToken) binary root =
             task {
                 use deadline = CancellationTokenSource.CreateLinkedTokenSource token
                 deadline.CancelAfter(TimeSpan.FromSeconds 30.)
-                let output = capture deadline.Token work env executable [ flag; text ]
-                do! Task.WhenAll(respond server text deadline.Token, output)
+
+                let cancelOnError (work: Task<'a>) =
+                    task {
+                        try
+                            return! work
+                        with ex ->
+                            // boundary: Cancel the sibling CLI or HTTP listener immediately on failure.
+                            deadline.Cancel()
+                            Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+                            return Unchecked.defaultof<'a>
+                    }
+
+                let output =
+                    cancelOnError (capture deadline.Token work env executable [ flag; text ])
+
+                let listener = cancelOnError (respond server text deadline.Token)
+                do! Task.WhenAll(listener :> Task, output :> Task)
                 let! result = output
                 return result.Trim()
             }
@@ -100,8 +125,6 @@ let run (token: CancellationToken) binary root =
             require (Guid.TryParseExact(id, "N") |> fst) $"Unexpected background session ID: {id}"
             let! status = cli [ "server"; "status" ]
             require (status.Contains "draining=False") status
-            let socket = socketPath home
-            require (UnixFileStatus.pathStatus socket |> Option.isSome) $"Missing daemon socket at {socket}."
 
             let timer = Stopwatch.StartNew()
             let mutable idle = false
@@ -120,7 +143,11 @@ let run (token: CancellationToken) binary root =
             let! clean = cli [ "clean" ]
             require (clean.Contains "Removed 0") clean
             let! _ = cli [ "server"; "stop"; "--if-idle" ]
-            require (UnixFileStatus.pathStatus socket |> Option.isNone) $"Daemon left its socket at {socket}."
+
+            match! captureResult token work env executable [ "server"; "status" ] with
+            | Error(1, stderr, _) when stderr.Trim() = "Server is not running." -> ()
+            | Error(code, stderr, stdout) -> invalidOp $"Unexpected status after stop (exit {code}): {stderr} {stdout}"
+            | Ok status -> invalidOp $"Server still running after stop: {status}"
 
             printfn
                 "NativeAOT smoke passed for doctor, print, background, status, agents, logs, clean and idle shutdown."

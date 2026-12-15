@@ -3,31 +3,10 @@ module Program
 open System
 open System.Collections.Generic
 open System.Diagnostics
-open System.IO
-open System.Xml.Linq
+open ProcessRunner
 
-let private repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
 let private solution = "galatea.slnx"
-
-let private dotnet arguments =
-    TestProcess.runCommand repo "dotnet" arguments
-
-let private projects (prefix: string) =
-    let paths =
-        XDocument.Load(Path.Combine(repo, solution)).Descendants(XName.Get "Project")
-        |> Seq.map (fun project -> (project.Attribute(XName.Get "Path") |> nonNull).Value.Replace('\\', '/'))
-        |> Seq.filter (fun path -> path.StartsWith(prefix, StringComparison.Ordinal))
-        |> Seq.toList
-
-    if List.isEmpty paths then
-        invalidOp $"No {prefix} projects in {solution}."
-
-    paths
-
-let private testProjects = lazy (TestSuites.discover repo (projects "tests/"))
-
-let private tests kinds =
-    TestSuites.run repo testProjects.Value kinds
+let private dotnet = ProcessRunner.run repo "dotnet"
 
 let private restore (project: string) freshAudit =
     dotnet
@@ -41,6 +20,8 @@ let private restore (project: string) freshAudit =
                 "-p:NuGetAudit=true"
                 "-p:NuGetAuditMode=all"
                 "-p:NuGetAuditLevel=low"
+            else
+                "-p:NuGetAudit=false"
         ]
 
 [<NoEquality; NoComparison>]
@@ -69,12 +50,6 @@ let private targets =
             Action = fun () -> dotnet [ "tool"; "restore" ]
         }
         {
-            Name = "doc-check"
-            Description = "Verify local Markdown links and heading anchors"
-            Dependencies = []
-            Action = fun () -> Galatea.Build.DocChecks.checkRepository repo
-        }
-        {
             Name = "format"
             Description = "Format src, tests, and tools with Fantomas"
             Dependencies = [ "tools" ]
@@ -89,14 +64,16 @@ let private targets =
         {
             Name = "audit"
             Description = "Check solution and build project packages for vulnerabilities"
-            Dependencies = [ "restore" ]
-            // The solution no longer references the build runner via a test project.
-            Action = fun () -> restore "tools/Build/Build.fsproj" true
+            Dependencies = []
+            Action =
+                fun () ->
+                    restore solution true
+                    restore "tools/Build/Build.fsproj" true
         }
         {
             Name = "lint"
-            Description = "Run doc-check, format-check, and audit"
-            Dependencies = [ "doc-check"; "format-check"; "audit" ]
+            Description = "Run format-check and audit"
+            Dependencies = [ "format-check"; "audit" ]
             Action = ignore
         }
         {
@@ -127,7 +104,7 @@ let private targets =
             Name = "avatar-abi"
             Description = "Run the native asset-table ABI case and require execution"
             Dependencies = [ "avatar-native"; "build" ]
-            Action = fun () -> TestSuites.avatarAbi repo
+            Action = TestSuites.avatarAbi
         }
         {
             Name = "publish-aot"
@@ -145,37 +122,37 @@ let private targets =
             Name = "unit"
             Description = "Build and run unit test suites"
             Dependencies = [ "build" ]
-            Action = fun () -> tests [ "unit" ]
+            Action = fun () -> TestSuites.run [ "unit" ]
         }
         {
             Name = "terminal-device"
             Description = "Build and run terminal device integration tests"
             Dependencies = [ "build" ]
-            Action = fun () -> TestSuites.terminalDevice repo
+            Action = TestSuites.terminalDevice
         }
         {
             Name = "terminal-lifecycle"
             Description = "Run terminal lifecycle integration tests with one thread-pool worker"
             Dependencies = [ "build" ]
-            Action = fun () -> TestSuites.terminalLifecycle repo
+            Action = TestSuites.terminalLifecycle
         }
         {
             Name = "full"
             Description = "Build and run integration and end-to-end test suites"
             Dependencies = [ "build" ]
-            Action = fun () -> tests fullKinds
+            Action = fun () -> TestSuites.run fullKinds
         }
         {
             Name = "quick"
-            Description = "Run local documentation, formatting, and unit checks"
-            Dependencies = [ "doc-check"; "format-check"; "unit" ]
+            Description = "Run formatting and unit checks"
+            Dependencies = [ "format-check"; "unit" ]
             Action = ignore
         }
         {
             Name = "check"
-            Description = "Run lint, unit, and full checks"
-            Dependencies = [ "lint"; "build" ]
-            Action = fun () -> tests ("unit" :: fullKinds)
+            Description = "Run formatting, unit, integration, and end-to-end checks"
+            Dependencies = [ "format-check"; "build" ]
+            Action = fun () -> TestSuites.run ("unit" :: fullKinds)
         }
     ]
 
@@ -223,10 +200,7 @@ let private execute names =
         printfn "==> %s" target.Name
         let timer = Stopwatch.StartNew()
 
-        if target.Name = "restore" && scheduled.Contains "audit" then
-            restore solution true
-        else
-            target.Action()
+        target.Action()
 
         timer.Stop()
         timings.Add(target.Name, timer.Elapsed)

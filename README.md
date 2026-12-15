@@ -15,7 +15,7 @@ Galatea is a single-user terminal coding agent built in F#/.NET 11 NativeAOT for
 
 ## Quick start
 
-Prerequisites: Linux, WSL2, or macOS and the .NET 11 SDK ([global.json](global.json)). Optional on Linux: `wl-clipboard` or `xclip` for clipboard/image paste; `cmake` and a C/C++ compiler for the 3D `wgpu-native` avatar renderer.
+Prerequisites: Linux, WSL2, or macOS, the .NET 11 SDK ([global.json](global.json)), and a C compiler with `ar` (`cc`, `ar`) for the native spawn shim. Optional: `wl-clipboard` or `xclip` on Linux for clipboard/image paste; `cmake` (and a C++17 compiler on Linux) for the 3D `wgpu-native` avatar renderer; `clang`, `lld`, and `zlib1g-dev` on Linux for NativeAOT (`publish-aot`).
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -60,7 +60,7 @@ galatea schedules list | add --id ID (--cron EXPR | --once ISO8601) [options] PR
 galatea setup | auth login|status|logout [AUTH_FILE] | doctor | clean [--all | --session ID]
 ```
 
-Inside the TUI: `Enter` sends or steers mid-turn, `Tab` completes `/` commands and `@path`, `y`/`n` approves or denies prompts, `!cmd` runs local shell commands (`Ctrl+S` toggles sharing output), `Ctrl+E` opens `$EDITOR`, `Ctrl+V` pastes text/images, and `/help` lists all slash commands (`/plan`, `/compact`, `/rewind`, `/fork`, `/btw`, `/agents`, `/board`, `/schedules`, `/avatar`, `/theme`).
+Inside the TUI: `Enter` sends or steers mid-turn, `Tab` completes `/` commands and `@path`, `y`/`n` approves or denies prompts (`a`/`d` batch-approves the current tool or denies all pending), `!cmd` runs local shell commands (`Ctrl+S` toggles sharing output), `Ctrl+E` opens `$EDITOR`, `Ctrl+V` pastes text/images, and `/help` lists all slash commands (`/plan`, `/compact`, `/rewind`, `/fork`, `/btw`, `/agents [focus]`, `/board`, `/schedules`, `/avatar`, `/theme`).
 
 ## Security model
 
@@ -68,7 +68,7 @@ Galatea runs directly with your OS user permissions so native tools, `git worktr
 
 - **`Auto` (default)**: runs in-workspace `read`/`edit` immediately after canonical static hard-blocks (which always escalate host credentials such as `~/.ssh`, `~/.aws`, `~/.galatea`, `.git/hooks`, `.git/config`, and shell startup files). Shell commands, out-of-workspace access, `web_fetch` outside `webFetchAllowlist`, and mutating MCP calls pass through a read-only LLM `SafetyReview` with post-hook SHA-256 anti-TOCTOU verification before executing or escalating to `AskUser`.
 - **`Ask`**: prompts directly for mutating edits, shell, out-of-workspace access, and mutating MCP calls.
-- **`Full`**: skips safety review and approval prompts (intended for Docker/Podman containers or trusted overnight runs).
+- **`Full`**: skips safety review and approval prompts (intended for Docker/Podman containers or trusted overnight runs); `--add-dir --ro` still blocks `edit` targets and `shell.exec` working directories across all modes.
 - **Host & credential hygiene**: child processes, hooks, and stdio MCP servers receive a strict non-secret environment allowlist; project files (`.galatea/agents`, `.galatea/skills`) cannot grant provider or tool authority; the local server listens on a `0600` Unix socket (`server.sock`) by default, and optional loopback TCP (`--listen 127.0.0.1:<port>`) requires a `0600` 256-bit Bearer token and exact `Host` validation.
 - **Untrusted repositories**: run Galatea inside a container (Docker, Podman, or devcontainer) when working on hostile or untrusted third-party code.
 

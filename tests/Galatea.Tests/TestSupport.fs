@@ -1,9 +1,6 @@
 module Galatea.TestSupport
 
-// Shared test helpers and runner configuration, linked into every test project.
-
 open System
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -125,7 +122,7 @@ let private kindsFor path =
     |> Set.ofList
     |> Set.intersect known
 
-let selectKind kind tests =
+let private selectKind kind tests =
     let rec select path =
         function
         | TestCase _ as test ->
@@ -139,7 +136,7 @@ let selectKind kind tests =
 
     select [] tests
 
-let testKinds tests =
+let private testKinds tests =
     let cases = Test.toTestCodeList tests
 
     if Test.isFocused tests then
@@ -147,22 +144,11 @@ let testKinds tests =
     elif List.isEmpty cases then
         Error "The test suite is empty."
     else
-        cases
-        |> List.fold
-            (fun result test ->
-                result
-                |> Result.bind (fun kinds ->
-                    let selected = kindsFor test.name
-
-                    if selected.Count = 1 then
-                        Ok(Set.union kinds selected)
-                    else
-                        Error(
-                            sprintf
-                                "Test %s must belong to exactly one of unit|integration|e2e|live."
-                                (String.concat "/" test.name)
-                        )))
-            (Ok Set.empty)
+        match cases |> List.tryFind (fun test -> (kindsFor test.name).Count <> 1) with
+        | None -> Ok()
+        | Some test ->
+            let name = String.concat "/" test.name
+            Error $"Test {name} must belong to exactly one of unit|integration|e2e|live."
 
 let private arguments argv =
     let rec scan selected remaining kept =
@@ -200,19 +186,7 @@ let runTests argv tests =
     | Error detail ->
         eprintfn "%s" detail
         2
-    | Ok kinds when argv = [| "--list-test-kinds" |] ->
-        use output = Console.OpenStandardOutput()
-        use writer = new Utf8JsonWriter(output)
-        writer.WriteStartArray()
-
-        for kind in kinds do
-            writer.WriteStringValue(kind: string)
-
-        writer.WriteEndArray()
-        writer.Flush()
-        output.WriteByte 10uy
-        0
-    | Ok _ ->
+    | Ok() ->
         match arguments argv with
         | Error detail ->
             eprintfn "%s" detail

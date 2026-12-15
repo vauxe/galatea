@@ -4,6 +4,9 @@
 !.env.example
 *.secrets.json
 
+# Local translated doc mirrors
+/*.zh-CN.md
+
 # .NET build, test, and coverage output
 [Bb]in/
 [Oo]bj/

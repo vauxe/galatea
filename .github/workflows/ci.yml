@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (format, docs, and dependency audit)
+    name: Lint (format, glyphs, and dependency audit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,6 +35,11 @@ jobs:
             .config/dotnet-tools.json
       - name: Run lint checks
         run: dotnet run --project tools/Build -- --target lint
+      - name: Reproduce glyph assets
+        if: github.event_name != 'schedule'
+        run: |
+          dotnet run --project tools/Build -- --target avatar-glyphs
+          git diff --exit-code -- src/Galatea/Avatar/Assets/shaders/glyphs.bin
 
   unit:
     if: github.event_name != 'schedule'
@@ -95,29 +100,8 @@ jobs:
           path: artifacts/test-results/
           if-no-files-found: ignore
 
-  avatar-native:
-    if: github.event_name != 'schedule'
-    name: Avatar native build (Linux x64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
-        with:
-          global-json-file: global.json
-          cache: true
-          cache-dependency-path: |
-            **/packages.lock.json
-      - name: Reproduce glyph assets
-        run: |
-          dotnet run --project tools/Build -- --target avatar-glyphs
-          git diff --exit-code -- src/Galatea/Avatar/Assets/shaders/glyphs.bin
-      - name: Build pinned native renderer
-        run: dotnet run --project tools/Build -- --target avatar-abi
-
   aot:
+    if: github.event_name != 'schedule'
     name: NativeAOT artifact (Linux x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 45

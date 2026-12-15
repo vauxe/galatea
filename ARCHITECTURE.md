@@ -32,15 +32,15 @@ galatea server (`Galatea.Server`, exclusive server.lock)
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/health`, `GET /v1/models` | Protocol version (`2`), `binaryHash`, active session count, draining state, configured models |
+| `GET /v1/health`, `GET /v1/models` | Protocol version (`2`), `binaryHash`, active session count, draining state, `hasTcpListener`, configured models |
 | `POST /v1/shutdown?ifIdle=true` | Graceful shutdown; `ifIdle=true` atomically drains under the registry lock and returns `409 Conflict` if any session is active |
 | `GET /v1/sessions`, `POST /v1/sessions`, `DELETE /v1/sessions/{id}` | List root sessions, create session (stripping client env over TCP), or stop and cascade-delete root + children + `shared/` + clean worktrees |
-| `GET /v1/sessions/{id}/history?afterSeq=N` | Live snapshot (`status`, `pendingApprovals`, `activeChildren`, `activeProcs`, `latestNote`, `snapshotSeq`) + `activePath` entries after `N` |
+| `GET /v1/sessions/{id}/history?afterSeq=N` | Live snapshot (`meta`, `status`, `activeRunId`, `pendingApprovals`, `activeChildren`, `activeProcs`, `latestNote`, `snapshotSeq`) + `activePath` entries after `N` |
 | `GET /v1/sessions/{id}/board?afterSeq=N` | Active session blackboard posts after `N` |
 | `GET /v1/sessions/{id}/runs/{runId}` | Run state (`Running`, `Completed` with outcome and token spend, or `Unknown`) |
 | `POST /v1/sessions/{id}/command` | Dispatches `SessionCommand` (`UserInput`, `NoticeInput`, `Print`, `BoardPost`, `Steer`, `Approve`, `Cancel`, `CancelRun`, `KillProc`, `Compact`, `Rewind`, `Fork`, `Rename`, `UpdateSettings`, `Btw`). `Steer` and `Cancel` also accept a child session ID directly |
-| `POST /v1/sessions/{id}/media`, `GET /v1/sessions/{id}/media/{fileId}` | Validated image upload/download |
-| `GET /v1/sessions/{id}/events?afterSeq=N` | Lock-minimal snapshot-then-SSE fan-out with coalesced `Delta` buffering and lossless lifecycle/history events |
+| `POST /v1/sessions/{id}/media`, `GET /v1/sessions/{id}/media/{fileId}` | Validated image upload/download (unsettled image window capped at 16 MiB across `Event.Input` and `Event.ToolResult`) |
+| `GET /v1/sessions/{id}/events?afterSeq=N` | Lock-minimal snapshot-then-SSE fan-out with coalesced `(runId, agentId, agentName)` `Delta` buffering and lossless lifecycle/history events (`MetadataChanged`, `ChildrenChanged`, `ProcsChanged`, `ToolEvent`, `EntryCommitted`, `BoardPosted`, `ApprovalRequired`/`Resolved`, `StatusChanged`, `Completed(RunResult)`) |
 | `GET/POST/DELETE /v1/schedules`, `POST /v1/schedules/{id}/run` | Manage and manually trigger user-owned schedules |
 
 Key server invariants:
@@ -154,8 +154,8 @@ tests/Galatea.Tests ──▶ src/Galatea ──▶ src/Galatea.Server ──▶
 | `src/Galatea.Engine` | Session runtime, persistence, tools, providers, multi-agent, safety review | `Config`, `Journal`, `Workspace`, `Process` + `native/galatea_spawn.c`, `Providers/*`, `SafetyReview`, `Agents`, `Memory`, `Catalog`, `Hooks`, `Mcp`, `Web`, `Tools`, `Engine` |
 | `src/Galatea.Server` | Thin Kestrel HTTP+SSE host, scheduler, and `EngineClient` HTTP implementation | `Scheduler`, `Api`, `Host`, `Client` |
 | `src/Galatea` | Executable composition root, CLI, terminal engine, TUI, and Avatar | `Cli`, `LocalServer`, `Maintenance`, `Terminal/*`, `Avatar/*`, `Tui/*`, `Program` |
-| `src/Shared` | Shared `internal` compile-included host utilities | `Sync`, `UnixFileStatus`, `HostPaths`, `HostFilePath`, `ResultWorkflow` |
-| `tools/Build` | Self-contained F# build, lint, test, install, and NativeAOT runner | `DocChecks`, `TestSuites`, `AvatarGlyphs`, `AvatarNative`, `Aot`, `AotSmoke`, `Program` |
+| `src/Shared` | Shared `internal` compile-included host utilities | `Sync`, `UnixFileStatus`, `HostPaths`, `HostFilePath`, `JsonPrimitives`, `ImageInput` |
+| `tools/Build` | Self-contained F# build, lint, test, install, and NativeAOT runner | `ProcessRunner`, `TestSuites`, `LocalInstall`, `AvatarGlyphs`, `AvatarNative`, `Aot`, `AotSmoke`, `Program` |
 
 ## 10. Terminal, TUI, and Avatar
 

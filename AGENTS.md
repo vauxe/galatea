@@ -9,7 +9,7 @@ Development workflow and coding rules for Galatea. Read [ARCHITECTURE.md](ARCHIT
 - Keep one authoritative source of truth per contract, catalog, or state slice without shadow DTOs. Use `<Compile Include>` only for per-assembly `internal` helpers in `src/Shared/` and `<ProjectReference>` when sharing CLR type identity across projects. Delete replaced paths and transitional wrappers in the same change.
 - Keep NativeAOT paths reflection-free (`Utf8JsonReader`/`Utf8JsonWriter`, no `FSharp.Reflection`), annotate `[<NoEquality; NoComparison>]` on types holding closures or handles, and use `[<Struct>]`, `Span`/`ReadOnlySpan`, or `ResizeArray` on hot loops instead of `seq` state machines or repeated list `@`.
 - Naming: `PascalCase` for types, union cases, and public members; `camelCase` for functions, parameters, and locals. Record fields use `camelCase` in `Galatea.Core`, `Galatea.Engine`, `Galatea.Server`, and `Galatea` CLI/`Tui`; use `PascalCase` in `Galatea/Avatar`, `Galatea/Terminal`, and `tools/Build`.
-- Repo-specific guards (enforced by `Directory.Build.props` and tests): use `Galatea.Sync.withLock` instead of `Operators.lock`/`Monitor`, pass explicit `StringComparison` to `string.StartsWith`/`EndsWith`, do not P/Invoke private runtime libraries (`System.Native`), keep project references aligned with [ARCHITECTURE.md](ARCHITECTURE.md#9-responsibilities-and-dependencies), and avoid `#nowarn` (scope with `#warnon` if unavoidable).
+- Repo-specific guards: `Directory.Build.props` sets strict compiler/AOT flags, and metadata tests enforce `Galatea.Sync.withLock` instead of `Operators.lock`/`Monitor`, explicit `StringComparison` on `string.StartsWith`/`EndsWith`, and no P/Invoke to private runtime libraries (`System.Native`). Also keep project references aligned with [ARCHITECTURE.md](ARCHITECTURE.md#9-responsibilities-and-dependencies) and avoid `#nowarn` (scope with `#warnon` if unavoidable).
 - Add catch-all handlers only to clean up before rethrowing or at an owning boundary with a colocated `// boundary: <reason>` comment. Preserve stack traces with `reraise ()` (synchronous) or `ExceptionDispatchInfo.Throw` (computation expressions / cross-scope).
 
 ## Persistence compatibility
@@ -21,8 +21,9 @@ Sessions persist as append-only `history.jsonl`, `board.jsonl`, and atomic `meta
 Use the SDK in [global.json](global.json) and `tools/Build` (`dotnet run --project tools/Build -- --list` prints all targets; NuGet dependencies use CPM with committed `packages*.lock.json` and pinned Fantomas in `.config/dotnet-tools.json`):
 
 ```sh
-dotnet run --project tools/Build -- --target quick      # doc-check, format-check, unit
-dotnet run --project tools/Build -- --target check      # lint (doc-check, format-check, audit), unit, full
+dotnet run --project tools/Build -- --target quick      # format-check, unit
+dotnet run --project tools/Build -- --target check      # format-check, unit, full (offline-safe)
+dotnet run --project tools/Build -- --target lint       # format-check, online NuGet audit
 dotnet build src/Galatea/Galatea.fsproj --no-restore -v quiet
 ```
 
@@ -30,14 +31,14 @@ Match verification to the change and report any skipped checks explicitly:
 
 | Change | Verification |
 |---|---|
-| Documentation only | `doc-check` only; no build required. |
+| Documentation only | No build required. |
 | Managed code or build config | Affected tests during editing, then `check` before handoff. |
 | Terminal interaction or concurrency | Also run `terminal-lifecycle` and `terminal-device`. |
 | Native interop, spawn shim, AOT, or Avatar native/assets | Also run `avatar-abi`, `avatar-glyphs`, `publish-aot`, and `aot-smoke` when prerequisites are available. |
 
-`check` excludes `terminal-lifecycle`, `terminal-device`, `avatar-glyphs`, `avatar-native`, `avatar-abi`, `publish-aot`, and `aot-smoke`.
+`check` excludes `audit` (run `lint` when changing dependencies), `terminal-lifecycle`, `terminal-device`, `avatar-glyphs`, `avatar-native`, `avatar-abi`, `publish-aot`, and `aot-smoke`.
 
 ## Documentation and secrets
 
-- Keep [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [AGENTS.md](AGENTS.md) as the authoritative English documents (local root `*.zh-CN.md` mirrors stay untracked and are ignored by `doc-check`). Link instead of duplicating rules.
+- Keep [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [AGENTS.md](AGENTS.md) as the authoritative English documents (local root `*.zh-CN.md` mirrors stay untracked via `.gitignore`). Link instead of duplicating rules.
 - Project files (`.galatea/agents`, `.galatea/skills`) cannot grant provider or tool authority. Keep caches and generated artifacts under `artifacts/`, outside `.galatea/` directories, and never commit credentials or generated session stores.

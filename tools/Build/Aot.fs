@@ -3,99 +3,47 @@ module Aot
 open System
 open System.IO
 open System.Runtime.InteropServices
-open System.Security.Cryptography
 open System.Text.RegularExpressions
 open System.Threading
 
 let private rid = RuntimeInformation.RuntimeIdentifier
 
-let private executableName =
-    if OperatingSystem.IsWindows() then
-        "galatea.exe"
-    else
-        "galatea"
-
 let private output repo =
     Path.Combine(repo, "artifacts", "publish-aot", rid)
 
-let private rejectLink (path: string) =
-    if
-        File.GetAttributes(path) &&& FileAttributes.ReparsePoint
-        <> enum<FileAttributes> 0
-    then
+let private rejectLink path =
+    if not (isNull (FileInfo(path).LinkTarget)) then
         invalidOp $"Expected a delivery path without links: {path}."
 
 let private validate directory =
     rejectLink directory
+    let file = ProcessRunner.executable directory (enum<UnixFileMode> 0o111)
+    let entries = Directory.GetFileSystemEntries directory
 
-    let entries = Directory.GetFileSystemEntries directory |> Array.map Path.GetFileName
-
-    if
-        entries <> [| executableName |]
-        || not (File.Exists(Path.Combine(directory, executableName)))
-    then
+    if entries <> [| file.FullName |] then
         let found = String.concat ", " entries
-        invalidOp $"Expected only {executableName} in {directory}. Found {found}."
+        invalidOp $"Expected only galatea in {directory}. Found {found}."
 
-    let path = Path.Combine(directory, executableName)
+    file
 
-    rejectLink path
-
-    if not (OperatingSystem.IsWindows()) then
-        let execute =
-            UnixFileMode.UserExecute
-            ||| UnixFileMode.GroupExecute
-            ||| UnixFileMode.OtherExecute
-
-        if
-            Galatea.UnixFileStatus.entry path |> Option.map (fun (kind, _, _) -> kind)
-            <> Some 0x8000
-            || File.GetUnixFileMode(path) &&& execute = enum 0
-        then
-            invalidOp $"Expected a regular file with execute permission: {path}."
-
-let private underRoot roots (path: string) =
-    roots
-    |> List.exists (fun root -> path.StartsWith(root + "/", StringComparison.Ordinal))
-
-let private systemLibrary roots (path: string) =
-    underRoot roots path && not (path.Split('/') |> Array.contains "..")
-
-let private linuxRoots = [ "/lib"; "/lib64"; "/usr/lib"; "/usr/lib64" ]
-
-let internal linuxLibraryPath path = systemLibrary linuxRoots path
-
-let internal validateMachOLibraries binary output =
-    use reader = new StringReader(output)
-    AotProcess.require (reader.ReadLine() = binary + ":") "Unexpected otool -L header."
-    let mutable entry = reader.ReadLine()
-    AotProcess.require (not (isNull entry)) "Missing otool -L dependencies."
-
-    while not (isNull entry) do
-        let line = nonNull entry
-        let m = Regex.Match(line, @"\A\s+(/.+) \(compatibility version [^()]+\)\z")
-
-        AotProcess.require
-            (m.Success
-             && systemLibrary [ "/usr/lib"; "/System/Library/Frameworks" ] m.Groups[1].Value)
-            $"Unexpected otool -L entry: {line}"
-
-        entry <- reader.ReadLine()
+let private macOSLibrary (path: string) =
+    not (path.Split('/') |> Array.contains "..")
+    && (path.StartsWith("/usr/lib/", StringComparison.Ordinal)
+        || path.StartsWith("/System/Library/Frameworks/", StringComparison.Ordinal))
 
 let private inspect token repo directory =
     task {
-        validate directory
-        let binary = Path.Combine(directory, executableName)
-        let environment = Map.ofList [ "PATH", "/bin:/usr/bin"; "LC_ALL", "C" ]
+        let file = validate directory
+        let binary = file.FullName
+        let environment = [ "PATH", "/bin:/usr/bin"; "LC_ALL", "C" ]
 
         let run tool args =
-            AotProcess.capture token repo environment (Path.Combine("/usr/bin", tool)) args
+            ProcessRunner.capture token repo environment (Path.Combine("/usr/bin", tool)) args
 
-        let size = FileInfo(binary).Length
+        let size = file.Length
         let mib = float size / 1048576.
 
         if OperatingSystem.IsLinux() then
-
             let allowed =
                 set
                     [
@@ -110,143 +58,117 @@ let private inspect token repo directory =
                         "ld-linux-aarch64.so.1"
                     ]
 
-            let canonical option path =
-                task {
-                    let! path = run "realpath" [ option; "--"; path ]
-                    return path.TrimEnd('\n')
-                }
+            let! info = run "readelf" [ "--dynamic"; "--version-info"; "--wide"; binary ]
+            let needed = info.Split('\n') |> Array.filter (fun line -> line.Contains "(NEEDED)")
 
-            let! roots =
-                linuxRoots |> List.map (canonical "-m") |> System.Threading.Tasks.Task.WhenAll
+            if needed.Length = 0 then
+                invalidOp "Missing NEEDED entries in readelf output."
 
-            let roots = roots |> Array.distinct |> List.ofArray
+            for line in needed do
+                printfn "%s" line
+                let m = Regex.Match(line, @"\A[^(]*\(NEEDED\)\s+Shared library: \[([^\]]+)\]\z")
 
-            let! deps = run "ldd" [ binary ]
-            Console.Write deps
-            use reader = new StringReader(deps)
-            let mutable entry = reader.ReadLine()
+                if not (m.Success && allowed.Contains m.Groups[1].Value) then
+                    invalidOp $"Unexpected shared library: {line}"
 
-            while not (isNull entry) do
-                let line = (nonNull entry).Trim()
-
-                if not (Regex.IsMatch(line, @"\Alinux-vdso\.so\.1 \(0x[0-9a-f]+\)\z")) then
-                    let m = Regex.Match(line, @"\A(?:(\S+) => )?(/\S+) \(0x[0-9a-f]+\)\z")
-                    AotProcess.require m.Success $"Unresolved or unexpected ldd entry: {line}"
-                    let path = m.Groups[2].Value
-                    AotProcess.require (linuxLibraryPath path) $"Unexpected ldd library path: {line}"
-                    let file = Path.GetFileName path
-                    let name = if m.Groups[1].Success then m.Groups[1].Value else file
-                    let! resolved = canonical "-e" path
-
-                    AotProcess.require
-                        (allowed.Contains name && allowed.Contains file && underRoot roots resolved)
-                        $"Unexpected shared library: {line}"
-
-                entry <- reader.ReadLine()
-
-            let! versions = run "readelf" [ "--version-info"; "--wide"; binary ]
+            if info.Contains "(RPATH)" || info.Contains "(RUNPATH)" then
+                invalidOp "NativeAOT delivery must not set RPATH or RUNPATH."
 
             let maximum =
-                Regex.Matches(versions, @"Name: GLIBC_(\d+(?:\.\d+)+)")
-                |> Seq.map (fun m -> m.Groups[1].Value.Split('.') |> Array.map int |> Array.toList)
+                Regex.Matches(info, @"Name: GLIBC_(\d+(?:\.\d+)+)")
+                |> Seq.map (fun m -> Version.Parse m.Groups[1].Value)
                 |> Seq.max
-                |> List.map string
-                |> String.concat "."
 
-            printfn "%d bytes (%.3f MiB); highest GLIBC_%s" size mib maximum
+            printfn "%d bytes (%.3f MiB); highest GLIBC_%O" size mib maximum
         elif OperatingSystem.IsMacOS() then
             let! deps = run "otool" [ "-L"; binary ]
             Console.Write deps
-            validateMachOLibraries binary deps
+            let lines = deps.TrimEnd('\n').Split('\n')
+
+            if lines.Length < 2 || lines[0] <> binary + ":" then
+                invalidOp "Unexpected otool -L header or missing dependencies."
+
+            for line in lines[1..] do
+                let m = Regex.Match(line, @"\A\s+(/.+) \(compatibility version [^()]+\)\z")
+
+                if not (m.Success && macOSLibrary m.Groups[1].Value) then
+                    invalidOp $"Unexpected otool -L entry: {line}"
+
             printfn "%d bytes (%.3f MiB)" size mib
+        else
+            invalidOp $"Unsupported AOT host: {rid}."
+
+        return binary
     }
 
-let internal publishWith (destination: string) publish inspect =
-    let parent = Path.GetDirectoryName destination |> nonNull
-    Directory.CreateDirectory parent |> ignore
+let publish repo =
+    let destination = output repo
 
     let staging =
-        Directory.CreateDirectory(Path.Combine(parent, $".publish-{Guid.NewGuid():N}"))
+        Directory.CreateDirectory(Path.Combine(destination, "..", $".publish-{Guid.NewGuid():N}"))
 
     try
-        let delivery =
-            Directory.CreateDirectory(Path.Combine(staging.FullName, "bin")).FullName
+        let delivery = Path.Combine(staging.FullName, "bin")
+
+        ProcessRunner.publish repo delivery [ "-r"; rid; "-p:PublishAot=true"; "-p:RestoreLockedMode=true" ]
 
         let symbols = Path.Combine(staging.FullName, "symbols")
-        publish delivery
 
-        for path in Directory.GetFileSystemEntries delivery do
-            let name = Path.GetFileName path
+        for name in [ "galatea.dbg"; "galatea.dSYM" ] do
+            let path = Path.Combine(delivery, name)
+            rejectLink path
+            let isDirectory = Directory.Exists path
 
-            if name = "galatea.dbg" || name = "galatea.dSYM" then
+            if isDirectory || File.Exists path then
                 Directory.CreateDirectory symbols |> ignore
                 let target = Path.Combine(symbols, name)
 
-                if Directory.Exists path then
+                if isDirectory then
                     Directory.Move(path, target)
                 else
                     File.Move(path, target)
 
-        inspect delivery
+        let candidate =
+            (inspect CancellationToken.None repo delivery).GetAwaiter().GetResult()
+
         Directory.CreateDirectory destination |> ignore
         rejectLink destination
-
-        let binary = Path.Combine(destination, executableName)
+        let binary = Path.Combine(destination, "galatea")
 
         if Directory.GetFileSystemEntries(destination) |> Array.exists ((<>) binary) then
             invalidOp $"Unexpected existing files in {destination}."
 
-        let candidate = Path.Combine(delivery, executableName)
+        let symbolDir = destination + "-symbols"
+        rejectLink symbolDir
 
-        // A binary can become current only after its immutable symbol bundle is available.
+        if Directory.Exists symbolDir then
+            Directory.Delete(symbolDir, true)
+
         if Directory.Exists symbols then
-            let root = Directory.CreateDirectory(destination + "-symbols").FullName
-            rejectLink root
-
-            let digest =
-                use file = File.OpenRead candidate
-                SHA256.HashData file |> Convert.ToHexStringLower
-
-            let version = Path.Combine(root, digest)
-
-            try
-                Directory.Move(symbols, version)
-            with :? IOException when Directory.Exists version ->
-                rejectLink version
-
-            printfn "Debug symbols: %s" version
+            Directory.Move(symbols, symbolDir)
+            printfn "Debug symbols: %s" symbolDir
 
         File.Move(candidate, binary, true)
-        validate destination
+        validate destination |> ignore
     finally
         staging.Delete true
 
-let publish repo =
-    publishWith
-        (output repo)
-        (fun delivery ->
-            TestProcess.runCommand
-                repo
-                "dotnet"
-                [
-                    "publish"
-                    "src/Galatea/Galatea.fsproj"
-                    "-c"
-                    "Release"
-                    "-r"
-                    rid
-                    "-p:PublishAot=true"
-                    "-p:RestoreLockedMode=true"
-                    "-o"
-                    delivery
-                ])
-        (fun delivery -> (inspect CancellationToken.None repo delivery).GetAwaiter().GetResult())
-
 let smoke repo =
-    let directory = output repo
+    task {
+        use cancel = new CancellationTokenSource()
 
-    AotProcess.withDescendants (fun token root ->
-        task {
-            do! inspect token repo directory
-            do! AotSmoke.run token (Path.Combine(directory, executableName)) root
-        })
+        let handle (context: PosixSignalContext) =
+            context.Cancel <- true
+            cancel.Cancel()
+
+        use _interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, handle)
+        use _terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, handle)
+        use _hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, handle)
+        let root = Directory.CreateTempSubdirectory("ga-aot-")
+
+        try
+            let! binary = inspect cancel.Token repo (output repo)
+            do! AotSmoke.run cancel.Token binary root.FullName
+        finally
+            root.Delete true
+    }

@@ -1,7 +1,7 @@
 <Project TreatAsLocalProperty="RuntimeIdentifiers">
   <PropertyGroup>
     <!-- dotnet restore -r sets the plural property. Keep the full lock graph for every publish RID. -->
-    <RuntimeIdentifiers>linux-x64;osx-arm64;win-x64</RuntimeIdentifiers>
+    <RuntimeIdentifiers>linux-x64;osx-arm64</RuntimeIdentifiers>
     <NuGetLockFilePath>$(MSBuildProjectDirectory)/packages.aot.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 </Project>

@@ -6,7 +6,6 @@ open System.IO.Compression
 open System.Net.Http
 open System.Runtime.InteropServices
 open System.Security.Cryptography
-open System.Text.Json
 
 let private version = "v29.0.1.1"
 
@@ -84,21 +83,7 @@ let build repo =
     // ZipFile rejects entries that would escape the destination directory.
     zip.ExtractToDirectory(native, true)
 
-    do
-        use file = File.Create(Path.Combine(native, "wgpu-artifact.json"))
-        use writer = new Utf8JsonWriter(file, JsonWriterOptions(Indented = true))
-        writer.WriteStartObject()
-        writer.WriteString("version", version)
-        writer.WriteString("platform", platform)
-        writer.WriteString("architecture", architecture)
-        writer.WriteString("url", url)
-        writer.WriteString("sha256", expected)
-        writer.WriteEndObject()
-        writer.Flush()
-        file.WriteByte 10uy
-
-    let run command arguments =
-        TestProcess.runCommand repo command arguments
+    let run = ProcessRunner.run repo
 
     if platform = "macos" then
         let library = Path.Combine(native, "lib", "libwgpu_native.dylib")

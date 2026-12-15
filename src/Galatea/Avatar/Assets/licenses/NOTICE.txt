@@ -9,7 +9,7 @@ The reproducible 8x16 source snapshot is tools/Avatar/curated-font-samples.json.
 
 wgpu-native v29.0.1.1 is distributed under Apache-2.0 OR MIT.
 Upstream: https://github.com/gfx-rs/wgpu-native/tree/v29.0.1.1
-tools/Build/AvatarNative.fs defines the release URLs and pins the Linux x64 archive hash.
+tools/Build/AvatarNative.fs defines the release URLs and pins the Linux x64 and macOS arm64 archive hashes.
 Other platforms require a reviewed archive hash through GALATEA_WGPU_SHA256.
 Character models and textures are user-supplied and are not included in this distribution.
 
