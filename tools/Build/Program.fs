@@ -143,6 +143,12 @@ let private targets =
             Action = fun () -> TestSuites.run fullKinds
         }
         {
+            Name = "test"
+            Description = "Build and run unit, integration, and end-to-end test suites"
+            Dependencies = [ "build" ]
+            Action = fun () -> TestSuites.run ("unit" :: fullKinds)
+        }
+        {
             Name = "quick"
             Description = "Run formatting and unit checks"
             Dependencies = [ "format-check"; "unit" ]
@@ -151,8 +157,8 @@ let private targets =
         {
             Name = "check"
             Description = "Run formatting, unit, integration, and end-to-end checks"
-            Dependencies = [ "format-check"; "build" ]
-            Action = fun () -> TestSuites.run ("unit" :: fullKinds)
+            Dependencies = [ "format-check"; "test" ]
+            Action = ignore
         }
     ]
 

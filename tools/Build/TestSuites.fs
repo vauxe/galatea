@@ -4,7 +4,14 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text
+open System.Threading
+open System.Threading.Tasks
 open System.Xml.Linq
+open Galatea
+
+let private consoleGate = Lock()
+
+let private wait (work: Task<'T>) = work.GetAwaiter().GetResult()
 
 let private results =
     lazy
@@ -26,18 +33,19 @@ let private reportFailure log =
     eprintfn "Test log: %s" log
 
 let private invoke label arguments environment timeout =
-    let log = Path.Combine(results.Value, label + ".log")
+    task {
+        let log = Path.Combine(results.Value, label + ".log")
 
-    try
-        let code =
-            (ProcessRunner.runLogged "dotnet" arguments environment timeout log).GetAwaiter().GetResult()
+        try
+            let! code = ProcessRunner.runLogged "dotnet" arguments environment timeout log
 
-        if code <> 0 then
-            failwithf "%s exited with %d." label code
-    with _ ->
-        // boundary: Include the bounded log tail in build diagnostics.
-        reportFailure log
-        reraise ()
+            if code <> 0 then
+                failwithf "%s exited with %d." label code
+        with error ->
+            // boundary: Include the bounded log tail in build diagnostics.
+            Sync.withLock consoleGate (fun () -> reportFailure log)
+            Runtime.ExceptionServices.ExceptionDispatchInfo.Throw error
+    }
 
 let private targetPath =
     lazy
@@ -55,6 +63,7 @@ let private targetPath =
              ]
              []
              (TimeSpan.FromSeconds 30.)
+         |> wait
 
          let path = (File.ReadAllText output).Trim()
 
@@ -79,28 +88,34 @@ let private checkReport (path: string) =
     executed, skipped
 
 let private filtered label arguments environment timeout =
-    let assembly = targetPath.Value
-    let label = "Galatea.Tests-" + label
-    let report = Path.Combine(results.Value, label + ".xml")
-    printfn "Running %s..." label
-    let timer = Stopwatch.StartNew()
-    invoke label [ assembly; yield! arguments; "--junit-summary"; report ] environment timeout
+    task {
+        let assembly = targetPath.Value
+        let label = "Galatea.Tests-" + label
+        let report = Path.Combine(results.Value, label + ".xml")
+        Sync.withLock consoleGate (fun () -> printfn "Running %s..." label)
+        let timer = Stopwatch.StartNew()
+        do! invoke label [ assembly; yield! arguments; "--junit-summary"; report ] environment timeout
 
-    try
-        let executed, skipped = checkReport report
-        printfn "%s: %d passed, %d skipped (%.2fs)" label executed skipped timer.Elapsed.TotalSeconds
-        executed, skipped
-    with _ ->
-        // boundary: Show test output even if the process succeeded but wrote an invalid report.
-        reportFailure (Path.ChangeExtension(report, ".log"))
-        reraise ()
+        let executed, skipped =
+            try
+                checkReport report
+            with _ ->
+                // boundary: Show test output even if the process succeeded but wrote an invalid report.
+                Sync.withLock consoleGate (fun () -> reportFailure (Path.ChangeExtension(report, ".log")))
+                reraise ()
+
+        Sync.withLock consoleGate (fun () ->
+            printfn "%s: %d passed, %d skipped (%.2fs)" label executed skipped timer.Elapsed.TotalSeconds)
+
+        return executed, skipped
+    }
 
 let avatarAbi () =
     let name =
         "galatea.unit.terminal.native bridge rejects malformed asset tables before adapter selection"
 
     let executed, skipped =
-        filtered "avatar-abi" [ "--run"; name ] [] (TimeSpan.FromSeconds 60.)
+        filtered "avatar-abi" [ "--run"; name ] [] (TimeSpan.FromSeconds 60.) |> wait
 
     if executed <> 1 || skipped <> 0 then
         failwithf
@@ -110,6 +125,7 @@ let avatarAbi () =
 
 let terminalDevice () =
     filtered "device" [ "--filter"; "galatea.terminal.terminal device" ] [] (TimeSpan.FromSeconds 60.)
+    |> wait
     |> ignore
 
 let terminalLifecycle () =
@@ -122,18 +138,30 @@ let terminalLifecycle () =
             "DOTNET_ThreadPool_ForceMaxWorkerThreads", "1"
         ]
         (TimeSpan.FromSeconds 30.)
+    |> wait
     |> ignore
 
 let run kinds =
-    let failures = ResizeArray<string>()
+    let runKind kind =
+        task {
+            try
+                let! _ = filtered kind [ "--filter-test-list"; kind ] [] (TimeSpan.FromMinutes 10.)
+                return None
+            with failure ->
+                // boundary: Collect every suite failure in request order after all children exit.
+                return Some $"{kind}: {failure.Message}"
+        }
 
-    for kind in kinds do
-        try
-            filtered kind [ "--filter-test-list"; kind ] [] (TimeSpan.FromMinutes 10.)
-            |> ignore
-        with failure ->
-            // boundary: Run the remaining kinds and report all failing suites together.
-            failures.Add $"{kind}: {failure.Message}"
+    let outcomes =
+        match kinds with
+        | [] -> [||]
+        | [ kind ] -> [| runKind kind |> wait |]
+        | _ ->
+            results.Force() |> ignore
+            targetPath.Force() |> ignore
+            kinds |> List.map runKind |> Task.WhenAll |> wait
 
-    if failures.Count > 0 then
+    let failures = Array.choose id outcomes
+
+    if failures.Length > 0 then
         failwithf "Failed test suites:\n%s" (String.concat Environment.NewLine failures)

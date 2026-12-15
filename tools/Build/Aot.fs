@@ -101,6 +101,17 @@ let private inspect token repo directory =
         return binary
     }
 
+let private hasLld () =
+    match Environment.GetEnvironmentVariable "PATH" with
+    | null -> false
+    | path ->
+        path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        |> Array.exists (fun directory ->
+            let linker = Path.Combine(directory, "ld.lld")
+
+            File.Exists linker
+            && File.GetUnixFileMode linker &&& enum<UnixFileMode> 0o111 <> enum 0)
+
 let publish repo =
     let destination = output repo
 
@@ -110,7 +121,17 @@ let publish repo =
     try
         let delivery = Path.Combine(staging.FullName, "bin")
 
-        ProcessRunner.publish repo delivery [ "-r"; rid; "-p:PublishAot=true"; "-p:RestoreLockedMode=true" ]
+        ProcessRunner.publish
+            repo
+            delivery
+            [
+                "-r"
+                rid
+                "-p:PublishAot=true"
+                "-p:RestoreLockedMode=true"
+                if OperatingSystem.IsLinux() && hasLld () then
+                    "-p:LinkerFlavor=lld"
+            ]
 
         let symbols = Path.Combine(staging.FullName, "symbols")
 
