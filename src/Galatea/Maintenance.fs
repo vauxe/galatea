@@ -317,13 +317,10 @@ let doctor home ct =
         let! version = git Environment.CurrentDirectory [ "--version" ] ct
         report "git" version.IsSome true
 
-        let studio =
-            typeof<Avatar.AvatarOptions>.Assembly.GetManifestResourceNames()
-            |> Array.contains "avatar/shaders/studio.bin"
-
         report
             "Avatar native renderer"
-            (studio && library "galatea-avatar-gpu" "avatar_gpu_create_from_assets_v2")
+            (Avatar.AvatarAssets.gpuAvailable ()
+             && library "galatea-avatar-gpu" Avatar.GpuRaster.nativeEntryPoint)
             false
 
         return if valid then 0 else 1

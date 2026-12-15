@@ -72,6 +72,7 @@ type IkChain =
 type Bone =
     {
         Name: string
+        EnglishName: string
         Position: Vector3
         Parent: int
         DeformLayer: int
@@ -208,6 +209,7 @@ module Bone =
     let simple name position parent =
         {
             Name = name
+            EnglishName = ""
             Position = position
             Parent = parent
             DeformLayer = 0
@@ -220,6 +222,89 @@ module Bone =
             TailBone = -1
             Ik = None
         }
+
+/// Shared rest-pose landmarks for framing, head-space shading and material inference.
+module internal PortraitRig =
+    [<NoComparison>]
+    type Landmarks =
+        {
+            Head: int
+            LeftEye: int
+            RightEye: int
+            BothEyes: int
+            EyeCenter: Vector3
+            HasTorso: bool
+        }
+
+    let tryFind (model: Model) =
+        let bones = model.Bones
+
+        let key (name: string) =
+            let local = name.Substring(name.LastIndexOf(':') + 1)
+            local.ToLowerInvariant().Replace("_", "").Replace(" ", "").Replace(".", "").Replace("-", "")
+
+        let names = bones |> Array.map (fun bone -> key bone.Name)
+        let english = bones |> Array.map (fun bone -> key bone.EnglishName)
+
+        let index primary aliases =
+            let matches name = List.contains name aliases
+
+            Array.tryFindIndex ((=) primary) names
+            |> Option.orElseWith (fun () -> Array.tryFindIndex matches names)
+            |> Option.orElseWith (fun () -> Array.tryFindIndex matches english)
+            |> Option.defaultValue -1
+
+        let left = index "左目" [ "左目連動"; "lefteye"; "eyeleft"; "eyel"; "leye"; "jadjleye" ]
+
+        let right =
+            index "右目" [ "右目連動"; "righteye"; "eyeright"; "eyer"; "reye"; "jadjreye" ]
+
+        let both = index "両目" [ "eyes"; "botheyes" ]
+        let paired = left >= 0 && right >= 0
+
+        let namedHead =
+            index "頭" [ "head"; "头"; "bip01head"; "bip001head"; "jbipchead"; "mixamorighead" ]
+
+        let head =
+            if namedHead >= 0 then
+                namedHead
+            elif paired && bones[left].Parent = bones[right].Parent then
+                let parent = bones[left].Parent
+
+                if parent >= 0 && parent = both then
+                    bones[parent].Parent
+                else
+                    parent
+            else
+                -1
+
+        if head < 0 || head >= bones.Length then
+            None
+        else
+            let center =
+                if paired then
+                    (bones[left].Position + bones[right].Position) * 0.5f
+                elif
+                    both >= 0
+                    && bones[both].Position.Y >= bones[head].Position.Y - model.Height * 0.02f
+                    && bones[both].Position.Y <= bones[head].Position.Y + model.Height * 0.085f
+                then
+                    bones[both].Position
+                else
+                    bones[head].Position + Vector3(0.f, model.Height * 0.052f, 0.f)
+
+            Some
+                {
+                    Head = head
+                    LeftEye = left
+                    RightEye = right
+                    BothEyes = both
+                    EyeCenter = center
+                    HasTorso =
+                        bones[head].Parent >= 0
+                        || paired
+                        || index "首" [ "上半身"; "下半身"; "neck"; "spine"; "chest"; "torso"; "hips" ] >= 0
+                }
 
 module Morph =
     let vertex name offsets =
@@ -661,7 +746,7 @@ module Model =
         let bones =
             Array.init (count 10000) (fun _ ->
                 let name = str ()
-                str () |> ignore
+                let english = str ()
                 let position = v3 ()
                 let parent = index 5 false
                 let deformLayer = r.ReadInt32()
@@ -736,6 +821,7 @@ module Model =
 
                 {
                     Name = name
+                    EnglishName = english
                     Position = position
                     Parent = parent
                     DeformLayer = deformLayer

@@ -22,6 +22,37 @@ module MaterialProfile =
         | Cloth
         | Metal
 
+    [<RequireQualifiedAccess>]
+    type DrawRegion =
+        | Ordinary
+        | FaceReceiver
+        | EyeSurface
+        | BrowOrLash
+        | FrontFringe
+        | OtherHair
+
+    let internal regionCode =
+        function
+        | DrawRegion.Ordinary -> 0
+        | DrawRegion.FaceReceiver -> 1
+        | DrawRegion.EyeSurface -> 2
+        | DrawRegion.BrowOrLash -> 3
+        | DrawRegion.FrontFringe -> 4
+        | DrawRegion.OtherHair -> 5
+
+    let private drawRegion role seeThrough =
+        if seeThrough > 0.f then
+            DrawRegion.BrowOrLash
+        else
+            match role with
+            | Role.Face -> DrawRegion.FaceReceiver
+            | Role.Eye -> DrawRegion.EyeSurface
+            | Role.Hair -> DrawRegion.OtherHair
+            | Role.Generic
+            | Role.Skin
+            | Role.Cloth
+            | Role.Metal -> DrawRegion.Ordinary
+
     let roleCode =
         function
         | Role.Generic -> 0
@@ -141,6 +172,8 @@ module MaterialProfile =
         {
             Index: int
             Role: Role
+            Region: DrawRegion
+            FringeCount: int
             SeeThrough: float32
             Surface: float32 array
             Layers: float32 array
@@ -156,7 +189,195 @@ module MaterialProfile =
             Lighting: float32 array
             Post: float32 array
             Materials: MaterialSettings array
+            UploadIndices: int array
         }
+
+    let private headExtent (model: Model) (rig: PortraitRig.Landmarks) =
+        max (model.Height * 0.10f) ((rig.EyeCenter.Y - model.Bones[rig.Head].Position.Y) * 2.4f)
+
+    let private wrapUv (u: float32) =
+        if not (Single.IsFinite u) then
+            0.5f
+        else
+            let f = u - MathF.Floor u
+            if f < 0.f then f + 1.f else f
+
+    let private sampleTexture (tex: TextureImage) (uv: Vector2) =
+        let x = min (tex.Width - 1) (int (wrapUv uv.X * float32 tex.Width))
+        let y = min (tex.Height - 1) (int (wrapUv uv.Y * float32 tex.Height))
+        tex[x, y]
+
+    // Only the GPU copy is partitioned. Keep both runs stable, including winding and PMX material ranges.
+    let private splitFringe (model: Model) (rig: PortraitRig.Landmarks) (materials: MaterialSettings array) =
+        let boneCount = model.Bones.Length
+        let head = model.Bones[rig.Head].Position
+        let eye = rig.EyeCenter
+        // Cap model-height scaling by eye-to-head anatomy so tall wings/accessories do not inflate the curtain box.
+        let size =
+            let baseSize = headExtent model rig
+
+            if rig.LeftEye >= 0 && rig.RightEye >= 0 && eye.Y > head.Y + 0.05f then
+                min baseSize ((eye.Y - head.Y) * 3.4f)
+            else
+                baseSize
+
+        let origin = Vector3(eye.X, eye.Y, head.Z)
+        let source = model.Indices
+        let mutable upload = source
+
+        // Rigid non-head child bones with no dynamic spring physics anywhere in their subtree
+        // represent mounted accessories (headsets, hairpins, hats) rather than hair strands.
+        let isHeadChild = Array.zeroCreate<bool> boneCount
+        let hasDynamicInSubtree = Array.zeroCreate<bool> boneCount
+
+        for b = 0 to boneCount - 1 do
+            let mutable cur = model.Bones[b].Parent
+            let mutable steps = 0
+
+            while cur >= 0 && cur < boneCount && steps < boneCount && not isHeadChild[b] do
+                if cur = rig.Head then
+                    isHeadChild[b] <- true
+                else
+                    cur <- model.Bones[cur].Parent
+                    steps <- steps + 1
+
+        for rb in model.RigidBodies do
+            if (rb.Mode = 1uy || rb.Mode = 2uy) && rb.Bone >= 0 && rb.Bone < boneCount then
+                let mutable cur = rb.Bone
+                let mutable steps = 0
+
+                while cur >= 0 && cur < boneCount && steps < boneCount do
+                    hasDynamicInSubtree[cur] <- true
+                    cur <- model.Bones[cur].Parent
+                    steps <- steps + 1
+
+        let isRigidAccessoryBone =
+            Array.init boneCount (fun b ->
+                isHeadChild[b]
+                && b <> rig.LeftEye
+                && b <> rig.RightEye
+                && b <> rig.BothEyes
+                && not hasDynamicInSubtree[b])
+
+        let isAccessoryVertex (v: Vertex) =
+            let mutable accW = 0.f
+
+            for s = 0 to v.Bones.Length - 1 do
+                let b = v.Bones[s]
+
+                if b >= 0 && b < boneCount && isRigidAccessoryBone[b] then
+                    accW <- accW + v.Weights[s]
+
+            accW >= 0.5f
+
+        for settings in materials do
+            let mat = model.Materials[settings.Index]
+
+            if
+                settings.Region = DrawRegion.OtherHair
+                && mat.Diffuse.W >= 0.995f
+                && mat.First >= 0
+                && mat.Count > 0
+                && mat.First + mat.Count <= source.Length
+            then
+                let texOpt =
+                    if
+                        mat.Texture >= 0
+                        && mat.Texture < model.Textures.Length
+                        && model.Textures[mat.Texture].Width > 0
+                        && model.Textures[mat.Texture].Height > 0
+                    then
+                        Some model.Textures[mat.Texture]
+                    else
+                        None
+
+                let opaqueAt uv =
+                    match texOpt with
+                    | None -> true
+                    | Some tex -> float32 (sampleTexture tex uv).A * mat.Diffuse.W >= 0.995f * 255.f
+
+                let visibleAt uv =
+                    match texOpt with
+                    | None -> true
+                    | Some tex -> float32 (sampleTexture tex uv).A * mat.Diffuse.W >= 0.05f * 255.f
+
+                let selected = Array.zeroCreate<bool>(mat.Count / 3)
+                let mutable curtain = false
+                let mutable browReach = false
+                let mutable count = 0
+
+                for triangle = 0 to selected.Length - 1 do
+                    let k = mat.First + triangle * 3
+                    let ia, ib, ic = source[k], source[k + 1], source[k + 2]
+
+                    if
+                        ia >= 0
+                        && ib >= 0
+                        && ic >= 0
+                        && ia < model.Vertices.Length
+                        && ib < model.Vertices.Length
+                        && ic < model.Vertices.Length
+                    then
+                        let a = model.Vertices[ia]
+                        let b = model.Vertices[ib]
+                        let c = model.Vertices[ic]
+
+                        if not (isAccessoryVertex a && isAccessoryVertex b && isAccessoryVertex c) then
+                            let p = ((a.Position + b.Position + c.Position) / 3.f - origin) / size
+                            let midUv = (a.UV + b.UV + c.UV) / 3.f
+
+                            // Require opaque forehead coverage in the central curtain plus visible reach
+                            // down into the brow band so lateral headsets and high flower crowns are excluded
+                            // while bangs with semi-transparent feather tips still qualify.
+                            if p.Z < -0.10f && p.Y >= -0.14f && p.Y <= 0.34f && abs p.X <= 0.35f then
+                                if
+                                    not curtain
+                                    && (opaqueAt midUv || opaqueAt a.UV || opaqueAt b.UV || opaqueAt c.UV)
+                                then
+                                    curtain <- true
+
+                                if
+                                    not browReach
+                                    && p.Y <= 0.19f
+                                    && (visibleAt midUv || visibleAt a.UV || visibleAt b.UV || visibleAt c.UV)
+                                then
+                                    browReach <- true
+
+                            if
+                                p.Z < 0.06f
+                                && min a.Position.Z (min b.Position.Z c.Position.Z) < head.Z - size * 0.04f
+                                && p.Y >= -0.20f
+                                && p.Y <= 0.65f
+                                && abs p.X <= 0.72f
+                            then
+                                selected[triangle] <- true
+                                count <- count + 3
+
+                if curtain && browReach && count > 0 then
+                    materials[settings.Index] <-
+                        { settings with
+                            Region = DrawRegion.FrontFringe
+                            FringeCount = count
+                        }
+
+                    if count < mat.Count then
+                        if obj.ReferenceEquals(source, upload) then
+                            upload <- Array.copy source
+
+                        let mutable front = mat.First
+                        let mutable rest = mat.First + count
+
+                        for triangle = 0 to selected.Length - 1 do
+                            let k = mat.First + triangle * 3
+
+                            if selected[triangle] then
+                                Array.Copy(source, k, upload, front, 3)
+                                front <- front + 3
+                            else
+                                Array.Copy(source, k, upload, rest, 3)
+                                rest <- rest + 3
+
+        upload
 
     let private shadowVolume (model: Model) =
         // A fixed world-space baseline volume; portrait framing refines and texel-snaps on the GPU.
@@ -237,6 +458,7 @@ module MaterialProfile =
                         "ao"
                         "bloom"
                         "hairShadow"
+                        "toneMapping"
                     ]
                     light
 
@@ -301,7 +523,18 @@ module MaterialProfile =
             let! ao = postNumber "ao" 0.f 2.f
             let! bloom = postNumber "bloom" 0.f 3.f
             let! hairShadow = postNumber "hairShadow" 0.f 2.f
-            return lighting, [| ao; bloom; hairShadow; 0.f |]
+
+            let! curve = property "toneMapping" light |> traverseOption (text "toneMapping")
+
+            let! toneMapping =
+                match curve with
+                | None
+                | Some "character" -> Ok 0.f
+                | Some "agx" -> Ok 1.f
+                | Some "lut" -> Ok 2.f
+                | Some _ -> Error "toneMapping requires character, agx or lut."
+
+            return lighting, [| ao; bloom; hairShadow; toneMapping |]
         }
 
     let private materialEntries (model: Model) settings =
@@ -510,6 +743,8 @@ module MaterialProfile =
                 {
                     Index = i
                     Role = role
+                    Region = drawRegion role seeThrough
+                    FringeCount = 0
                     SeeThrough = seeThrough
                     Surface = surface
                     Layers = layers
@@ -580,38 +815,18 @@ module MaterialProfile =
                 let! material = loadMaterial image i indexed[i]
                 materials[i] <- material
 
-            return
-                {
-                    Lighting = lighting
-                    Post = post
-                    Materials = materials
-                }
+            return lighting, post, materials
         }
 
     /// Deterministic rig, morph, rigid-body, 3D head-space geometry, and sampled chromaticity optical inference
     /// for unprofiled humanoid PMX assets in Studio mode (no material-name string heuristics).
-    let private inferTopologicalStudio (model: Model) headIdx =
+    let private inferTopologicalStudio (model: Model) (rig: PortraitRig.Landmarks) =
         let boneCount = model.Bones.Length
+        let headIdx = rig.Head
         let headPos = model.Bones[headIdx].Position
-
-        let findBone name =
-            model.Bones
-            |> Array.tryFindIndex (fun b -> b.Name = name)
-            |> Option.defaultValue -1
-
-        let leftEye = findBone "左目"
-        let rightEye = findBone "右目"
-        let bothEyes = findBone "両目"
-
-        let eyeCenter =
-            if leftEye >= 0 && rightEye >= 0 then
-                (model.Bones[leftEye].Position + model.Bones[rightEye].Position) * 0.5f
-            elif bothEyes >= 0 then
-                model.Bones[bothEyes].Position
-            else
-                headPos + Vector3(0.f, model.Height * 0.052f, -model.Height * 0.035f)
-
-        let headSize = max (model.Height * 0.10f) ((eyeCenter.Y - headPos.Y) * 2.4f)
+        let leftEye, rightEye, bothEyes = rig.LeftEye, rig.RightEye, rig.BothEyes
+        let eyeCenter = rig.EyeCenter
+        let headSize = headExtent model rig
 
         let isAncestor anc candidate =
             if anc < 0 || candidate < 0 || candidate >= boneCount then
@@ -701,7 +916,17 @@ module MaterialProfile =
         let isBodySpringBone =
             Array.init boneCount (fun b -> not isHeadBone[b] && isDynamicSubtree[b])
 
+        let mutable eyeFrontZ = Single.PositiveInfinity
+
+        for v in model.Vertices do
+            for bSlot in 0 .. v.Bones.Length - 1 do
+                let b = v.Bones[bSlot]
+
+                if b >= 0 && b < boneCount && isEyeBone[b] && v.Weights[bSlot] >= 0.20f then
+                    eyeFrontZ <- min eyeFrontZ v.Position.Z
+
         let isUpperFaceMorphVertex = Array.zeroCreate<bool> model.Vertices.Length
+        let isFaceMorphVertex = Array.zeroCreate<bool> model.Vertices.Length
 
         for m in model.Morphs do
             if (Morph.vertices m).Length > 0 then
@@ -720,29 +945,33 @@ module MaterialProfile =
 
                 if
                     moved > 0
-                    && (maxY - minY) < headSize * 0.45f
-                    && minY >= headPos.Y - headSize * 0.12f
-                    && maxY <= eyeCenter.Y + headSize * 0.38f
-                    && (sumZ / float32 moved) <= headPos.Z + headSize * 0.08f
+                    && minY >= headPos.Y - headSize * 0.25f
+                    && maxY <= eyeCenter.Y + headSize * 0.85f
+                    && (maxY - minY) < headSize * 1.15f
+                    && (sumZ / float32 moved) <= headPos.Z + headSize * 0.10f
                 then
+                    let isUpper =
+                        (maxY - minY) < headSize * 0.45f
+                        && minY >= headPos.Y - headSize * 0.12f
+                        && maxY <= eyeCenter.Y + headSize * 0.38f
+                        && (sumZ / float32 moved) <= headPos.Z + headSize * 0.08f
+
                     for vIdx, delta in (Morph.vertices m) do
                         if vIdx >= 0 && vIdx < model.Vertices.Length && delta.LengthSquared() > 1e-7f then
-                            let y = model.Vertices[vIdx].Position.Y
+                            isFaceMorphVertex[vIdx] <- true
 
-                            if y >= eyeCenter.Y - headSize * 0.14f && y <= eyeCenter.Y + headSize * 0.35f then
-                                isUpperFaceMorphVertex[vIdx] <- true
+                            if isUpper then
+                                let y = model.Vertices[vIdx].Position.Y
 
-        let wrapUv (u: float32) =
-            if not (Single.IsFinite u) then
-                0.5f
-            else
-                let f = u - MathF.Floor u
-                if f < 0.f then f + 1.f else f
+                                if y >= eyeCenter.Y - headSize * 0.14f && y <= eyeCenter.Y + headSize * 0.35f then
+                                    isUpperFaceMorphVertex[vIdx] <- true
 
         let makeEntry index (defaults: RoleDefaults) =
             {
                 Index = index
                 Role = defaults.Role
+                Region = drawRegion defaults.Role defaults.SeeThrough
+                FringeCount = 0
                 SeeThrough = defaults.SeeThrough
                 Surface =
                     [|
@@ -806,6 +1035,8 @@ module MaterialProfile =
                     let mutable headRigW = 0.f
                     let mutable bodySprW = 0.f
                     let mutable upperMorphHits = 0
+                    let mutable faceMorphHits = 0
+                    let mutable forwardNormals = 0
                     let mutable sumR = 0.f
                     let mutable sumG = 0.f
                     let mutable sumB = 0.f
@@ -830,8 +1061,14 @@ module MaterialProfile =
                             maxP <- Vector3.Max(maxP, v.Position)
                             sumP <- sumP + v.Position
 
+                            if v.Normal.Z < -0.30f then
+                                forwardNormals <- forwardNormals + 1
+
                             if isUpperFaceMorphVertex[vIdx] then
                                 upperMorphHits <- upperMorphHits + 1
+
+                            if isFaceMorphVertex[vIdx] then
+                                faceMorphHits <- faceMorphHits + 1
 
                             for bSlot in 0 .. v.Bones.Length - 1 do
                                 let b = v.Bones[bSlot]
@@ -850,9 +1087,7 @@ module MaterialProfile =
                             let tr, tg, tb, ta =
                                 match texOpt with
                                 | Some tex when tex.Width > 0 && tex.Height > 0 ->
-                                    let tx = min (tex.Width - 1) (int (wrapUv v.UV.X * float32 tex.Width))
-                                    let ty = min (tex.Height - 1) (int (wrapUv v.UV.Y * float32 tex.Height))
-                                    let px = tex[tx, ty]
+                                    let px = sampleTexture tex v.UV
 
                                     float32 px.R / 255.f,
                                     float32 px.G / 255.f,
@@ -908,9 +1143,46 @@ module MaterialProfile =
 
                     let isTranslucentDecal = avgA < 0.90f
 
+                    // A face can extend over the entire forehead or wrap around the temples.
+                    // Require a rigid, forward-facing cheek region before accepting cool or neutral skin.
+                    let isPaleSkinTone = avgLuma > 0.58f && avgSat < 0.24f && avgR >= maxC * 0.90f
+
+                    // Allow a closed skull to extend farther back than a pale, rigid hair mesh.
+                    let rearLimit =
+                        if isWarmSkinTone || upperMorphHits * 6 >= n then
+                            0.55f
+                        else
+                            0.32f
+
+                    let hasFaceShape =
+                        headRigShare >= 0.60f
+                        && headSprShare < 0.10f
+                        && forwardNormals * 4 >= n
+                        && span.X >= headSize * 0.32f
+                        && span.Y >= headSize * 0.32f
+                        && minP.Y < eyeCenter.Y - headSize * 0.16f
+                        && maxP.Y > eyeCenter.Y - headSize * 0.12f
+                        && minP.Z < headPos.Z - headSize * 0.10f
+                        && maxP.Z < headPos.Z + headSize * rearLimit
+                        && center.Z <= headPos.Z + headSize * 0.06f
+
+                    // Dark expression layers share cheek geometry and deform with the eyelids.
+                    let isFaceSurface =
+                        hasFaceShape && (isWarmSkinTone || isPaleSkinTone || upperMorphHits * 3 >= n)
+
+                    // Forward-facing rigid facial morph layers (blush, eye decals, painted brow shadows)
+                    // may span into the forehead without being hair.
+                    let isFaceMorphOverlay =
+                        headRigShare >= 0.60f
+                        && headSprShare < 0.05f
+                        && forwardNormals * 5 >= n * 3
+                        && center.Z < headPos.Z - headSize * 0.10f
+                        && faceMorphHits * 5 >= n
+
                     let isEyeMesh =
                         eyeShare >= 0.22f
                         || (headRigShare >= 0.50f
+                            && not isTranslucentDecal
                             && not mat.EdgeEnabled
                             && span.Y < headSize * 0.26f
                             && span.X < headSize * 0.65f
@@ -920,59 +1192,52 @@ module MaterialProfile =
                             && upperMorphHits * 3 <= n)
 
                     let isHairMesh =
-                        not isEyeMesh
-                        && (headSprShare >= 0.18f
-                            || (headTotal >= 0.45f
-                                && (maxP.Y > eyeCenter.Y + headSize * 0.26f
-                                    || span.Z > headSize * 0.52f
-                                    || center.Z > headPos.Z + headSize * 0.08f)
-                                && not (
-                                    isWarmSkinTone
-                                    && span.Z <= headSize * 0.62f
-                                    && maxP.Y <= eyeCenter.Y + headSize * 0.36f
-                                )))
+                        headSprShare >= 0.18f
+                        || (headTotal >= 0.45f
+                            && not isFaceSurface
+                            && not isFaceMorphOverlay
+                            && not isMergedFaceBodySkin
+                            && (maxP.Y > eyeCenter.Y + headSize * 0.36f
+                                || center.Z > headPos.Z + headSize * 0.08f
+                                || (span.Z > headSize * 0.52f && maxP.Y > eyeCenter.Y + headSize * 0.20f)))
 
+                    // Accessory toggles and rest-hidden expression strips tucked behind the eyeballs also
+                    // move with upper-face morphs. Require front-of-eye placement above the eye midline.
                     let isBrowOrLash =
-                        not isEyeMesh
-                        && not isHairMesh
-                        && headRigShare >= 0.50f
-                        && span.Y < headSize * 0.32f
+                        headRigShare >= 0.50f
+                        && headSprShare < 0.08f
+                        && not isTranslucentDecal
+                        && span.X >= headSize * 0.20f
+                        && span.Y < headSize * 0.26f
                         && span.Z < headSize * 0.38f
-                        && minP.Y >= eyeCenter.Y - headSize * 0.13f
+                        && minP.Y >= eyeCenter.Y - headSize * 0.16f
+                        && maxP.Y > eyeCenter.Y
                         && maxP.Y <= eyeCenter.Y + headSize * 0.34f
-                        && center.Z <= headPos.Z
+                        && center.Z < headPos.Z - headSize * 0.24f
+                        && (Single.IsPositiveInfinity eyeFrontZ || minP.Z <= eyeFrontZ + headSize * 0.08f)
                         && not isWarmSkinTone
-                        && not (isTranslucentDecal && avgR > avgB * 1.35f && avgLuma > 0.35f)
-                        && (upperMorphHits * 12 >= n || avgLuma < 0.34f)
+                        && avgLuma < 0.58f
+                        && (avgSat > 0.12f || (avgLuma < 0.24f && span.Y < headSize * 0.12f))
+                        && upperMorphHits * 12 >= n
 
                     let isFaceRegion =
-                        not isEyeMesh
-                        && not isHairMesh
-                        && not isBrowOrLash
-                        && headRigShare >= 0.50f
-                        && center.Z <= headPos.Z + headSize * 0.12f
-                        && (isWarmSkinTone
-                            || span.Y >= headSize * 0.32f
-                            || center.Y < eyeCenter.Y - headSize * 0.06f)
+                        isFaceSurface
+                        || isFaceMorphOverlay
+                        || (headRigShare >= 0.50f
+                            && headSprShare < 0.10f
+                            && center.Z <= headPos.Z + headSize * 0.12f
+                            && (isWarmSkinTone
+                                || (span.Y < headSize * 0.28f && center.Y < eyeCenter.Y - headSize * 0.06f)))
 
                     let isMetalMesh =
-                        not isEyeMesh
-                        && not isHairMesh
-                        && not isBrowOrLash
-                        && not isFaceRegion
-                        && not isWarmSkinTone
+                        not isWarmSkinTone
                         && bodySprShare < 0.15f
                         && headSprShare < 0.15f
                         && ((mat.Shininess >= 38.f && mat.Specular.LengthSquared() >= 0.06f)
                             || (mat.SphereMode = 2 && avgSat < 0.24f && avgLuma < 0.42f))
 
                     let isBodySkin =
-                        not isEyeMesh
-                        && not isHairMesh
-                        && not isBrowOrLash
-                        && not isFaceRegion
-                        && not isMetalMesh
-                        && not isTranslucentDecal
+                        not isTranslucentDecal
                         && (isMergedFaceBodySkin
                             || (bodySprShare < 0.08f && headSprShare < 0.08f && isWarmSkinTone))
 
@@ -984,14 +1249,14 @@ module MaterialProfile =
                             && (avgSat > 0.12f || avgLuma < 0.72f)
 
                         let blend = if isTranslucentDecal then 0.82f else 0.58f
-                        let iris = if isIris then 0.26f else 0.f
+                        let iris = if isIris then 0.14f else 0.f
 
                         makeEntry
                             i
                             { roleDefaults Role.Eye with
-                                Roughness = 0.14f
+                                Roughness = 0.26f
                                 AuthoredBlend = blend
-                                Coat = 0.55f
+                                Coat = 0.24f
                                 SelfShadow = 0.05f
                                 IrisDepth = iris
                             }
@@ -1001,13 +1266,13 @@ module MaterialProfile =
                         makeEntry
                             i
                             { roleDefaults Role.Hair with
-                                Roughness = 0.38f
+                                Roughness = 0.44f
                                 AuthoredBlend = 0.14f
                                 Anisotropy = 0.65f
-                                Coat = 0.22f
+                                Coat = 0.12f
                                 SelfShadow = 0.72f
                                 OutlineTint = 0.62f
-                                HairSpec = 0.88f
+                                HairSpec = 0.68f
                                 HairShift = 0.13f
                                 Toon = hairToon
                             }
@@ -1051,7 +1316,8 @@ module MaterialProfile =
                             makeEntry
                                 i
                                 { roleDefaults Role.Face with
-                                    Roughness = 0.54f
+                                    Roughness = 0.64f
+                                    Reflectance = 0.022f
                                     Wrap = 0.22f
                                     AuthoredBlend = 0.14f
                                     NormalSmooth = 0.90f
@@ -1078,7 +1344,8 @@ module MaterialProfile =
                         makeEntry
                             i
                             { roleDefaults Role.Skin with
-                                Roughness = 0.54f
+                                Roughness = 0.62f
+                                Reflectance = 0.024f
                                 Wrap = 0.22f
                                 AuthoredBlend = 0.14f
                                 SelfShadow = 0.65f
@@ -1089,12 +1356,12 @@ module MaterialProfile =
                     else
                         let clothRough =
                             if mat.SphereMode > 0 || mat.Shininess >= 20.f then
-                                0.48f
+                                0.60f
                             else
-                                0.68f
+                                0.74f
 
                         let clothBlend = if isTranslucentDecal then 0.55f else 0.16f
-                        let clothCoat = if mat.SphereMode > 0 then 0.24f else 0.08f
+                        let clothCoat = if mat.SphereMode > 0 then 0.08f else 0.f
                         let clothShadow = if isTranslucentDecal then 0.25f else 0.78f
 
                         let clothToon =
@@ -1107,61 +1374,69 @@ module MaterialProfile =
                             i
                             { roleDefaults Role.Cloth with
                                 Roughness = clothRough
+                                Reflectance = 0.025f
                                 Wrap = 0.08f
                                 AuthoredBlend = clothBlend
                                 Coat = clothCoat
                                 SelfShadow = clothShadow
                                 OutlineTint = 0.62f
-                                Sheen = 0.34f
+                                Sheen = 0.20f
                                 Toon = clothToon
                             })
 
-        {
-            Lighting =
+        let lighting =
+            Array.concat
+                [
+                    [| -0.34f; 0.44f; -0.83f; 1.02f; 0.33f; 0.16f; 0.62f; 1.f |]
+                    shadowVolume model
+                    [| 0.38f; 0.12f; 0.f; 0.f |]
+                ]
+
+        lighting, [| 0.42f; 0.20f; 0.52f; 0.f |], materials
+
+    let private inferProfile (model: Model) (landmarks: PortraitRig.Landmarks option) =
+        match landmarks with
+        | Some rig when rig.HasTorso && model.Materials.Length >= 3 -> inferTopologicalStudio model rig
+        | Some _
+        | None ->
+            // Synthetic and non-humanoid fixtures use baseline studio lighting without per-part role overrides.
+            let lighting =
                 Array.concat
                     [
-                        [| -0.34f; 0.44f; -0.83f; 1.16f; 0.36f; 0.20f; 0.62f; 1.02f |]
+                        [| -0.35f; 0.45f; -0.82f; 1.2f; 0.34f; 0.14f; 0.6f; 1.f |]
                         shadowVolume model
-                        [| 0.72f; 0.12f; 0.f; 0.f |]
+                        [| 0.32f; 0.055f; 0.f; 0.f |]
                     ]
-            Post = [| 0.42f; 0.20f; 0.52f; 0.f |]
-            Materials = materials
-        }
 
-    let private inferProfile (model: Model) =
-        let headIdx =
-            model.Bones
-            |> Array.tryFindIndex (fun b -> b.Name = "頭")
-            |> Option.defaultValue -1
-
-        let hasTorso =
-            model.Bones
-            |> Array.exists (fun b -> b.Name = "上半身" || b.Name = "首" || b.Name = "下半身")
-
-        if headIdx >= 0 && hasTorso && model.Materials.Length >= 3 then
-            inferTopologicalStudio model headIdx
-        else
-            // Synthetic and non-humanoid fixtures use baseline studio lighting without per-part role overrides.
-            {
-                Lighting =
-                    Array.concat
-                        [
-                            [| -0.35f; 0.45f; -0.82f; 1.2f; 0.34f; 0.14f; 0.6f; 1.f |]
-                            shadowVolume model
-                            [| 0.32f; 0.055f; 0.f; 0.f |]
-                        ]
-                Post = [| 0.32f; 0.14f; 0.35f; 0.f |]
-                Materials = [||]
-            }
+            lighting, [| 0.32f; 0.14f; 0.35f; 0.f |], [||]
 
     let tryLoad model materialProfile =
-        match materialProfile with
-        | None -> Ok(inferProfile model)
-        | Some path ->
-            try
-                loadProfile model path
-            with :? ArgumentException as failure ->
-                Error failure.Message
+        let landmarks = PortraitRig.tryFind model
+
+        result {
+            let! lighting, post, materials =
+                match materialProfile with
+                | None -> Ok(inferProfile model landmarks)
+                | Some path ->
+                    try
+                        loadProfile model path
+                    with :? ArgumentException as failure ->
+                        Error failure.Message
+
+            let upload =
+                match landmarks with
+                | Some rig when rig.HasTorso -> splitFringe model rig materials
+                | Some _
+                | None -> model.Indices
+
+            return
+                {
+                    Lighting = lighting
+                    Post = post
+                    Materials = materials
+                    UploadIndices = upload
+                }
+        }
 
     let load model materialProfile =
         tryLoad model materialProfile

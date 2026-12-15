@@ -1,13 +1,25 @@
 #ifndef GALATEA_STUDIO_FORMAT_H
 #define GALATEA_STUDIO_FORMAT_H
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 /* Fixed little-endian binary16 studio reflection data. */
 #define STUDIO_MAGIC 0x31545347u
 #define STUDIO_LEVELS 7
 #define STUDIO_WIDTH 256
 #define STUDIO_HEIGHT 128
 #define STUDIO_BRDF_SIZE 128
+static inline uint16_t studio_half_bits(float value) {
+  uint32_t bits;
+  value = fminf(65504.f, fmaxf(0.f, value));
+  memcpy(&bits, &value, sizeof(bits));
+  int exponent = (int)((bits >> 23) & 255) - 127 + 15;
+  uint32_t mantissa = bits & 0x7FFFFFu;
+  if (exponent < -10) return 0;
+  if (exponent <= 0) return (uint16_t)((((mantissa | 0x800000u) >> (1 - exponent)) + 0x1000u) >> 13);
+  return (uint16_t)(((uint32_t)exponent << 10) + ((mantissa + 0x1000u) >> 13));
+}
 static size_t studio_data_size(void) {
   size_t size=8+STUDIO_BRDF_SIZE*STUDIO_BRDF_SIZE*8;
   for(int level=0;level<STUDIO_LEVELS;level++) size+=(STUDIO_WIDTH>>level)*(STUDIO_HEIGHT>>level)*8;

@@ -111,15 +111,24 @@ let private filtered label arguments environment timeout =
     }
 
 let avatarAbi () =
-    let name =
-        "galatea.unit.terminal.native bridge rejects malformed asset tables before adapter selection"
+    let cases =
+        [
+            "galatea.unit.terminal.native bridge rejects malformed asset tables before adapter selection"
+            "galatea.unit.terminal.native supersampling aligns fractional targets and refuses over-budget grids"
+            "galatea.unit.terminal.avatar frame and material descriptors match the native stencil ABI"
+            "galatea.unit.terminal.head axes preserve roll and remove scale and shear with a stable degenerate fallback"
+            "galatea.unit.terminal.fringe partition preserves PMX ranges and excludes hats headphones tails and alpha decals"
+            "galatea.unit.terminal.behind-face hidden brow cannot consume stencil or bleed over visible brow behind fringe"
+            "galatea.unit.terminal.character LUT and Kitty glow preserve exact background picking across all outputs"
+        ]
 
     let executed, skipped =
-        filtered "avatar-abi" [ "--run"; name ] [] (TimeSpan.FromSeconds 60.) |> wait
+        filtered "avatar-abi" ("--run" :: cases) [] (TimeSpan.FromSeconds 60.) |> wait
 
-    if executed <> 1 || skipped <> 0 then
+    if executed < cases.Length || skipped <> 0 then
         failwithf
-            "Expected the native asset-table ABI case to execute once, got %d executed and %d skipped."
+            "Expected at least %d native avatar ABI cases with no skips, got %d executed and %d skipped."
+            cases.Length
             executed
             skipped
 

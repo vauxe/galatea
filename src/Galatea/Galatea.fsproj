@@ -60,6 +60,7 @@
     <EmbeddedResource Include="Avatar/Assets/shaders/resolve.wgsl" LogicalName="avatar/shaders/resolve.wgsl" />
     <EmbeddedResource Include="Avatar/Assets/shaders/scene.wgsl" LogicalName="avatar/shaders/scene.wgsl" />
     <EmbeddedResource Include="Avatar/Assets/shaders/skinning.wgsl" LogicalName="avatar/shaders/skinning.wgsl" />
+    <EmbeddedResource Include="Avatar/Assets/shaders/spatial.wgsl" LogicalName="avatar/shaders/spatial.wgsl" />
     <EmbeddedResource Include="Avatar/Assets/shaders/stage-visuals.wgsl" LogicalName="avatar/shaders/stage-visuals.wgsl" />
     <EmbeddedResource Include="Avatar/Native/vendor/directx-headers/LICENSE" LogicalName="avatar/licenses/DirectX-Headers-LICENSE" />
     <EmbeddedResource Include="$(AvatarNativeDir)/studio.bin" LogicalName="avatar/shaders/studio.bin" Condition="Exists('$(AvatarNativeDir)/studio.bin')" />

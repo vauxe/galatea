@@ -45,6 +45,8 @@ let private fingerprint repo source settings =
     let files =
         [|
             yield! Directory.GetFiles(source, "*", SearchOption.AllDirectories)
+            Path.Combine(repo, "src/Galatea/Avatar/AvatarAssets.fs")
+            yield! Directory.GetFiles(Path.Combine(repo, "src/Galatea/Avatar/Assets/shaders"), "*.wgsl")
             Path.Combine(repo, "tools/Avatar/studio-assets.c")
             Path.Combine(repo, "tools/Avatar/studio-environment.h")
         |]

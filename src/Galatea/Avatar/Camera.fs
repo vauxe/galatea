@@ -4,10 +4,24 @@ open System
 open System.Numerics
 
 module Camera =
+    let private cotHalf degrees =
+        1.f / tan (degrees * (MathF.PI / 360.f))
+
+    let private fullProjection = cotHalf 34.f
+    let private upperProjection = cotHalf 27.f
+    let private closeProjection = cotHalf 24.f
+    let private originalPortraitProjection = 3.14f
+
+    let projectionY =
+        function
+        | Composition.Full -> fullProjection
+        | Composition.UpperBody -> upperProjection
+        | Composition.Close -> closeProjection
+
     /// A fixed rest-pose landmark prevents camera shake from blinking and speech.
     let faceAnchor (model: Model) =
-        match model.Bones |> Array.tryFind (fun bone -> bone.Name = "頭") with
-        | Some head -> head.Position
+        match PortraitRig.tryFind model with
+        | Some rig -> model.Bones[rig.Head].Position
         | None ->
             let mutable low = Vector3(Single.PositiveInfinity)
             let mutable high = Vector3(Single.NegativeInfinity)
@@ -30,13 +44,18 @@ module Camera =
         |]
 
     let private baseFraming face height (bounds: Vector3 array) (state: SceneState) width rows pixelAspect =
+        let projection = projectionY state.Composition
+        // Preserve the original portrait's projected height at the target plane.
+        let portraitDistance fraction =
+            height * fraction * (projection / originalPortraitProjection) / state.Zoom
+
         match state.Composition with
         | Composition.Full ->
             let target = (bounds[0] + bounds[bounds.Length - 1]) * 0.5f
             let cy, sy, cp, sp = cos state.Yaw, sin state.Yaw, cos state.Pitch, sin state.Pitch
             // Fit both axes with a 5% margin on each edge, including perspective depth.
-            let halfWidth = float32 width * pixelAspect * 0.45f / (float32 rows * 1.57f)
-            let halfHeight = 0.45f / 1.57f
+            let halfHeight = 0.9f / projection
+            let halfWidth = halfHeight * float32 width * pixelAspect / float32 rows
 
             let distance =
                 bounds
@@ -48,8 +67,8 @@ module Camera =
                 |> Array.max
 
             target, distance / state.Zoom
-        | Composition.UpperBody -> face, height * 0.50f / state.Zoom
-        | Composition.Close -> face, height * 0.40f / state.Zoom
+        | Composition.UpperBody -> face, portraitDistance 0.50f
+        | Composition.Close -> face, portraitDistance 0.40f
 
     let targetAndDistance face height bounds state width rows pixelAspect =
         let target, distance = baseFraming face height bounds state width rows pixelAspect
@@ -59,7 +78,10 @@ module Camera =
     /// Geometry at target depth follows the pointer by the requested cell delta.
     let pan face height bounds columns rows deltaColumns deltaRows (state: SceneState) =
         let _, distance = targetAndDistance face height bounds state columns rows 0.5f
-        let unitsPerRow = distance / (float32 (max 1 rows) * 1.57f)
+
+        let unitsPerRow =
+            2.f * distance / (float32 (max 1 rows) * projectionY state.Composition)
+
         let cy, sy, cp, sp = cos state.Yaw, sin state.Yaw, cos state.Pitch, sin state.Pitch
         let right = Vector3(cy, 0.f, sy)
         let up = Vector3(sp * sy, cp, -sp * cy)

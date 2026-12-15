@@ -1,7 +1,7 @@
 struct Frame {
     focus: vec4<f32>, camera: vec4<f32>, projection: vec4<f32>, viewport: vec4<f32>,
     key: vec4<f32>, environment: vec4<f32>, shadowCenter: vec4<f32>, studio: vec4<f32>,
-    head: vec4<f32>, headForward: vec4<f32>, post: vec4<f32>,
+    head: vec4<f32>, headForward: vec4<f32>, head_up: vec4<f32>, post: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 struct Material {
@@ -28,8 +28,8 @@ struct Material {
 @group(2) @binding(5) var shadowDepth: texture_2d<f32>;
 
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) height: f32, @location(3) world: vec3<f32> }
-struct OutlineVertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
-struct Fragment { @location(0) color: vec4<f32>, @location(1) picking: vec4<u32> }
+struct OutlineVertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) edge: f32 }
+struct Fragment { @location(0) geometry: vec4<u32>, @location(1) picking: vec4<u32> }
 
 struct Derivatives {
     worldDx: vec3<f32>,
@@ -142,15 +142,70 @@ fn visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
     return mix(1.0, value / weightSum, shadowWeight);
 }
 
-@vertex fn scene_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> Vertex {
-    let v = position - frame.focus.xyz;
+fn camera_rotation(v: vec3<f32>) -> vec3<f32> {
     let x = frame.camera.x * v.x + frame.camera.y * v.z;
     let z = -frame.camera.y * v.x + frame.camera.x * v.z;
     let y = frame.camera.z * v.y - frame.camera.w * z;
-    let depth = frame.camera.w * v.y + frame.camera.z * z + frame.projection.x;
+    return vec3(x, y, frame.camera.w * v.y + frame.camera.z * z);
+}
+
+fn view_position(position: vec3<f32>) -> vec3<f32> {
+    return camera_rotation(position - frame.focus.xyz) + vec3(0.0, 0.0, frame.projection.x);
+}
+
+fn project(view: vec3<f32>) -> vec4<f32> {
     let far = frame.projection.z;
-    let clipZ = far / (far - 0.1) * depth - 0.1 * far / (far - 0.1);
-    return Vertex(vec4(x * frame.projection.y, y * 3.14, clipZ, depth), normal, uv, position.y, position);
+    let clipZ = far / (far - 0.1) * view.z - 0.1 * far / (far - 0.1);
+    return vec4(view.x * frame.projection.y, view.y * frame.studio.w, clipZ, view.z);
+}
+
+@vertex fn scene_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> Vertex {
+    return Vertex(project(view_position(position)), normal, uv, position.y, position);
+}
+
+// PMX faces -Z. The CPU orthonormalizes the two animated axes, including head roll.
+// A row vector times this basis goes to head space, a column vector goes back to world space.
+fn head_axes() -> mat3x3<f32> {
+    let forward = frame.headForward.xyz;
+    let up = frame.head_up.xyz;
+    return mat3x3(cross(forward, up), up, forward);
+}
+
+fn fringe_light(localLight: vec3<f32>) -> f32 {
+    return smoothstep(0.02, 0.28, localLight.y) * smoothstep(0.04, 0.48, localLight.z);
+}
+
+@vertex fn fringe_shadow_vertex(@location(0) position: vec3<f32>, @location(2) uv: vec2<f32>) -> ShadowVertex {
+    let axes = head_axes();
+    let light = normalize(frame.key.xyz) * axes;
+    let weight = fringe_light(light);
+    let radius = frame.head.w;
+    let local = ((position - frame.head.xyz) * axes) / radius;
+    // Approximate forehead curvature. Limit travel at grazing angles and pull back only when
+    // strictly ahead of the forehead so nearly-flush bangs never clip behind FaceReceiver depth.
+    let gap = clamp(local.z - 0.48 + 0.25 * dot(local.xy, local.xy), 0.035, 0.20);
+    let tangent = -light.xy * (gap / max(light.z, 0.25)) + vec2(0.0, -0.028);
+    let len = length(tangent);
+    let maxShift = 0.12;
+    let shift = tangent * (maxShift * (1.0 - exp(-9.0 * len)) / max(len, 1e-5));
+    let pullBack = min(max(0.0, local.z - 0.50) * 0.25, 0.035);
+    let offset = axes * vec3(shift, -pullBack) * (radius * weight);
+    return ShadowVertex(project(view_position(position + offset)), uv);
+}
+
+@fragment fn fringe_shadow_fragment(v: ShadowVertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    shadow_alpha(v, front);
+    if fringe_light(normalize(frame.key.xyz) * head_axes()) <= 0.0 { discard; }
+    return vec4(0.0);
+}
+
+@fragment fn face_fringe_shadow_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let alpha = effective_alpha(textureSample(albedo, filtering, v.uv).a);
+    if (!front && material.surface.x == 0.0) || alpha < 0.995 { discard; }
+    let weight = fringe_light(normalize(frame.key.xyz) * head_axes());
+    let strength = min(0.72, frame.post.z * frame.environment.z * 1.25) * weight;
+    // Dst * premultiplied tint + Dst * (1 - strength) preserves painted highlights and blush.
+    return vec4(vec3(0.78, 0.57, 0.67) * strength, strength);
 }
 
 // 4x MSAA Inverted-Hull Geometry Outline pass with position-welded normals and PMX per-vertex EdgeScale.
@@ -160,11 +215,9 @@ fn visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
     @location(2) uv: vec2<f32>,
     @location(3) outline: vec4<f32>
 ) -> OutlineVertex {
-    let v = position - frame.focus.xyz;
-    let x = frame.camera.x * v.x + frame.camera.y * v.z;
-    let z = -frame.camera.y * v.x + frame.camera.x * v.z;
-    let y = frame.camera.z * v.y - frame.camera.w * z;
-    let depth = frame.camera.w * v.y + frame.camera.z * z + frame.projection.x;
+    let view = view_position(position);
+    let rawEdge = material.surface.z * clamp(outline.w, 0.0, 4.0);
+    if rawEdge == 0.0 { return OutlineVertex(project(view), uv, 0.0); }
 
     let on = safe_unit(outline.xyz, safe_unit(normal, vec3(0.0, 0.0, -1.0)));
     let nx = frame.camera.x * on.x + frame.camera.y * on.z;
@@ -173,23 +226,25 @@ fn visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
 
     let role = clamp(u32(material.id.y + 0.5), 0u, 15u);
     let roleScale = select(select(1.0, 0.78, role == 2u), 0.48, role == 1u);
-    let rawEdge = material.surface.z * clamp(outline.w, 0.0, 4.0);
-    let resScale = clamp(frame.viewport.y / 600.0, 0.65, 6.0);
-    let safeDepth = max(depth, 0.1);
-    let distScale = clamp(frame.projection.w * 0.76 / max(safeDepth, 0.2), 0.48, 1.28);
-    let pxWidth = clamp(rawEdge * 1.32 * distScale * roleScale, 0.0, 2.25) * resScale;
+    let projY = frame.studio.w;
+    let safeDepth = max(view.z, 0.1);
+    // q is inverse projected model height. Peak around bust framing, taper through full body and distance.
+    let q = safeDepth / max(frame.projection.w * projY, 0.01);
+    let portrait = mix(0.68, 1.10, smoothstep(0.095, 0.17, q));
+    let full = mix(portrait, 0.72, smoothstep(0.17, 0.55, q));
+    let distScale = mix(full, 0.40, smoothstep(0.55, 1.25, q));
+    let ssScale = frame.viewport.z;
+    let resScale = clamp(frame.viewport.y / (600.0 * ssScale), 0.65, 3.0) * ssScale;
+    let pxWidth = min(rawEdge * 1.32 * distScale * roleScale, 2.25) * resScale;
 
     let n2 = vec2(nx, ny);
-    let nLen = length(n2);
-    let dir2 = select(vec2(0.0), n2 / max(nLen, 0.35), nLen > 1e-4 && pxWidth > 0.001);
-    let pushOffset = select(0.0, max(frame.projection.w, 1.0) * 0.0028, pxWidth > 0.001);
-    let pushedDepth = depth + pushOffset;
-    let far = frame.projection.z;
-    let clipZ = far / (far - 0.1) * pushedDepth - 0.1 * far / (far - 0.1);
-    let scaleRatio = select(1.0, pushedDepth / safeDepth, depth > 0.1);
-    let baseClip = vec2(x * frame.projection.y, y * 3.14) * scaleRatio;
-    let clipOffset = dir2 * pxWidth * vec2(2.0 / max(frame.viewport.x, 1.0), 2.0 / max(frame.viewport.y, 1.0)) * max(pushedDepth, 0.1);
-    return OutlineVertex(vec4(baseClip + clipOffset, clipZ, pushedDepth), uv);
+    let dir2 = n2 / max(length(n2), 0.35);
+    // Bias along the view ray to preserve screen position. Keep bangs close and recess facial folds.
+    let bias = select(select(0.010, 0.0008, role == 4u), 0.028, role == 1u);
+    let pushOffset = bias * min(safeDepth / projY, frame.projection.w * 0.35);
+    let pushed = project(vec3(view.xy * (1.0 + pushOffset / safeDepth), view.z + pushOffset));
+    let offset = dir2 * pxWidth * (2.0 / frame.viewport.xy) * pushed.w;
+    return OutlineVertex(vec4(pushed.xy + offset, pushed.zw), uv, rawEdge);
 }
 
 fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -200,7 +255,7 @@ fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
     let texel = textureSample(albedo, filtering, v.uv);
     let alpha = effective_alpha(texel.a);
     let edgeAlpha = clamp(material.surface.w, 0.0, 1.0);
-    if alpha < 0.995 || edgeAlpha <= 0.001 { discard; }
+    if v.edge <= 0.0 || alpha < 0.995 || edgeAlpha <= 0.001 { discard; }
 
     let unpremul = clamp(texel.rgb / max(texel.a, 0.00001) * material.morphMul.rgb + material.morphAdd.rgb, vec3(0.0), vec3(1.5));
     let surfBase = mix(unpremul, decode_srgb(material.paint.rgb), material.paint.w) * material.diffuse.rgb;
@@ -255,7 +310,7 @@ fn cotangent_frame(n: vec3<f32>, d: Derivatives) -> mat3x3<f32> {
 }
 
 // Kajiya-Kay dual-lobe shifted hair highlight ("angel halo") with sawtooth strand-lock teeth and crown-to-tip depth.
-fn kajiya_hair_specular(bitangent: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, base: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+fn kajiya_hair_specular(bitangent: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, base: vec3<f32>, uv: vec2<f32>, du: f32) -> vec3<f32> {
     let strength = material.sheenTint.w;
     if strength <= 0.0 { return vec3(0.0); }
     let sum = view + light;
@@ -265,10 +320,14 @@ fn kajiya_hair_specular(bitangent: vec3<f32>, normal: vec3<f32>, view: vec3<f32>
     let coherentTangent = select(bitangent, verticalProj * inverseSqrt(max(verticalLen2, 1e-8)), verticalLen2 > 0.02);
     let alignedUv = bitangent * select(-1.0, 1.0, dot(bitangent, coherentTangent) >= 0.0);
     let strandDir = normalize(mix(coherentTangent, alignedUv, 0.22));
-    // Crisp anime sawtooth + multi-harmonic strand-lock modulation breaks uniform plastic bands into individual locks.
+    // Fade unresolved harmonics at their Nyquist limits and smooth the sawtooth wrap within one pixel.
     let saw = fract(uv.x * 29.0) * 2.0 - 1.0;
-    let fineTooth = 0.042 * (saw * (1.0 - 0.35 * abs(saw))) + 0.024 * sin(uv.x * 137.0) + 0.015 * sin(uv.x * 389.0 + 1.1);
-    let strandMask = 0.72 + 0.28 * sin(uv.x * 193.0 + 0.6);
+    let wrapFade = smoothstep(0.0, max(du * 29.0, 1e-5), 1.0 - abs(saw));
+    let lockFade = 1.0 - smoothstep(0.15, 0.5, du * 31.0);
+    let fineFade = 1.0 - smoothstep(0.15, 0.5, du * 62.0);
+    let fineTooth = lockFade * (0.042 * saw * (1.0 - 0.35 * abs(saw)) * wrapFade + 0.024 * sin(uv.x * 137.0))
+                  + fineFade * 0.015 * sin(uv.x * 389.0 + 1.1);
+    let strandMask = 0.72 + lockFade * 0.28 * sin(uv.x * 193.0 + 0.6);
     let shift1 = material.band.w + fineTooth;
     let shift2 = material.band.w * 0.32 - 0.15 + fineTooth * 1.4;
     let t1 = normalize(strandDir + normal * shift1);
@@ -298,37 +357,34 @@ fn charlie_sheen(nh: f32, nv: f32, nl: f32, roughness: f32) -> f32 {
 
 // Real-time 3D analytic anime facial SDF evaluated in eye-centered head coordinates when no external sdfMap is bound.
 fn analytic_face_sdf(world: vec3<f32>, light: vec3<f32>) -> f32 {
-    let fwd = normalize(frame.headForward.xyz);
-    let upRef = select(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), abs(fwd.y) > 0.95);
-    let right = normalize(cross(fwd, upRef));
-    let up = cross(right, fwd);
-    let rel = (world - frame.head.xyz) / max(frame.head.w, 0.01);
-
-    let lHoriz = normalize(vec3(light.x, light.y * 0.30, light.z) + vec3(0.0, 0.0, 1e-5));
-    let cosFront = dot(fwd, lHoriz);
-    let sideDot = dot(right, lHoriz);
+    let axes = head_axes();
+    let rel = ((world - frame.head.xyz) * axes) / max(frame.head.w, 0.01);
+    let lHoriz = normalize((light * axes) * vec3(1.0, 0.30, 1.0));
+    let cosFront = lHoriz.z;
+    let sideDot = lHoriz.x;
     let sideSign = select(-1.0, 1.0, sideDot >= 0.0);
 
-    let mx = dot(right, rel) * sideSign;
-    let hy = dot(up, rel);
-    let hz = dot(fwd, rel);
+    let mx = rel.x * sideSign;
+    let hy = rel.y;
+    let hz = rel.z;
 
     // Smooth yaw-adaptive cheek terminator + Rembrandt under-eye lit cheek triangle on shadow side.
     var field = 0.56 + 0.40 * mx + 0.16 * hz + 0.06 * hy;
-    let cheekTriangle = 0.22 * exp(-pow((mx + 0.34) / 0.19, 2.0) - pow((hy + 0.18) / 0.15, 2.0));
-    field += cheekTriangle * smoothstep(0.85, 0.20, cosFront);
+    let cheek = vec2((mx + 0.34) / 0.19, (hy + 0.18) / 0.15);
+    let cheekTriangle = 0.22 * exp(-dot(cheek, cheek));
+    field += cheekTriangle * (1.0 - smoothstep(0.20, 0.85, cosFront));
 
     // Crisp miniature anime nose-wing shadow line only under strong side-lighting (prevents frontal nose smudges).
     let sideStrength = smoothstep(0.42, 0.78, abs(sideDot));
     let noseT = clamp((hy + 0.28) / 0.20, 0.0, 1.0);
     let noseWidth = 0.030 * (1.0 - 0.72 * noseT);
     let inNose = smoothstep(-noseWidth - 0.008, -noseWidth + 0.006, mx)
-               * smoothstep(-0.003, -0.012, mx)
-               * smoothstep(0.0, 0.15, noseT) * smoothstep(1.0, 0.85, noseT);
+               * (1.0 - smoothstep(-0.012, -0.003, mx))
+               * smoothstep(0.0, 0.15, noseT) * (1.0 - smoothstep(0.85, 1.0, noseT));
     field -= 0.20 * inNose * sideStrength;
 
     // Delicate lower-lip / chin-underside blush shadow.
-    let chinShadow = smoothstep(-0.56, -0.78, hy) * 0.14;
+    let chinShadow = (1.0 - smoothstep(-0.78, -0.56, hy)) * 0.14;
     field -= chinShadow;
 
     let faceShift = select(0.02, material.band.x, material.shade.w > 0.0);
@@ -345,6 +401,21 @@ fn studio_toon_shadow(shadow: vec3<f32>) -> vec3<f32> {
     return shadow * min(1.0, studioToonShadowLuma / max(luma, 0.001));
 }
 
+fn skin_head_mask(world: vec3<f32>, role: u32) -> f32 {
+    if role != 2u || frame.head.w <= 0.0 { return 0.0; }
+    let rel = (world - frame.head.xyz) / frame.head.w;
+    return (1.0 - smoothstep(1.02, 1.42, length(rel))) * smoothstep(-0.92, -0.58, dot(rel, frame.head_up.xyz));
+}
+
+fn smooth_head_normal(world: vec3<f32>, n: vec3<f32>, mask: f32) -> vec3<f32> {
+    let strength = max(material.id.z, 0.90 * mask);
+    if strength <= 0.0 || frame.head.w <= 0.0 { return n; }
+    let axes = head_axes();
+    let local = (world - frame.head.xyz) * axes;
+    let proxy = axes * (local * vec3(1.0, 0.78, 1.12) - vec3(0.0, 0.0, frame.head.w * 0.25));
+    return safe_unit(mix(n, safe_unit(proxy, n), strength), n);
+}
+
 fn studio_surface(
     rawNormal: vec3<f32>,
     shadingNormal: vec3<f32>,
@@ -358,6 +429,7 @@ fn studio_surface(
     visible: f32,
     world: vec3<f32>,
     uv: vec2<f32>,
+    du: f32,
     roughSample: f32,
     sdfSample: f32,
     coordGrad: f32,
@@ -366,22 +438,11 @@ fn studio_surface(
 ) -> vec3<f32> {
     let roleCode = clamp(u32(material.id.y + 0.5), 0u, 15u);
     let n = shadingNormal;
-    let headDist = length(world - frame.head.xyz) / max(frame.head.w, 0.01);
-    let headRelY = (world.y - frame.head.y) / max(frame.head.w, 0.01);
-    let skinHeadMask = select(
-        0.0,
-        smoothstep(1.42, 1.02, headDist) * smoothstep(-0.92, -0.58, headRelY),
-        roleCode == 2u && frame.head.w > 0.0
-    );
+    let skinHeadMask = skin_head_mask(world, roleCode);
     let faceWeight = select(skinHeadMask, 1.0, roleCode == 1u && frame.head.w > 0.0);
-    let smoothStrength = max(material.id.z, 0.90 * skinHeadMask);
-    var shapeNormal = n;
-    if smoothStrength > 0.0 && frame.head.w > 0.0 {
-        let proxy = normalize((world - frame.head.xyz) * vec3(1.0, 0.78, 1.12) - frame.headForward.xyz * (frame.head.w * 0.25));
-        shapeNormal = normalize(mix(n, proxy, smoothStrength));
-    }
+    let shapeNormal = smooth_head_normal(world, n, skinHeadMask);
 
-    // Suppress blocky orthographic shadow-map self-acne on Face, Eye, and head-region Skin; hair_drop_shadow + analytic SDF sculpt them cleanly.
+    // Suppress shadow-map self-acne on the surfaces shaded by the facial SDF and fringe.
     let rawVis = select(visible, mix(visible, mix(1.0, visible, 0.18), faceWeight), faceWeight > 0.0);
     let effectiveVis = select(rawVis, mix(1.0, visible, 0.18), roleCode == 3u && frame.head.w > 0.0);
 
@@ -421,7 +482,7 @@ fn studio_surface(
 
     // Subtle crown-to-tip ombré luminosity gradient on Hair adds volumetric depth across long twin-tails and bangs.
     if roleCode == 4u && frame.head.w > 0.0 {
-        let hairRelY = clamp((world.y - frame.head.y) / (frame.head.w * 2.4), -1.2, 0.8);
+        let hairRelY = clamp(dot(world - frame.head.xyz, frame.head_up.xyz) / (frame.head.w * 2.4), -1.2, 0.8);
         let hairDepthTint = mix(vec3(0.88, 0.91, 0.97), vec3(1.05, 1.03, 1.00), clamp(hairRelY * 0.5 + 0.65, 0.0, 1.0));
         diffuse *= hairDepthTint;
     }
@@ -442,9 +503,8 @@ fn studio_surface(
     var toonOwned = false;
     let hasSdf = (u32(material.ambient.w) & 2u) != 0u;
     if hasSdf {
-        let fwd = normalize(vec3(frame.headForward.x, 0.0, frame.headForward.z) + vec3(0.0, 0.0, 1e-5));
-        let lHoriz = normalize(vec3(light.x, 0.0, light.z) + vec3(0.0, 0.0, 1e-5));
-        let cosFront = dot(fwd, lHoriz);
+        let horizontal = (light * head_axes()).xz;
+        let cosFront = horizontal.y / max(length(horizontal), 1e-5);
         let threshold = 1.0 - (cosFront * 0.5 + 0.5);
         let coord = sdfSample - threshold + material.band.x;
         let soft = max(material.band.y * 0.25, 0.02);
@@ -503,11 +563,7 @@ fn studio_surface(
 
         var eyeV = 0.5;
         if frame.head.w > 0.0 {
-            let fwd = normalize(frame.headForward.xyz);
-            let upRef = select(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), abs(fwd.y) > 0.95);
-            let right = normalize(cross(fwd, upRef));
-            let up = cross(right, fwd);
-            let hy = dot(up, (world - frame.head.xyz) / frame.head.w);
+            let hy = dot(frame.head_up.xyz, world - frame.head.xyz) / frame.head.w;
             eyeV = clamp((hy + 0.16) / 0.32, 0.0, 1.0);
         }
         let upperLid = smoothstep(0.54, 0.94, eyeV);
@@ -517,16 +573,16 @@ fn studio_surface(
         } else {
             diffuseResponse = mix(diffuseResponse, vec3(0.92), 0.48) * lidTint;
             let baseLuma = dot(base, vec3(0.2126, 0.7152, 0.0722));
-            let headroom = clamp(1.0 - baseLuma * 0.95, 0.06, 1.0);
+            let headroom = (1.0 - smoothstep(0.25, 0.85, baseLuma)) * (1.0 - 0.65 * material.finish.y);
             let lowerJewel = pow(1.0 - eyeV, 2.2) * (1.0 - upperLid);
-            let irisBoost = max(material.finish.w, 0.20);
+            let irisBoost = material.finish.w;
             let causticDir = max(0.0, dot(normalize(vec3(-light.x, -light.y * 1.25, light.z)), rawNormal));
-            eyeBonus += base * (lowerJewel * 0.42 + pow(causticDir, 2.8) * irisBoost * 1.4) * headroom * frame.key.w;
+            eyeBonus += base * (lowerJewel + pow(causticDir, 2.8)) * irisBoost * headroom * frame.key.w;
             // Crisp dual cornea catchlights anchored to upper-left & secondary lower-right optical axes.
             let catchDir1 = normalize(view + normalize(light + vec3(-0.22, 0.32, -0.45)));
             let catchDir2 = normalize(view + normalize(light + vec3(0.26, -0.18, -0.50)));
-            let glint1 = smoothstep(0.9966, 0.9990, dot(rawNormal, catchDir1)) * 0.82;
-            let glint2 = smoothstep(0.9982, 0.9994, dot(rawNormal, catchDir2)) * 0.38;
+            let glint1 = smoothstep(0.9966, 0.9990, dot(rawNormal, catchDir1)) * 0.46;
+            let glint2 = smoothstep(0.9982, 0.9994, dot(rawNormal, catchDir2)) * 0.18;
             eyeBonus += vec3(1.0, 0.99, 1.02) * (glint1 + glint2) * headroom * frame.key.w;
         }
     } else if material.finish.w > 0.0 {
@@ -547,19 +603,20 @@ fn studio_surface(
     // Ramp-owned diffuse falls to its shadow tint inside cast shadows instead of to black.
     let castResponse = select(diffuseResponse * effectiveVis, mix(min(shadowTint, diffuseResponse), diffuseResponse, effectiveVis), toonOwned);
     let directDiffuse = diffuse * castResponse * frame.key.w + subsurfaceGlow * mix(0.35, 1.0, effectiveVis) + eyeBonus;
-    let hairHalo = kajiya_hair_specular(b, n, view, light, base, uv) * frame.key.w * effectiveVis;
+    let hairHalo = kajiya_hair_specular(b, n, view, light, base, uv, du) * frame.key.w * effectiveVis;
 
     var sheenTerm = vec3(0.0);
     if material.sss.w > 0.0 {
         sheenTerm = material.sheenTint.rgb * charlie_sheen(nh, nv, max(nl, 0.001), roughness) * nl * material.sss.w * frame.key.w * effectiveVis;
     }
 
-    let specScale = select(mix(1.0, 0.35, faceWeight), 0.08, roleCode == 3u);
-    let reflScale = select(1.0, 0.10, roleCode == 3u);
+    let matte = roleCode == 2u || roleCode == 5u;
+    let specScale = select(mix(select(1.0, 0.72, matte), 0.24, faceWeight), 0.055, roleCode == 3u);
+    let reflScale = select(mix(1.0, 0.55, faceWeight), 0.08, roleCode == 3u);
     let direct = directDiffuse + (distribution * smith * fresnel * nl * 3.14159265 * specScale) * frame.key.w * effectiveVis + hairHalo + sheenTerm;
     let fill = diffuse_fill(diffuse, shapeNormal);
     let rim = base * (1.0 - material.pbr.y) * pow(1.0 - clamp(nv, 0.0, 1.0), 4.6)
-            * smoothstep(-0.2, 0.55, dot(n, -light)) * frame.environment.y * 0.55 * reflScale;
+            * smoothstep(-0.2, 0.55, dot(n, -light)) * frame.environment.y * (0.55 * 0.35) * reflScale;
     let reflected = studio_reflection(n, view, roughness, f0) * reflScale;
     var physical = direct + fill + rim + reflected;
 
@@ -606,9 +663,52 @@ struct ShadeOutput {
     alpha: f32,
 }
 
+struct TangentBasis { tbn: mat3x3<f32>, valid: bool, uv: vec2<f32> }
+
+fn oriented_normal(v: Vertex, front: bool) -> vec3<f32> {
+    return safe_unit(v.normal, vec3(0.0, 0.0, -1.0)) * select(-1.0, 1.0, front);
+}
+
+fn tangent_basis(v: Vertex, geomNormal: vec3<f32>, view: vec3<f32>, d: Derivatives) -> TangentBasis {
+    let tbn = cotangent_frame(geomNormal, d);
+    let detUv = d.uvDx.x * d.uvDy.y - d.uvDx.y * d.uvDy.x;
+    let tbnValid = abs(detUv) > max(1e-20, 1e-4 * length(d.uvDx) * length(d.uvDy));
+
+    var sampleUv = v.uv;
+    if material.finish.w > 0.0 && tbnValid {
+        let viewTS = vec3(dot(view, tbn[0]), dot(view, tbn[1]), max(dot(view, geomNormal), 0.25));
+        sampleUv -= viewTS.xy / viewTS.z * (material.finish.w * 0.035);
+    }
+    return TangentBasis(tbn, tbnValid, sampleUv);
+}
+
+// Depth masks and geometry need UV derivatives but no shadow projection or lighting.
+fn local_basis(v: Vertex, geomNormal: vec3<f32>) -> TangentBasis {
+    let forward = vec3(-frame.camera.y * frame.camera.z, frame.camera.w, frame.camera.x * frame.camera.z);
+    let eye = frame.focus.xyz - forward * frame.projection.x;
+    let view = safe_unit(eye - v.world, -forward);
+    let d = Derivatives(
+        dpdx(v.world), dpdy(v.world),
+        dpdx(v.uv), dpdy(v.uv),
+        vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0)
+    );
+    return tangent_basis(v, geomNormal, view, d);
+}
+
+fn shading_normal(geomNormal: vec3<f32>, basis: TangentBasis) -> vec3<f32> {
+    if (u32(material.ambient.w) & 1u) != 0u && material.finish.x > 0.0 {
+        let sample = textureSample(normalMap, filtering, basis.uv).xyz * 2.0 - vec3(1.0);
+        if basis.valid {
+            let perturbed = vec3(sample.xy * material.finish.x, max(sample.z, 0.05));
+            return safe_unit(basis.tbn * perturbed, geomNormal);
+        }
+    }
+    return geomNormal;
+}
+
 // Uniform-flow derivative and implicit-LOD texture fetch stage; contains no discard so scene_opaque preserves Hardware Early-Z.
 fn sample_fragment_inputs(v: Vertex, front: bool) -> SampledInputs {
-    let geomNormal = safe_unit(v.normal, vec3(0.0, 0.0, -1.0)) * select(-1.0, 1.0, front);
+    let geomNormal = oriented_normal(v, front);
     let light = normalize(frame.key.xyz);
     let forward = vec3(-frame.camera.y * frame.camera.z, frame.camera.w, frame.camera.x * frame.camera.z);
     let eye = frame.focus.xyz - forward * frame.projection.x;
@@ -623,16 +723,8 @@ fn sample_fragment_inputs(v: Vertex, front: bool) -> SampledInputs {
         dpdx(receiver), dpdy(receiver)
     );
     let coordGrad = fwidth(dot(geomNormal, light));
-    let tbn = cotangent_frame(geomNormal, d);
-    let detUv = d.uvDx.x * d.uvDy.y - d.uvDx.y * d.uvDy.x;
-    let tbnValid = abs(detUv) > max(1e-20, 1e-4 * length(d.uvDx) * length(d.uvDy));
-
-    var sampleUv = v.uv;
-    if material.finish.w > 0.0 && tbnValid {
-        let viewTS = vec3(dot(view, tbn[0]), dot(view, tbn[1]), max(dot(view, geomNormal), 0.25));
-        sampleUv -= viewTS.xy / viewTS.z * (material.finish.w * 0.035);
-    }
-
+    let basis = tangent_basis(v, geomNormal, view, d);
+    let sampleUv = basis.uv;
     let texel = textureSample(albedo, filtering, sampleUv);
     var sphereSample = vec3(0.0);
     if material.maps.y != 0.0 {
@@ -646,37 +738,16 @@ fn sample_fragment_inputs(v: Vertex, front: bool) -> SampledInputs {
         roughSample = textureSample(roughnessMap, filtering, sampleUv).r;
     }
     let mapMask = u32(material.ambient.w);
-    var normal = geomNormal;
-    if (mapMask & 1u) != 0u && material.finish.x > 0.0 {
-        let normalSample = textureSample(normalMap, filtering, sampleUv).xyz * 2.0 - vec3(1.0);
-        if tbnValid {
-            let perturbed = vec3(normalSample.xy * material.finish.x, max(normalSample.z, 0.05));
-            normal = safe_unit(tbn * perturbed, geomNormal);
-        }
-    }
+    let normal = shading_normal(geomNormal, basis);
     var sdfSample = 0.5;
     if (mapMask & 2u) != 0u {
-        let fwdH = normalize(vec3(frame.headForward.x, 0.0, frame.headForward.z) + vec3(0.0, 0.0, 1e-5));
-        let rightH = vec3(-fwdH.z, 0.0, fwdH.x);
-        let lightSide = dot(rightH, light);
+        let lightSide = (light * head_axes()).x;
         let sdfUv = vec2(select(sampleUv.x, 1.0 - sampleUv.x, lightSide < 0.0), sampleUv.y);
         sdfSample = textureSample(sdfMap, filtering, sdfUv).r;
     }
 
     let evalRole = clamp(u32(material.id.y + 0.5), 0u, 15u);
-    let headDist = length(v.world - frame.head.xyz) / max(frame.head.w, 0.01);
-    let headRelY = (v.world.y - frame.head.y) / max(frame.head.w, 0.01);
-    let skinHeadMask = select(
-        0.0,
-        smoothstep(1.42, 1.02, headDist) * smoothstep(-0.92, -0.58, headRelY),
-        evalRole == 2u && frame.head.w > 0.0
-    );
-    let evalSmooth = max(material.id.z, 0.90 * skinHeadMask);
-    var evalShapeNormal = normal;
-    if evalSmooth > 0.0 && frame.head.w > 0.0 {
-        let proxy = safe_unit((v.world - frame.head.xyz) * vec3(1.0, 0.78, 1.12) - frame.headForward.xyz * (frame.head.w * 0.25), normal);
-        evalShapeNormal = safe_unit(mix(normal, proxy, evalSmooth), normal);
-    }
+    let evalShapeNormal = smooth_head_normal(v.world, normal, skin_head_mask(v.world, evalRole));
 
     let ndl = dot(evalShapeNormal, light);
     // MMD Toon lookup: v = 0.5 - 0.5 * N.L; the bottom row is the authored shadow color.
@@ -688,7 +759,7 @@ fn sample_fragment_inputs(v: Vertex, front: bool) -> SampledInputs {
     }
     let alpha = effective_alpha(texel.a);
     return SampledInputs(
-        geomNormal, normal, view, light, d, tbn, tbnValid, sampleUv,
+        geomNormal, normal, view, light, d, basis.tbn, basis.valid, sampleUv,
         texel, sphereSample, toonSample, toonShadow, roughSample, sdfSample, coordGrad, ndl, evalRole, alpha
     );
 }
@@ -730,9 +801,11 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
 
     let visible = visibility(v.world, s.geomNormal, s.d);
     if material.finish.z != 0.0 {
+        // Reuse fwidth(uv.x) from the uniform derivative stage, before alpha discard.
+        let du = abs(s.d.uvDx.x) + abs(s.d.uvDy.x);
         rgb = studio_surface(
             s.geomNormal, s.normal, s.tbn, s.tbnValid, s.view, s.light,
-            studioBase, rgb, sphereAdd, visible, v.world, s.sampleUv,
+            studioBase, rgb, sphereAdd, visible, v.world, s.sampleUv, du,
             s.roughSample, s.sdfSample, s.coordGrad, variance, s.toonShadow
         );
     } else {
@@ -741,7 +814,7 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
         let celShade = mix(vec3(0.72, 0.68, 0.78), vec3(1.01, 0.99, 0.98), litFactor);
         let lightScale = clamp(0.64 + 0.33 * frame.key.w, 0.0, 2.5);
         let rim = pow(1.0 - clamp(dot(s.normal, s.view), 0.0, 1.0), 4.4)
-                * smoothstep(-0.2, 0.5, dot(s.normal, -s.light)) * frame.environment.y * 0.45;
+                * smoothstep(-0.2, 0.5, dot(s.normal, -s.light)) * frame.environment.y * (0.45 * 0.35);
         let softReflect = studio_reflection(s.normal, s.view, 0.48, vec3(0.03)) * 0.12;
         rgb = rgb * (celShade * lightScale + warmTerminator) + base * rim + softReflect;
     }
@@ -755,6 +828,17 @@ fn pick_value(v: Vertex) -> vec4<u32> {
     let tint = u32(clamp(material.surface.y, 0.0, 1.0) * 15.0 + 0.5);
     let matWord = (u32(material.id.x) + 1u) | (role << 8u) | (tint << 12u);
     return vec4(matWord, bitcast<u32>(v.height) & 65535u, bitcast<u32>(v.height) >> 16u, packedEdge);
+}
+
+@fragment fn mask_opaque_fragment() -> @location(0) vec4<f32> {
+    return vec4(0.0);
+}
+
+@fragment fn mask_cutout_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let basis = local_basis(v, oriented_normal(v, front));
+    let alpha = effective_alpha(textureSample(albedo, filtering, basis.uv).a);
+    if (!front && material.surface.x == 0.0) || alpha < 0.995 { discard; }
+    return vec4(0.0);
 }
 
 @fragment fn scene_opaque_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -777,34 +861,59 @@ fn pick_value(v: Vertex) -> vec4<u32> {
     return vec4(out.rgb * out.alpha, out.alpha);
 }
 
+@fragment fn brow_alpha_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let s = sample_fragment_inputs(v, front);
+    if (!front && material.surface.x == 0.0) || s.alpha <= 0.05 || s.alpha >= 0.995 { discard; }
+    let out = shade_fragment_inputs(v, s);
+    return vec4(out.rgb * out.alpha, out.alpha);
+}
+
 @fragment fn brow_bleed_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let s = sample_fragment_inputs(v, front);
     let seeThrough = clamp(material.maps.x, 0.0, 1.0);
-    if !front || seeThrough <= 0.0 || s.alpha <= 0.05 { discard; }
-    var viewGate = 1.0;
-    if frame.head.w > 0.0 {
-        let viewCos = dot(normalize(frame.headForward.xyz), s.view);
-        viewGate = smoothstep(0.42, 0.76, viewCos);
-    }
+    if !front || seeThrough <= 0.0 || s.alpha <= 0.05 || frame.head.w <= 0.0 { discard; }
+    let viewGate = smoothstep(0.48, 0.92, dot(frame.headForward.xyz, s.view));
     let normalGate = smoothstep(0.10, 0.42, dot(s.geomNormal, s.view));
     let bleedAlpha = s.alpha * seeThrough * viewGate * normalGate;
     if bleedAlpha <= 0.004 { discard; }
     let out = shade_fragment_inputs(v, s);
-    return vec4(out.rgb * bleedAlpha, bleedAlpha);
+    return vec4(out.rgb, bleedAlpha);
 }
 
-@fragment fn picking_opaque_fragment(v: Vertex) -> Fragment {
-    let texel = textureSample(albedo, filtering, v.uv);
+fn pack_normal(normal: vec3<f32>) -> u32 {
+    // Projection uses positive distance. In view space +Z points back towards the camera.
+    let n = normalize(camera_rotation(normal) * vec3(1.0, 1.0, -1.0));
+    var oct = n.xy / dot(abs(n), vec3(1.0));
+    if n.z < 0.0 {
+        oct = (vec2(1.0) - abs(oct.yx)) * select(vec2(-1.0), vec2(1.0), oct >= vec2(0.0));
+    }
+    let bytes = vec2<u32>(round((oct * 0.5 + vec2(0.5)) * 255.0));
+    return bytes.x | (bytes.y << 8u);
+}
+
+fn pick_fragment(v: Vertex, front: bool, texel: vec4<f32>) -> Fragment {
+    let pick = pick_value(v);
+    let role = (pick.x >> 8u) & 15u;
+    let aux = select(0u, 1u, role == 3u || effective_alpha(texel.a) < 0.5)
+            | select(0u, 2u, role == 1u) | select(0u, 4u, role == 4u);
+    let geomNormal = oriented_normal(v, front);
+    let normal = shading_normal(geomNormal, local_basis(v, geomNormal));
     let unpremul = clamp(texel.rgb / max(texel.a, 0.00001) * material.morphMul.rgb + material.morphAdd.rgb, vec3(0.0), vec3(1.0));
-    let base = mix(unpremul, decode_srgb(material.paint.rgb), material.paint.w) * material.diffuse.rgb;
-    return Fragment(vec4(v.position.w, base.r, base.g, base.b), pick_value(v));
+    let base = clamp(mix(unpremul, decode_srgb(material.paint.rgb), material.paint.w) * material.diffuse.rgb, vec3(0.0), vec3(1.0));
+    let srgb = select(base * 12.92, 1.055 * pow(base, vec3(1.0 / 2.4)) - vec3(0.055), base > vec3(0.0031308));
+    let rgb = vec3<u32>(round(srgb * 255.0));
+    let invW = pack2x16float(vec2(v.position.w, 0.0)) & 0xffffu;
+    return Fragment(vec4(invW, pack_normal(normal), rgb.r | (rgb.g << 8u), rgb.b | (aux << 8u)), pick);
+}
+
+@fragment fn picking_opaque_fragment(v: Vertex, @builtin(front_facing) front: bool) -> Fragment {
+    return pick_fragment(v, front, textureSample(albedo, filtering, v.uv));
 }
 
 @fragment fn picking_fragment(v: Vertex, @builtin(front_facing) front: bool) -> Fragment {
+    // Preserve the independent hit test at the original UV, including for parallax materials.
     let texel = textureSample(albedo, filtering, v.uv);
-    let alpha = effective_alpha(texel.a);
-    if (!front && material.surface.x == 0.0) || alpha <= 0.15 { discard; }
-    let unpremul = clamp(texel.rgb / max(texel.a, 0.00001) * material.morphMul.rgb + material.morphAdd.rgb, vec3(0.0), vec3(1.0));
-    let base = mix(unpremul, decode_srgb(material.paint.rgb), material.paint.w) * material.diffuse.rgb;
-    return Fragment(vec4(v.position.w, base.r, base.g, base.b), pick_value(v));
+    let result = pick_fragment(v, front, texel);
+    if (!front && material.surface.x == 0.0) || effective_alpha(texel.a) <= 0.15 { discard; }
+    return result;
 }

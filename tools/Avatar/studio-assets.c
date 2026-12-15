@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "studio-environment.h"
-#include "../../src/Galatea/Avatar/Native/studio-format.h"
 static int write_words(FILE *file,const uint16_t *data,size_t count) {
   for(size_t i=0;i<count;i++) {
     unsigned char bytes[2]={(unsigned char)data[i],(unsigned char)(data[i]>>8)};

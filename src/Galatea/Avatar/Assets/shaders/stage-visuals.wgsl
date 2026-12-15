@@ -1,8 +1,24 @@
+struct Frame {
+    focus: vec4<f32>, camera: vec4<f32>, projection: vec4<f32>, viewport: vec4<f32>,
+    key: vec4<f32>, environment: vec4<f32>, shadowCenter: vec4<f32>, studio: vec4<f32>,
+    head: vec4<f32>, headForward: vec4<f32>, head_up: vec4<f32>, post: vec4<f32>,
+}
+
+const FLAG_SOFTWARE = 1u;
+const FLAG_OUTER_GLOW = 1u << 4u;
+const FLAG_DOF = 1u << 5u;
+const OUTPUT_KITTY = 3u;
+const OUTPUT_SIXEL = 4u;
+
 struct Options {
     columns:u32, rows:u32, reset:u32, mode:u32,
     color_mode:u32, backdrop_rgb:u32, foreground_rgb:u32, flags:u32,
 }
 @group(0) @binding(3) var<uniform> options:Options;
+
+fn output_kind() -> u32 {
+    return (options.flags >> 1u) & 7u;
+}
 
 fn source_rgb(word:u32)->vec3<f32> {
     return vec3<f32>(vec3(word&255u,(word>>8u)&255u,(word>>16u)&255u))/255.0;
@@ -159,4 +175,25 @@ fn mono_ramp(lightness:f32)->vec3<f32> {
     let low=min(paper.x,ink.x);
     let high=max(paper.x,ink.x);
     return gamut_linear(vec3(low+(high-low)*(0.06+0.88*clamp(lightness,0.0,1.0)),ink.yz*0.35));
+}
+
+// RGBA16Uint geometry from the independent single-sample pass. Neighbor taps can
+// decode just reciprocal depth without evaluating the normal or sRGB transfer.
+fn geometry_inv_w(g: vec4<u32>) -> f32 {
+    return unpack2x16float(g.r).x;
+}
+
+fn geometry_normal(g: vec4<u32>) -> vec3<f32> {
+    let oct = vec2<f32>(vec2(g.g & 255u, g.g >> 8u)) * (2.0 / 255.0) - vec2(1.0);
+    let z = 1.0 - abs(oct.x) - abs(oct.y);
+    let fold = select(vec2(-1.0), vec2(1.0), oct >= vec2(0.0)) * min(z, 0.0);
+    return normalize(vec3(oct + fold, z));
+}
+
+fn geometry_base(g: vec4<u32>) -> vec3<f32> {
+    return srgb_to_linear(source_rgb(g.b | (g.a << 16u)));
+}
+
+fn geometry_aux(g: vec4<u32>) -> u32 {
+    return g.a >> 8u;
 }

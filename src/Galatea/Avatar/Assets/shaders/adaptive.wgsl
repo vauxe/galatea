@@ -581,7 +581,7 @@ fn fit_pixel(group:vec2<u32>,cell:u32,lane:u32) {
     if keep!=0u { return; }
 
     // A second solve penalizes differences from the displayed reconstruction, within the current-frame bound.
-    let passes=select(1u,2u,historyAllowed!=0u && (options.flags&1u)==0u);
+    let passes=select(1u,2u,historyAllowed!=0u && (options.flags&FLAG_SOFTWARE)==0u);
     for(var iteration=0u;iteration<passes;iteration++) {
         if iteration==1u {
             let fg=unpack_lab(historyForeground);

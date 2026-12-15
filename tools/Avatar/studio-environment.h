@@ -4,7 +4,7 @@
 #define GALATEA_STUDIO_ENVIRONMENT_H
 #include <math.h>
 #include <stdint.h>
-#include <string.h>
+#include "../../src/Galatea/Avatar/Native/studio-format.h"
 #define STUDIO_SAMPLES 256
 #define STUDIO_PI 3.14159265358979323846f
 typedef struct { float x,y,z; } StudioVector;
@@ -29,13 +29,6 @@ static StudioVector studio_half(int sample,float roughness) {
   float z=sqrtf((1.f-u)/fmaxf(1e-8f,1.f+(alpha*alpha-1.f)*u));
   float radius=sqrtf(fmaxf(0.f,1.f-z*z)), phi=2.f*STUDIO_PI*(float)sample/STUDIO_SAMPLES;
   return studio_v(radius*cosf(phi),radius*sinf(phi),z);
-}
-static uint16_t studio_half_bits(float value) {
-  uint32_t bits;value=fminf(65504.f,fmaxf(0.f,value));memcpy(&bits,&value,4);
-  int exponent=(int)((bits>>23)&255)-127+15;uint32_t mantissa=bits&0x7FFFFFu;
-  if(exponent < -10) return 0;
-  if(exponent<=0) return (uint16_t)((((mantissa|0x800000u)>>(1-exponent))+0x1000u)>>13);
-  return (uint16_t)(((uint32_t)exponent<<10)+((mantissa+0x1000u)>>13));
 }
 static float studio_panel(StudioVector direction,StudioVector center,float width,float height) {
   center=studio_normalize(center);

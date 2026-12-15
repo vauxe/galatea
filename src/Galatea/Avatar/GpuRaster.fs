@@ -33,6 +33,39 @@ module GpuRaster =
     [<Literal>]
     let private viewportUnavailable = -1
 
+    let internal headAxes (matrix: Matrix4x4) =
+        let unitOr fallback (v: Vector3) =
+            let len2 = v.LengthSquared()
+
+            if len2 > 1e-8f && Single.IsFinite len2 then
+                v / sqrt len2
+            else
+                fallback
+
+        let forward =
+            Vector3.TransformNormal(-Vector3.UnitZ, matrix) |> unitOr -Vector3.UnitZ
+
+        let orthogonal axis =
+            axis - forward * Vector3.Dot(axis, forward)
+
+        let up = Vector3.TransformNormal(Vector3.UnitY, matrix) |> orthogonal
+        // A collapsed up axis can coincide with forward even when forward is vertical.
+        let fallback =
+            if abs forward.Y < 0.999f then
+                Vector3.UnitY
+            else
+                Vector3.UnitZ
+
+        struct (forward, unitOr (orthogonal fallback |> Vector3.Normalize) up)
+
+    let internal headRadius (modelHeight: float32) (headY: float32) (rig: PortraitRig.Landmarks) =
+        let baseRadius = max 0.01f (modelHeight * 0.095f)
+        // Cap height-derived head radius by eye-to-head anatomy so tall wings/accessories do not inflate it.
+        if rig.LeftEye >= 0 && rig.RightEye >= 0 && rig.EyeCenter.Y > headY + 0.05f then
+            min baseRadius ((rig.EyeCenter.Y - headY) * 3.3f)
+        else
+            baseRadius
+
     let internal multiplyMorphRgb (weight: float32) (diffuse: Vector4) (texture: Vector4) =
         let rgb (value: Vector4) = Vector3(value.X, value.Y, value.Z)
 
@@ -97,6 +130,8 @@ module GpuRaster =
             Shade: Float8
             AnimeLow: Float8
             AnimeHigh: Float8
+            Region: int
+            FringeCount: int
         }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
@@ -114,6 +149,8 @@ module GpuRaster =
         val mutable HeadPosition: Vector3
         val mutable HeadRadius: float32
         val mutable HeadForward: Vector3
+        val mutable ProjectionY: float32
+        val mutable HeadUp: Vector3
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
     type private AvatarAsset =
@@ -128,7 +165,7 @@ module GpuRaster =
         let Library = "galatea-avatar-gpu"
 
         [<DllImport(Library)>]
-        extern nativeint avatar_gpu_create_from_assets_v2(
+        extern nativeint avatar_gpu_create_from_assets_v4(
             [<In>] AvatarAsset[] assets,
             int assetCount,
             int textures,
@@ -148,7 +185,13 @@ module GpuRaster =
         extern float32 avatar_gpu_anisotropy(Handle renderer)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_visuals(Handle renderer, int mode, uint32 colorMode, uint32 backdrop, uint32 foreground)
+        extern int avatar_gpu_visuals(
+            Handle renderer,
+            int outputKind,
+            uint32 colorMode,
+            uint32 backdrop,
+            uint32 foreground
+        )
 
         [<DllImport(Library)>]
         extern int avatar_gpu_is_software(Handle renderer)
@@ -252,6 +295,8 @@ module GpuRaster =
         [<DllImport(Library)>]
         extern void avatar_gpu_cancel_cells(Handle renderer)
 
+    let internal nativeEntryPoint = nameof Native.avatar_gpu_create_from_assets_v4
+
     /// Graphics pixels cover each cell at its reported pixel size, scaled down uniformly to fit
     /// 8,388,608 pixels and 8192 pixels per side.
     let private graphicsOutputSizeFor maximumPixels columns rows (cellPixelWidth: int) (cellPixelHeight: int) =
@@ -311,7 +356,7 @@ module GpuRaster =
 
             let pointer =
                 try
-                    Native.avatar_gpu_create_from_assets_v2 (
+                    Native.avatar_gpu_create_from_assets_v4 (
                         table,
                         table.Length,
                         textureCount,
@@ -393,11 +438,6 @@ module GpuRaster =
             seen.CopyTo arr
             arr
 
-        let headBone =
-            model.Bones
-            |> Array.tryFindIndex (fun b -> b.Name = "頭")
-            |> Option.defaultValue -1
-
         let materialMorphs = model.Morphs |> Array.map Morph.materials
 
         let hasMaterialMorphs =
@@ -415,23 +455,21 @@ module GpuRaster =
         let morphTexAddA = Array.zeroCreate<float32> baseAlpha.Length
 
         let mutable materialMorphDirty = false
-        let face = Camera.faceAnchor model
+
+        let headBone, face, headLandmark, headRadiusBase =
+            match PortraitRig.tryFind model with
+            | Some rig ->
+                let anchor = model.Bones[rig.Head].Position
+                let radius = headRadius modelHeight anchor.Y rig
+                rig.Head, anchor, Vector3(rig.EyeCenter.X, rig.EyeCenter.Y, anchor.Z), radius
+            | None ->
+                let anchor = Camera.faceAnchor model
+                -1, anchor, anchor, 0.f
 
         let fullBounds =
             match bounds with
             | Some b when b.Length = 8 -> b
             | _ -> Camera.fullBounds model
-
-        let headLandmark =
-            let leftEye = model.Bones |> Array.tryFind (fun b -> b.Name = "左目")
-            let rightEye = model.Bones |> Array.tryFind (fun b -> b.Name = "右目")
-            let bothEyes = model.Bones |> Array.tryFind (fun b -> b.Name = "両目")
-
-            match leftEye, rightEye, bothEyes with
-            | Some l, Some r, _ ->
-                Vector3((l.Position.X + r.Position.X) * 0.5f, (l.Position.Y + r.Position.Y) * 0.5f, face.Z)
-            | _, _, Some c -> Vector3(c.Position.X, c.Position.Y, face.Z)
-            | _ -> face + Vector3(0.f, model.Height * 0.052f, 0.f)
 
         let handle, description, isSoftware, anisotropy =
             // Automatic material profiling samples the model's textures before upload.
@@ -448,7 +486,12 @@ module GpuRaster =
             try
                 let isSoftware = Native.avatar_gpu_is_software handle <> 0
 
-                Native.avatar_gpu_mesh (handle, model.Vertices.Length, model.Indices, model.Indices.Length)
+                Native.avatar_gpu_mesh (
+                    handle,
+                    model.Vertices.Length,
+                    profile.UploadIndices,
+                    profile.UploadIndices.Length
+                )
                 |> check
 
                 for i in 0 .. model.Textures.Length - 1 do
@@ -481,7 +524,7 @@ module GpuRaster =
                         else
                             0.f
 
-                    let settings = profile.Materials |> Array.tryFind (fun m -> m.Index = i)
+                    let settings = Array.tryItem i profile.Materials
 
                     let block project offset =
                         match settings with
@@ -518,6 +561,12 @@ module GpuRaster =
                             Shade = block _.Toon 0
                             AnimeLow = block _.Anime 0
                             AnimeHigh = block _.Anime 8
+                            Region =
+                                settings
+                                |> Option.map _.Region
+                                |> Option.defaultValue MaterialProfile.DrawRegion.Ordinary
+                                |> MaterialProfile.regionCode
+                            FringeCount = settings |> Option.map _.FringeCount |> Option.defaultValue 0
                         }
 
                     Native.avatar_gpu_material (handle, i, &descriptor) |> check
@@ -819,16 +868,20 @@ module GpuRaster =
 
                     materialMorphDirty <- anyActive
 
-        let prepare (state: SceneState) (pose: Pose) width height pixelAspect =
-            let mode =
-                match state.Mode with
+        let prepare (state: SceneState) (pose: Pose) width height output =
+            let pixelAspect = 1.f
+
+            let outputKind =
+                match output with
+                | AvatarRenderMode.Cell CellDisplay.Chars -> 0
                 | AvatarRenderMode.Cell CellDisplay.Braille -> 1
                 | AvatarRenderMode.Cell CellDisplay.Pixel -> 2
-                | _ -> 0
+                | AvatarRenderMode.Graphics -> 3
+                | AvatarRenderMode.Sixel -> 4
 
             let colorMode = if state.Color = StageColor.Mono then 1u else 0u
 
-            Native.avatar_gpu_visuals (handle, mode, colorMode, state.BackdropColor, state.ForegroundColor)
+            Native.avatar_gpu_visuals (handle, outputKind, colorMode, state.BackdropColor, state.ForegroundColor)
             |> check
 
             let matrices, weights = pose.Matrices, pose.MorphWeights
@@ -860,21 +913,14 @@ module GpuRaster =
                 | Composition.UpperBody -> Math.Clamp(0.50f / Math.Clamp(state.Zoom, 0.5f, 1.5f), 0.28f, 0.85f)
                 | Composition.Close -> Math.Clamp(0.36f / Math.Clamp(state.Zoom, 0.5f, 1.5f), 0.22f, 0.75f)
 
-            let headPos, headRadius, headFwd =
+            let struct (headPos, headRadius, headFwd, headUp) =
                 if headBone >= 0 && headBone < matrices.Length then
                     let m = matrices[headBone]
                     let pos = Vector3.Transform(headLandmark, m)
-                    let fwd = Vector3.TransformNormal(-Vector3.UnitZ, m)
-
-                    let normFwd =
-                        if fwd.LengthSquared() > 1e-8f then
-                            Vector3.Normalize fwd
-                        else
-                            -Vector3.UnitZ
-
-                    pos, max 0.01f (modelHeight * 0.095f), normFwd
+                    let struct (forward, up) = headAxes m
+                    struct (pos, headRadiusBase, forward, up)
                 else
-                    headLandmark, 0.f, -Vector3.UnitZ
+                    struct (headLandmark, 0.f, -Vector3.UnitZ, Vector3.UnitY)
 
             AvatarFrameDescriptor(
                 Target = target,
@@ -888,7 +934,9 @@ module GpuRaster =
                 ShadowScale = shadowScale,
                 HeadPosition = headPos,
                 HeadRadius = headRadius,
-                HeadForward = headFwd
+                HeadForward = headFwd,
+                HeadUp = headUp,
+                ProjectionY = Camera.projectionY state.Composition
             )
 
         let requireViewport status =
@@ -945,7 +993,14 @@ module GpuRaster =
                 invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
 
             token.ThrowIfCancellationRequested()
-            let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+
+            let cellMode =
+                match state.Mode with
+                | AvatarRenderMode.Cell _ -> state.Mode
+                | AvatarRenderMode.Graphics
+                | AvatarRenderMode.Sixel -> AvatarRenderMode.Cell CellDisplay.Chars
+
+            let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) cellMode
 
             let submitted =
                 if capture then
@@ -1015,7 +1070,19 @@ module GpuRaster =
             let width, height =
                 graphicsOutputSizeFor (defaultArg maximumPixels 8_388_608) columns rows cellPixelWidth cellPixelHeight
 
-            let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+            let format =
+                match graphicsFormat, state.Mode with
+                | Some format, _ -> format
+                | None, AvatarRenderMode.Sixel -> GraphicsFormat.SixelDcs
+                | None, AvatarRenderMode.Graphics
+                | None, AvatarRenderMode.Cell _ -> GraphicsFormat.KittyPng
+
+            let output =
+                match format with
+                | GraphicsFormat.KittyPng -> AvatarRenderMode.Graphics
+                | GraphicsFormat.SixelDcs -> AvatarRenderMode.Sixel
+
+            let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) output
 
             let submitted =
                 Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, &parameters)
@@ -1024,7 +1091,7 @@ module GpuRaster =
                 RenderedViewport.Unavailable
             else
                 checkSubmission submitted
-                let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
+                let frame = new CellFrame(columns, rows, graphicsFormat = format)
 
                 try
                     let sampleLen = width * height * 2
@@ -1074,7 +1141,10 @@ module GpuRaster =
                 invalidArg "width" "Pixel viewports require multiples of 8 by 16, up to 8192 per dimension."
 
             token.ThrowIfCancellationRequested()
-            let mutable parameters = prepare state (pose ()) width height 1.f
+
+            let mutable parameters =
+                prepare state (pose ()) width height AvatarRenderMode.Graphics
+
             let mutable frame: PixelFrame option = None
 
             try
