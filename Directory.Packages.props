@@ -7,7 +7,7 @@
   <ItemGroup>
     <PackageVersion Include="Expecto" Version="11.1.1" />
     <PackageVersion Include="FsCheck" Version="3.6.0" />
-    <PackageVersion Include="FSharp.Core" Version="11.0.101" />
+    <PackageVersion Include="FSharp.Core" Version="11.0.102" />
     <PackageVersion Include="Wcwidth" Version="4.0.1" />
     <PackageVersion Include="RecursiveAI.OneImage" Version="1.11.3" />
     <PackageVersion Include="StbImageSharp" Version="2.30.16" />
