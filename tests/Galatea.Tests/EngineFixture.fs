@@ -7,8 +7,22 @@ open System.Text
 open System.Threading.Tasks
 open Expecto
 
-type TempDir() =
-    let root = Directory.CreateTempSubdirectory("galatea-engine-")
+type TempDir(?parent: string) =
+    let root =
+        let created =
+            match parent with
+            | None -> Directory.CreateTempSubdirectory("galatea-engine-")
+            | Some path ->
+                Directory.CreateDirectory(Path.Combine(path, Guid.NewGuid().ToString("N")), enum<UnixFileMode> 0o700)
+
+        Galatea.HostPaths.resolveRealPath created.FullName
+        |> Result.defaultWith (IOException >> raise)
+        |> DirectoryInfo
+
+    // Git metadata imported by the sandbox must live outside the host temp tree.
+    static member UnderArtifacts() =
+        new TempDir(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/test-results"))
+
     member _.Root = root.FullName
     member _.Path(path: string) = Path.Combine(root.FullName, path)
 

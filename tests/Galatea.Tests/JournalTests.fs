@@ -325,6 +325,22 @@ let private io =
                     Expect.equal reopened.LastSeq (int64 Journal.maxPendingWrites) "all accepted writes"
                 }
 
+            test "usage requires cacheWrite even when zero" {
+                let parse s =
+                    JsonPrimitives.parseObject (ReadOnlyMemory(bytes s)) Entry.read
+
+                let old =
+                    """{"seq":1,"event":"modelTurn","finalText":[],"usage":{"input":11,"cachedInput":6,"output":2}}"""
+
+                Expect.isError (parse old) "missing required field"
+                let entry = parse (old.Replace("\"output\"", "\"cacheWrite\":3,\"output\"")) |> ok
+
+                Expect.equal
+                    entry.event
+                    (Event.ModelTurn(TurnContent.FinalText [], Some { usage with cacheWrite = 3L }))
+                    "cache included once"
+            }
+
             testCaseTask "every event, turn, block, scope, media and usage round trips"
             <| fun () ->
                 task {

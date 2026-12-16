@@ -44,6 +44,7 @@ type ProcessChange =
 
 type ProcessContext =
     {
+        confined: bool
         launchCommand: string
         cwd: string
         recentStdin: string
@@ -451,6 +452,7 @@ module internal Spawn =
         | Merged
         | Pty
         | Separate
+        | Mcp
 
     let hasNul = List.exists (fun (s: string) -> s.Contains '\000')
 
@@ -459,7 +461,12 @@ module internal Spawn =
             TaskCompletionSource<Result<int * int[], string>>(TaskCreationOptions.RunContinuationsAsynchronously)
 
         let run () =
-            let clean = Config.filterLaunchEnv env
+            // Shell and MCP owners supply their own filtered environments.
+            let clean =
+                if streams = Separate then
+                    Config.filterLaunchEnv env
+                else
+                    env
 
             let paths =
                 clean
@@ -469,25 +476,16 @@ module internal Spawn =
                 |> Array.filter Path.IsPathFullyQualified
 
             let searchPaths =
-                if streams = Separate && paths.Length = 0 then
+                if (streams = Separate || streams = Mcp) && paths.Length = 0 then
                     [| "/usr/bin"; "/bin" |]
                 else
                     paths
 
-            // Only the shell receives the engine-owned handoff directory.
-            let shellEnv =
-                [ "GALATEA_SHARED"; "GALATEA_SHARED_DIR" ]
-                |> List.fold
-                    (fun vars key ->
-                        match Map.tryFind key env with
-                        | Some path -> Map.add key path vars
-                        | None -> vars)
-                    clean
-
             let mode, childEnv =
                 match streams with
-                | Merged -> 0, shellEnv
-                | Pty -> 1, shellEnv
+                | Merged -> 0, clean
+                | Pty -> 1, clean
+                | Mcp
                 | Separate -> 2, Map.add "PATH" (String.Join(":", searchPaths)) clean
 
             let vars = Map.toList childEnv |> List.map (fun (k, v) -> k + "=" + v)
@@ -756,7 +754,7 @@ module Process =
 
     // The shim returns nonblocking descriptors. Keep them under Child's PID lock and polling
     // loop so neither a full stdin pipe nor an inherited stderr can pin a managed worker.
-    let internal spawnSeparate (command: string) args (maxBufferedBytes: int) ct =
+    let internal spawnSeparate (command: string) args env (maxBufferedBytes: int) ct =
         task {
             let cwd = Environment.CurrentDirectory
 
@@ -767,7 +765,7 @@ module Process =
                     command
 
             let! launch =
-                Spawn.launch Spawn.Admission.Immediate Spawn.Separate command args cwd (Config.currentLaunchEnv ()) ct
+                Spawn.launch Spawn.Admission.Immediate Spawn.Mcp command args cwd env ct
 
             let streams (pid, fds) =
                 let input = Pipe(PipeOptions(useSynchronizationContext = false))
@@ -893,6 +891,33 @@ module Process =
 
     let runDirect = runDirectWith Spawn.Admission.Immediate
 
+    let internal sandboxProbe =
+        lazy
+            (task {
+                match Sandbox.probeCommand () with
+                | None -> return SandboxAvailability.Unavailable "Unsupported platform."
+                | Some(command, args) ->
+                    let request =
+                        {
+                            command = command
+                            args = args
+                            cwd = "/"
+                            env = Map.empty
+                            stdin = [||]
+                            timeoutMs = 5000
+                            maxOutputBytes = 512
+                        }
+
+                    try
+                        match! runDirect request CancellationToken.None with
+                        | Ok r when r.exitCode = 0 -> return SandboxAvailability.Available
+                        | Ok r -> return SandboxAvailability.Unavailable(outputEncoding.GetString(r.stderr).Trim())
+                        | Error reason -> return SandboxAvailability.Unavailable reason
+                    // boundary: probe failures must require consent, including failure of the process runner.
+                    with _ ->
+                        return SandboxAvailability.Unavailable "Sandbox probe failed."
+            })
+
 type private Ring(capacity: int) =
     let data = Array.zeroCreate<byte> capacity
     let mutable next = 0
@@ -923,7 +948,8 @@ type private Ring(capacity: int) =
         result
 
 [<Sealed; NoEquality; NoComparison>]
-type private Session(id, req: ExecRequest, maxLogBytes, ct, release) =
+type private Session(id, req: ExecRequest, maxLogBytes, ct, release, plan, shellEnvironment) =
+    let mutable cleanup = ignore
     let summary = { procId = id; launchCommand = req.cmd }
 
     let path = Path.Combine(req.logDir, $"proc-{id}.log")
@@ -955,10 +981,14 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct, release) =
         backgroundTask {
             let mode = if req.pty then Spawn.Pty else Spawn.Merged
 
-            let! result =
-                Spawn.launch Spawn.Admission.Immediate mode "/bin/sh" [ "-c"; req.cmd ] req.cwd req.env ct
-
-            return result |> Result.map (fun (pid, fds) -> Spawn.Child(pid, fds, emit))
+            match
+                Storage.protect (fun () -> Sandbox.prepare plan req.pty req.cwd req.cmd (shellEnvironment req.env))
+            with
+            | Error reason -> return Error reason
+            | Ok(command, args, env, close) ->
+                cleanup <- close
+                let! result = Spawn.launch Spawn.Admission.Immediate mode command args req.cwd env ct
+                return result |> Result.map (fun (pid, fds) -> Spawn.Child(pid, fds, emit))
         }
 
     let openLog () =
@@ -1010,6 +1040,7 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct, release) =
                     with :? IOException as ex ->
                         return Error ex.Message
             finally
+                Storage.protect cleanup |> ignore
                 release ()
         }
 
@@ -1023,6 +1054,7 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct, release) =
             {
                 launchCommand = req.cmd
                 cwd = req.cwd
+                confined = plan.IsConfined
                 recentStdin = fst (recentStdin.Text false)
                 recentOutput = fst (recentOutput.Text false)
             })
@@ -1119,7 +1151,10 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct, release) =
         }
 
 [<Sealed; NoEquality; NoComparison>]
-type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessChange -> unit) =
+type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessChange -> unit, ?config: AppConfig) =
+    let shellEnvironment =
+        Sandbox.shellEnvironment Environment.GetEnvironmentVariable config
+
     let cap = defaultArg maxLogBytes (16 * 1024 * 1024)
     let gate = Lock()
     let limit = defaultArg maxConcurrent 2048
@@ -1198,7 +1233,7 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessCha
         | Some session -> action session
         | None -> Task.FromResult(Error "Unknown process.")
 
-    member _.Exec(req: ExecRequest, ct: CancellationToken) =
+    member _.Exec(req: ExecRequest, ct: CancellationToken, plan: ExecutionPlan) =
         task {
             ct.ThrowIfCancellationRequested()
 
@@ -1214,7 +1249,7 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessCha
 
                         let session =
                             try
-                                Session(id, req, cap, ct, release)
+                                Session(id, req, cap, ct, release, plan, shellEnvironment)
                             with _ ->
                                 // boundary: construction failed before the completion task took the slot.
                                 release ()

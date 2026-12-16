@@ -378,6 +378,92 @@ exec git "$@"
                     Expect.isError missing "directory lookup failed"
                 }
 
+            testCaseTask "Git file candidates share one bounded listing per repository and revision"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let bin = tmp.Dir "bin"
+
+                    let git =
+                        tmp.Write
+                            "bin/git"
+                            """#!/bin/sh
+echo "$@" >> calls
+while [ ! -e release ]; do /bin/sleep 0.01; done
+if [ -e fail ]; then exit 1; fi
+if [ -e overflow ]; then head -c 8388609 /dev/zero; exit; fi
+case "$*" in
+  *"check-ignore -q --no-index -- nested") test -e ignored-now; exit $? ;;
+  *"check-ignore -q --no-index -- ignored") exit 0 ;;
+esac
+printf 'nested/first\000other\000subrepo/\000'
+"""
+
+                    File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                    let tracker = ModifiedTracker()
+                    let repo = tmp.Dir "repo"
+                    let nested = tmp.Dir "repo/nested"
+                    tmp.Dir "repo/.git" |> ignore
+
+                    let lookup =
+                        Agents.cachedGitFiles tracker (env.Add("PATH", bin + ":/usr/bin:/bin")) ct
+
+                    let jobs = Array.init 1024 (fun _ -> lookup repo ct)
+
+                    tmp.Write "repo/release" "" |> ignore
+                    let! all = Task.WhenAll jobs
+
+                    let calls () =
+                        File.ReadAllLines(tmp.Path "repo/calls")
+
+                    Expect.equal
+                        (calls ())
+                        [|
+                            "--no-pager -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.sshCommand=false ls-files --cached --others --exclude-standard -z"
+                        |]
+                        "one safe invocation"
+
+                    let paths =
+                        [
+                            for name in [ "nested/first"; "other" ] ->
+                                Path.GetRelativePath("/", Path.Combine(repo, name))
+                        ]
+
+                    Expect.isTrue
+                        (Array.forall ((=) (SearchCandidates.GitFiles paths)) all)
+                        "no nested directory entries"
+
+                    let! scoped = Array.init 1024 (fun _ -> lookup nested ct) |> Task.WhenAll
+
+                    Expect.isTrue
+                        (Array.forall ((=) (SearchCandidates.GitFiles [ paths.Head ])) scoped)
+                        "scoped to child"
+
+                    Expect.equal
+                        (calls () |> Array.tail)
+                        [|
+                            "--no-pager -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.sshCommand=false check-ignore -q --no-index -- nested"
+                        |]
+                        "one safe check per directory"
+
+                    for target in [ tmp.Dir "repo/ignored"; tmp.Write "repo/single" ""; tmp.Dir "extra" ] do
+                        let! result = lookup target ct
+                        Expect.equal result SearchCandidates.Walk "walk explicit scope"
+
+                    Expect.equal (calls ()).Length 3 "one listing, two different directory checks"
+                    tracker.Record(tmp.Write "repo/ignored-now" "")
+                    let! ignored = lookup nested ct
+                    Expect.equal ignored SearchCandidates.Walk "revision invalidates the ignore decision and listing"
+                    Expect.equal (calls ()).Length 5 "two refreshed probes"
+
+                    for file, expected in [ "overflow", SearchCandidates.TruncatedWalk; "fail", SearchCandidates.Walk ] do
+                        tracker.Record(tmp.Write ("repo/" + file) "")
+                        let! result = lookup repo ct
+                        Expect.equal result expected "only an overflowing listing marks the walk incomplete"
+
+                    Expect.equal (calls ()).Length 7 "each edit invalidates"
+                }
+
             testCaseTask "Git status is single-flight per canonical directory and refreshed on every edit"
             <| fun () ->
                 task {
@@ -946,6 +1032,7 @@ exec /bin/sleep 30
                             CatalogKind.Agent
                             false
                             "reader"
+                            "/agents/reader.md"
                             "---\nreadonly: true\nmodel: small\nworktree: true\n---\nread"
                         |> ok
 
@@ -1038,7 +1125,12 @@ exec /bin/sleep 30
                         ()
 
                     let template =
-                        Catalog.parseFrontmatter CatalogKind.Agent false "reader" "---\nreadonly: true\n---\nread only"
+                        Catalog.parseFrontmatter
+                            CatalogKind.Agent
+                            false
+                            "reader"
+                            "/agents/reader.md"
+                            "---\nreadonly: true\n---\nread only"
                         |> ok
 
                     let run _ (drain: DrainMode -> string list) _ =

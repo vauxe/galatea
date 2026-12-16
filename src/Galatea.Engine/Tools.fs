@@ -21,6 +21,8 @@ type Bindings =
         hostEnv: Map<string, string>
         shellEnv: Map<string, string>
         mcp: McpManager
+        searchCandidates: string -> CancellationToken -> Task<SearchCandidates>
+        askUser: ToolCall -> string -> string list -> CancellationToken -> Task<ToolExecution>
         peers: unit -> (SessionId * string * SessionId option * string) list
         notify: NotificationTarget -> string -> string -> Result<int64 * NotificationReceipt, string>
         approve: ToolCall -> string -> CancellationToken -> Task<Result<unit, ToolExecution>>
@@ -41,7 +43,7 @@ let error text =
 
 let private reply s = ToolExecution.Replied(output s)
 
-let private result =
+let result =
     function
     | Ok s -> reply s
     | Error e -> error e
@@ -49,18 +51,30 @@ let private result =
 let private json write =
     writeBytes write |> Encoding.UTF8.GetString
 
+// Saved tool output is paged by line. Keep failures in the preview and schema fields
+// on separate lines so later definitions remain addressable by read(output).
+let private searchOutput (search: McpSearchResult) =
+    let buffer = Buffers.ArrayBufferWriter<byte>()
+    use w = new Utf8JsonWriter(buffer, JsonWriterOptions(Indented = true))
+    w.WriteStartObject()
+
+    objects w "errors" search.errors (fun w failure ->
+        str w "server" failure.server
+        str w "error" failure.error)
+
+    objects w "tools" search.tools (fun w tool ->
+        str w "qualifiedName" tool.qualifiedName
+        str w "description" tool.description
+        flag w "readOnly" tool.readOnly
+        use schema = JsonDocument.Parse tool.inputSchema
+        w.WritePropertyName "inputSchema"
+        schema.RootElement.WriteTo w)
+
+    w.WriteEndObject()
+    w.Flush()
+    Encoding.UTF8.GetString buffer.WrittenSpan
+
 let private doneWith value = Task.FromResult value
-
-let private flagArg key root =
-    tryGetBool key root |> Option.defaultValue false
-
-let private milliseconds name root =
-    tryGetInt64 name root
-    |> Option.map (fun n ->
-        if n < 0L || n > int64 Int32.MaxValue then
-            invalid $"Invalid {name}."
-        else
-            int n)
 
 let private postHook config hook answer (ct: CancellationToken) =
     task {
@@ -112,10 +126,17 @@ let private withFeedback b (answer: ToolOutput) feedback =
             else
                 let! id = b.spill (Guid.NewGuid().ToString("N") + ".txt") data
                 let pointer = Spill.pointer id
+                let marker = "\n[truncated]"
+
+                let suffix =
+                    if answer.content.EndsWith(marker, StringComparison.Ordinal) then
+                        marker + pointer
+                    else
+                        pointer
 
                 return
                     { answer with
-                        content = prefix data (Spill.inlineLimit - pointer.Length) + pointer
+                        content = prefix data (Spill.inlineLimit - suffix.Length) + suffix
                         spillId = Some id
                     }
     }
@@ -125,149 +146,6 @@ let private pathFrom b (value: string) =
         invalid "Path too long."
 
     SafetyReview.expand b.review.home b.review.sharedDir b.review.writableDir b.meta.cwd value
-
-let private read b root =
-    let path () = pathFrom b (getString "path" root)
-
-    let scope () =
-        pathFrom b (defaultArg (tryGetString "path" root) ".")
-
-    let start, finish = milliseconds "start_line" root, milliseconds "end_line" root
-
-    match getString "op" root with
-    | "list" -> ToolAction.ReadList(scope ())
-    | "search" -> ToolAction.ReadSearch(scope (), getString "pattern" root)
-    | "text" -> ToolAction.ReadText(path (), start, finish)
-    | "image" -> ToolAction.ReadImage(path ())
-    | "output" -> ToolAction.ReadOutput(Storage.safeName (getString "id" root), start, finish)
-    | _ -> invalid "Unknown read operation."
-
-let private edit b root =
-    let path = pathFrom b (getString "path" root)
-
-    let span item =
-        {
-            oldText = getString "old" item
-            newText = getString "new" item
-        }
-
-    let req =
-        match getString "op" root with
-        | "create" -> EditRequest.Create(path, getString "content" root)
-        | "delete" -> EditRequest.Delete path
-        | "replace" ->
-            match tryGetProperty "edits" root with
-            | Some _ when (tryGetProperty "old" root).IsSome || (tryGetProperty "new" root).IsSome ->
-                invalid "Use one edit form."
-            | Some itemsArray -> EditRequest.Replace(path, items span itemsArray)
-            | None -> EditRequest.Replace(path, [ span root ])
-        | _ -> invalid "Unknown edit operation."
-
-    ToolAction.Edit req
-
-let private shell b root =
-    let wait = defaultArg (milliseconds "wait_ms" root) 1000
-    let stall = milliseconds "stall_timeout_ms" root
-    let proc () = getString "proc_id" root
-
-    match getString "op" root with
-    | "exec" ->
-        let cwd = pathFrom b (defaultArg (tryGetString "cwd" root) ".")
-
-        let req =
-            {
-                cmd = getString "cmd" root
-                cwd = cwd
-                waitMs = wait
-                pty = flagArg "pty" root
-                background = flagArg "background" root
-                stallTimeoutMs = stall
-                env =
-                    b.shellEnv
-                    |> Map.add "GALATEA_SHARED" b.review.sharedDir
-                    |> Map.add "GALATEA_SHARED_DIR" b.review.writableDir
-                logDir = b.review.filesDir
-            }
-
-        ToolAction.ShellExec req
-    | "send" ->
-        let id = proc ()
-        let input = defaultArg (tryGetString "input" root) ""
-        ToolAction.ShellSend(id, input, flagArg "eof" root, wait, b.processes.TryGetContext id)
-    | "wait" -> ToolAction.ShellWait(proc (), wait, stall)
-    | "kill" -> ToolAction.ShellKill(proc ())
-    | _ -> invalid "Unknown shell operation."
-
-let private agent b (root: JsonElement) =
-    let op = getString "op" root
-    let name () = getString "name" root
-
-    match op with
-    | "peers" -> ToolAction.AgentPeers
-    | "notify" ->
-        let field key limit =
-            let value = (getString key root).Trim()
-
-            if value = "" || value.Contains '\000' || Encoding.UTF8.GetByteCount value > limit then
-                invalid $"Invalid {key} (expected nonempty text up to {limit} bytes)."
-
-            value
-
-        let target =
-            match field "target" 128 with
-            | "@all" -> NotificationTarget.All
-            | id -> NotificationTarget.Session id
-
-        ToolAction.AgentNotify(target, field "path" 4096, field "summary" 2048)
-    | _ when b.depth >= Agents.maxDepth -> invalid "Maximum depth reached. Use peers or notify."
-    | "spawn" ->
-        let req =
-            {
-                name = name ()
-                task = getString "task" root
-                template = tryGetString "template" root
-                worktree = flagArg "worktree" root
-                context =
-                    match tryGetString "context" root with
-                    | None
-                    | Some "fresh" -> SpawnContext.Fresh
-                    | Some "fork" -> SpawnContext.Fork
-                    | Some _ -> invalid "Invalid spawn context."
-                cwd = tryGetString "cwd" root |> Option.map (pathFrom b)
-                model = tryGetString "model" root
-                readOnly = flagArg "readonly" root
-                autonomy = tryGetString "autonomy" root |> Option.map Config.parseAutonomy
-            }
-
-        let effective = b.agents.PrepareSpawn req |> Result.defaultWith invalid
-        ToolAction.AgentSpawn(defaultArg req.cwd b.meta.cwd, effective)
-    | "send" -> ToolAction.AgentSend(name (), getString "message" root)
-    | "kill" -> ToolAction.AgentKill(name ())
-    | "wait" ->
-        let names = tryGetProperty "names" root |> Option.map (items asString)
-        let timeout = milliseconds "timeout_ms" root
-
-        let mode =
-            match tryGetString "mode" root with
-            | None
-            | Some "any" -> WaitMode.Any
-            | Some "all" -> WaitMode.All
-            | Some _ -> invalid "Invalid wait mode."
-
-        ToolAction.AgentWait(names, mode, timeout)
-    | _ -> invalid "Unknown agent operation."
-
-let private memory b root =
-    let scope =
-        match getString "scope" root with
-        | "user" -> MemoryScope.User
-        | "project" -> MemoryScope.Project(Memory.projectIdForWorkspace b.meta.cwd)
-        | _ -> invalid "Invalid memory scope."
-
-    match getString "op" root with
-    | "read" -> ToolAction.MemoryRead scope
-    | "update" -> ToolAction.MemoryUpdate(scope, tryGetString "sha256" root, getString "content" root)
-    | _ -> invalid "Invalid memory operation."
 
 let private processReply =
     function
@@ -289,7 +167,7 @@ let private processReply =
 
         reply content
 
-let private execute b call action approved ct =
+let private execute b call action approved (decision: ReviewDecision) ct =
     task {
         let files = b.review.filesDir
         let relative path = Path.GetRelativePath("/", path)
@@ -316,9 +194,23 @@ let private execute b call action approved ct =
             let automatic = b.meta.autonomy <> Autonomy.Full && not approved
             let allow = SafetyReview.allowSearchPath b.review automatic
 
+            let! source = b.searchCandidates path ct
+
+            let candidates, wasTruncated =
+                match source with
+                | SearchCandidates.GitFiles files -> Some files, false
+                | SearchCandidates.Walk -> None, false
+                | SearchCandidates.TruncatedWalk -> None, true
+
             return
-                Workspace.searchText "/" (relative path) pattern 100 (Some allow)
-                |> Result.map (List.map (fun m -> $"{m.path}:{m.line}: {m.text}") >> String.concat "\n")
+                Workspace.searchFiles "/" (relative path) pattern 100 (Some allow) candidates
+                |> Result.map (fun r ->
+                    let lines =
+                        r.matches
+                        |> List.map (fun m -> $"{m.path}:{m.line}: {m.text}")
+                        |> String.concat "\n"
+
+                    show lines (r.truncated || wasTruncated))
                 |> result
         | ToolAction.ReadImage path ->
             match Workspace.readImage "/" (relative path) files (8 * 1024 * 1024) with
@@ -330,7 +222,7 @@ let private execute b call action approved ct =
                             images = [ image ]
                         }
         | (ToolAction.Edit _ | ToolAction.ShellExec _ | ToolAction.ShellSend _) when
-            SafetyReview.writeBlocked b.review action
+            SafetyReview.writeBlocked b.review decision action
             ->
             return error "Read-only directory."
         | ToolAction.Edit req ->
@@ -343,7 +235,7 @@ let private execute b call action approved ct =
             let! edited = Workspace.editAsync "/" b.tracker change ct
             return result edited
         | ToolAction.ShellExec req ->
-            let! response = b.processes.Exec(req, ct)
+            let! response = b.processes.Exec(req, ct, plan = decision.plan)
             return processReply response
         | ToolAction.ShellSend(id, input, eof, wait, _) ->
             let! response = b.processes.Send(id, input, eof, wait, ct)
@@ -435,13 +327,7 @@ let private execute b call action approved ct =
             | Error(MemoryError.Conflict s) -> return error ("Conflict. Latest memory: " + memoryText s)
             | Error MemoryError.TooLarge -> return error "Memory exceeds 8 KiB."
             | Error(MemoryError.Failed e) -> return error e
-        | ToolAction.AskUser prompt ->
-            let! response = b.approve call prompt ct
-
-            return
-                match response with
-                | Ok() -> reply "Confirmed."
-                | Error refused -> refused
+        | ToolAction.AskUser(prompt, options) -> return! b.askUser call prompt options ct
         | ToolAction.WebFetch uri ->
             let allow = Web.isHostAllowlisted b.review.config.webFetchAllowlist
 
@@ -469,15 +355,11 @@ let private execute b call action approved ct =
                             spillId = r.spillId
                             isError = r.statusCode >= 400
                         }
-        | ToolAction.ToolSearch query ->
-            return
-                b.mcp.SearchTools(query, 32)
-                |> List.filter (fun t -> not b.meta.readOnly || t.readOnly)
-                |> List.map (fun t -> t.qualifiedName + " " + t.description)
-                |> String.concat "\n"
-                |> reply
-        | ToolAction.Mcp(info, arguments) ->
-            let! response = b.mcp.CallTool(info.qualifiedName, arguments, ct, filesDir = files)
+        | ToolAction.ToolSearch(query, server, limit) ->
+            let! found = b.mcp.SearchTools(query, server, limit, b.meta.readOnly, ct)
+            return found |> Result.map searchOutput |> result
+        | ToolAction.Mcp(name, _, arguments) ->
+            let! response = b.mcp.CallTool(name, arguments, ct, filesDir = files)
 
             return
                 match response with
@@ -524,7 +406,7 @@ let private invoke b (call: ToolCall) action (ct: CancellationToken) =
                 | HookOutcome.Allow feedback
                 | HookOutcome.Warn feedback ->
                     let! verified =
-                        match SafetyReview.verifyInspectedFiles decision.inspected with
+                        match SafetyReview.verifyInspectedFiles decision with
                         | Ok() -> doneWith (Ok approved)
                         | Error reason -> ask reason
 
@@ -532,7 +414,7 @@ let private invoke b (call: ToolCall) action (ct: CancellationToken) =
                     | Error refused -> return refused
                     | Ok approved ->
                         ct.ThrowIfCancellationRequested()
-                        let! execution = execute b call action approved ct
+                        let! execution = execute b call action approved decision ct
 
                         match execution with
                         | ToolExecution.NeedsUser _ -> return execution
@@ -559,80 +441,419 @@ let private invoke b (call: ToolCall) action (ct: CancellationToken) =
         | :? ArgumentException as ex -> return error ex.Message
     }
 
-let private schema ops fields =
-    let field (s: string) =
-        let key = s.TrimStart('!')
+// Each field contributes both its schema and its typed decoder. Operations share a flat
+// provider schema, but only the fields of the selected form are admitted at runtime.
+type private Field =
+    {
+        key: string
+        schema: string
+        mandatory: bool
+    }
 
-        let kind =
-            match key with
-            | "op"
-            | "scope"
-            | "mode"
-            | "context"
-            | "autonomy" ->
-                let choices =
-                    match key with
-                    | "scope" -> "user project"
-                    | "mode" -> "any all"
-                    | "context" -> "fresh fork"
-                    | "autonomy" -> "ask auto full"
-                    | _ -> ops
+[<NoEquality; NoComparison>]
+type private Form<'a> =
+    {
+        fields: Field list
+        read: JsonElement -> 'a
+    }
 
-                """{"type":"string","enum":["""
-                + (choices.Split(' ') |> Array.map (fun s -> "\"" + s + "\"") |> String.concat ",")
-                + "]}"
-            | "edits" ->
-                """{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}"""
-            | "names" -> """{"type":"array","items":{"type":"string"}}"""
-            | "readonly"
-            | "worktree"
-            | "pty"
-            | "background"
-            | "eof" -> """{"type":"boolean"}"""
-            | "start_line"
-            | "end_line"
-            | "wait_ms"
-            | "stall_timeout_ms"
-            | "timeout_ms" -> """{"type":"integer","minimum":0}"""
-            | _ -> """{"type":"string"}"""
+let private form construct =
+    {
+        fields = []
+        read = fun _ -> construct
+    }
 
-        key, kind
+let private add key mandatory schema decode args =
+    {
+        fields =
+            {
+                key = key
+                schema = schema
+                mandatory = mandatory
+            }
+            :: args.fields
+        read = fun root -> args.read root (decode root)
+    }
 
-    let fields = (if ops = "" then "" else "!op ") + fields
-    let args = fields.Split(' ') |> Array.toList
+let private arg key (schema, decode) args =
+    add key true schema (property key >> decode) args
 
+let private opt key (schema, decode) args =
+    add
+        key
+        false
+        schema
+        (fun (root: JsonElement) ->
+            match root.TryGetProperty(key: string) with
+            | false, _ -> None
+            | true, value -> Some(decode value))
+        args
+
+// Group long forms without nesting curried decoder types beyond NativeAOT's expansion limit.
+// Fields stay in reverse declaration order until the flat schema is emitted.
+let private group part args =
+    {
+        fields = List.append part.fields args.fields
+        read = fun root -> args.read root (part.read root)
+    }
+
+let private triple a b c = struct (a, b, c)
+
+let private text = """{"type":"string"}""", asString
+
+let private flagValue =
+    """{"type":"boolean"}""", fun (v: JsonElement) -> v.GetBoolean()
+
+let private nonempty =
+    """{"type":"string","minLength":1}""",
+    fun v ->
+        let s = asString v
+
+        if String.IsNullOrWhiteSpace s then
+            invalid "Expected non-empty text."
+
+        s
+
+let private integer (low: int) (high: int) =
+    json (fun w ->
+        str w "type" "integer"
+        number w "minimum" (int64 low)
+        number w "maximum" (int64 high)),
+    fun (v: JsonElement) ->
+        let n = v.GetInt32()
+
+        if n < low || n > high then
+            invalid $"Expected an integer between {low} and {high}."
+
+        n
+
+let private natural = integer 0 Int32.MaxValue
+
+let private choices entries =
+    json (fun w ->
+        str w "type" "string"
+        strings w "enum" (List.map fst entries)),
+    fun v ->
+        let key = asString v
+
+        List.tryPick (fun (name, value) -> if name = key then Some value else None) entries
+        |> Option.defaultWith (fun () -> invalid $"Invalid choice '{key}'.")
+
+let private arrayOf (low: int) (high: int) (schema, decode) =
+    json (fun w ->
+        str w "type" "array"
+        number w "minItems" (int64 low)
+        number w "maxItems" (int64 high)
+        ProviderCommon.raw w "items" schema),
+    fun (v: JsonElement) ->
+        if v.GetArrayLength() < low || v.GetArrayLength() > high then
+            invalid $"Expected between {low} and {high} items."
+
+        items decode v
+
+let private objectSchema fields =
     json (fun w ->
         str w "type" "object"
 
         JsonPrimitives.fields w "properties" (fun w ->
-            for arg in args do
-                let key, kind = field arg
-                w.WritePropertyName key
-                w.WriteRawValue(kind: string))
+            for field in fields do
+                ProviderCommon.raw w field.key field.schema)
 
         strings
             w
             "required"
             [
-                for arg in args do
-                    if arg[0] = '!' then
-                        arg[1..]
+                for field in fields do
+                    if field.mandatory then
+                        field.key
             ]
 
         flag w "additionalProperties" false)
 
-let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
+let private fits args (root: JsonElement) =
+    let mutable valid = true
+
+    for p in root.EnumerateObject() do
+        if not (List.exists (fun field -> field.key = p.Name) args.fields) then
+            valid <- false
+
+    valid
+    && List.forall (fun field -> not field.mandatory || (tryGetProperty field.key root).IsSome) args.fields
+
+let private single args =
+    objectSchema (List.rev args.fields),
+    fun root ->
+        if not (fits args root) then
+            invalid "Missing required or unexpected tool argument."
+
+        args.read root
+
+let private operations (forms: (string * Form<'a>) list) =
+    let ops = List.map fst forms |> List.distinct
+    let op = choices [ for name in ops -> name, name ]
+
+    let variants =
+        forms
+        |> List.map (fun (name, args) ->
+            name,
+            { args with
+                fields =
+                    {
+                        key = "op"
+                        mandatory = true
+                        schema = fst op
+                    }
+                    :: List.rev args.fields
+            })
+
+    let properties =
+        variants
+        |> List.collect (fun (_, args) -> args.fields)
+        |> List.distinctBy _.key
+        |> List.map (fun field ->
+            let mandatory =
+                variants
+                |> List.forall (fun (_, args) ->
+                    args.fields |> List.exists (fun f -> f.key = field.key && f.mandatory))
+
+            { field with mandatory = mandatory })
+
+    objectSchema properties,
+    fun root ->
+        let name = getString "op" root
+
+        match
+            variants
+            |> List.tryFind (fun (operation, args) -> name = operation && fits args root)
+        with
+        | Some(_, args) -> args.read root
+        | None -> invalid $"Unknown operation or invalid fields for '{name}'."
+
+let private read b =
+    let path = pathFrom b
+    let scope p = path (defaultArg p ".")
+
+    let lines args =
+        args |> opt "start_line" natural |> opt "end_line" natural
+
+    operations
+        [
+            "list", form (scope >> ToolAction.ReadList) |> opt "path" text
+            "text",
+            form (fun p first last -> ToolAction.ReadText(path p, first, last))
+            |> arg "path" text
+            |> lines
+            "search",
+            form (fun p pattern -> ToolAction.ReadSearch(scope p, pattern))
+            |> opt "path" text
+            |> arg "pattern" text
+            "output",
+            form (fun id first last -> ToolAction.ReadOutput(Storage.safeName id, first, last))
+            |> arg "id" text
+            |> lines
+            "image", form (path >> ToolAction.ReadImage) |> arg "path" text
+        ]
+
+let private edit b =
+    let change f =
+        form (fun path -> f (pathFrom b path)) |> arg "path" text
+
+    let span oldText newText =
+        { oldText = oldText; newText = newText }
+
+    let pair args =
+        args |> arg "old" text |> arg "new" text
+
+    let replace path edits =
+        ToolAction.Edit(EditRequest.Replace(path, edits))
+
+    operations
+        [
+            "create",
+            change (fun path content -> ToolAction.Edit(EditRequest.Create(path, content)))
+            |> arg "content" text
+            "replace",
+            change (fun path oldText newText -> replace path [ span oldText newText ])
+            |> pair
+            "replace",
+            change replace
+            |> arg "edits" (arrayOf 1 Int32.MaxValue (form span |> pair |> single))
+            "delete", change (EditRequest.Delete >> ToolAction.Edit)
+        ]
+
+let private shell b =
+    let wait ms = defaultArg ms 1000
+    let yes value = defaultArg value false
+
+    let exec struct (cmd, cwd, ms) struct (pty, background, stall) =
+        ToolAction.ShellExec
+            {
+                cmd = cmd
+                cwd = pathFrom b (defaultArg cwd ".")
+                waitMs = wait ms
+                pty = yes pty
+                background = yes background
+                stallTimeoutMs = stall
+                env =
+                    b.shellEnv
+                    |> Map.add "GALATEA_SHARED" b.review.sharedDir
+                    |> Map.add "GALATEA_SHARED_DIR" b.review.writableDir
+                logDir = b.review.filesDir
+            }
+
+    let send id input eof ms =
+        ToolAction.ShellSend(id, defaultArg input "", yes eof, wait ms, b.processes.TryGetContext id)
+
+    operations
+        [
+            "exec",
+            form exec
+            |> group (form triple |> arg "cmd" text |> opt "cwd" text |> opt "wait_ms" natural)
+            |> group (
+                form triple
+                |> opt "pty" flagValue
+                |> opt "background" flagValue
+                |> opt "stall_timeout_ms" natural
+            )
+            "send",
+            form send
+            |> arg "proc_id" text
+            |> opt "input" text
+            |> opt "eof" flagValue
+            |> opt "wait_ms" natural
+            "wait",
+            form (fun id ms stall -> ToolAction.ShellWait(id, wait ms, stall))
+            |> arg "proc_id" text
+            |> opt "wait_ms" natural
+            |> opt "stall_timeout_ms" natural
+            "kill", form ToolAction.ShellKill |> arg "proc_id" text
+        ]
+
+let private agent b =
+    let field key limit (value: string) =
+        let value = value.Trim()
+
+        if value = "" || value.Contains '\000' || Encoding.UTF8.GetByteCount value > limit then
+            invalid $"Invalid {key} (expected nonempty text up to {limit} bytes)."
+
+        value
+
+    let notify target path summary =
+        let target =
+            match field "target" 128 target with
+            | "@all" -> NotificationTarget.All
+            | id -> NotificationTarget.Session id
+
+        ToolAction.AgentNotify(target, field "path" 4096 path, field "summary" 2048 summary)
+
+    let spawn struct (name, task, template) struct (context, worktree, cwd) struct (model, readOnly, autonomy) =
+        let req =
+            {
+                name = name
+                task = task
+                template = template
+                worktree = defaultArg worktree false
+                context = defaultArg context SpawnContext.Fresh
+                cwd = Option.map (pathFrom b) cwd
+                model = model
+                readOnly = defaultArg readOnly false
+                autonomy = autonomy
+            }
+
+        let effective = b.agents.PrepareSpawn req |> Result.defaultWith invalid
+        ToolAction.AgentSpawn(defaultArg req.cwd b.meta.cwd, effective)
+
+    let wait names mode timeout =
+        ToolAction.AgentWait(names, defaultArg mode WaitMode.Any, timeout)
+
+    let context = choices [ "fresh", SpawnContext.Fresh; "fork", SpawnContext.Fork ]
+    let mode = choices [ "any", WaitMode.Any; "all", WaitMode.All ]
+
+    let autonomy =
+        choices
+            [
+                for level in [ Autonomy.Ask; Autonomy.Auto; Autonomy.Full ] -> Config.autonomyName level, level
+            ]
+
+    operations
+        [
+            if b.depth < Agents.maxDepth then
+                "spawn",
+                form spawn
+                |> group (form triple |> arg "name" text |> arg "task" text |> opt "template" text)
+                |> group (
+                    form triple
+                    |> opt "context" context
+                    |> opt "worktree" flagValue
+                    |> opt "cwd" text
+                )
+                |> group (
+                    form triple
+                    |> opt "model" text
+                    |> opt "readonly" flagValue
+                    |> opt "autonomy" autonomy
+                )
+
+                "send",
+                form (fun name message -> ToolAction.AgentSend(name, message))
+                |> arg "name" text
+                |> arg "message" text
+
+                "wait",
+                form wait
+                |> opt "names" (arrayOf 0 Int32.MaxValue text)
+                |> opt "mode" mode
+                |> opt "timeout_ms" natural
+
+                "kill", form ToolAction.AgentKill |> arg "name" text
+            "peers", form ToolAction.AgentPeers
+            "notify", form notify |> arg "target" text |> arg "path" text |> arg "summary" text
+        ]
+
+let private memory b =
+    let scope =
+        choices
+            [
+                "user", fun () -> MemoryScope.User
+                "project", fun () -> MemoryScope.Project(Memory.projectIdForWorkspace b.meta.cwd)
+            ]
+
+    operations
+        [
+            "read", form (fun get -> ToolAction.MemoryRead(get ())) |> arg "scope" scope
+            if not b.meta.readOnly then
+                "update",
+                form (fun get hash content -> ToolAction.MemoryUpdate(get (), hash, content))
+                |> arg "scope" scope
+                |> opt "sha256" text
+                |> arg "content" text
+        ]
+
+let private invokeMcp b readOnlyOnly (call: ToolCall) (qualifiedName, arguments: JsonElement) ct =
+    let canonical =
+        { call with
+            name = qualifiedName
+            args = arguments.GetRawText()
+        }
+
+    match Config.mcpServerForTool b.review.config.mcpServers canonical.name with
+    | None -> doneWith (error "Expected mcp__<server>__<tool> for a configured MCP server.")
+    | Some server when readOnlyOnly && not server.readOnly ->
+        doneWith (error "This server is not read-only. Use mcp_call in a writable session.")
+    | Some server -> invoke b canonical (ToolAction.Mcp(canonical.name, server.readOnly, arguments)) ct
+
+let build (b: Bindings) : Tool list =
     let canWrite = not b.meta.readOnly
 
-    let mcp =
-        discovered
-        |> List.filter (fun t -> canWrite || t.readOnly)
-        |> List.sortBy _.qualifiedName
-
-    let tool name concurrency schema decode =
+    let tool name description concurrency (schema, decode) run =
         let def =
             {
-                spec = { name = name; schema = schema }
+                spec =
+                    {
+                        name = name
+                        description = description
+                        schema = schema
+                    }
                 concurrency = concurrency
                 decode =
                     fun raw ->
@@ -642,50 +863,115 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
                         |> Result.bind id
             }
 
-        bind def (Some(fun id struct (raw, action) -> invoke b { id = id; name = name; args = raw } action))
+        bind def (Some(fun id struct (raw, action) -> run { id = id; name = name; args = raw } action))
         |> Option.get
 
+    let builtin name description concurrency contract =
+        tool name description concurrency contract (invoke b)
+
+    let note (value: string) =
+        if Encoding.UTF8.GetByteCount value > 4096 then
+            invalid "Expected content up to 4 KiB."
+
+        ToolAction.Note value
+
     [
-        tool "read" Parallel (schema "list text search output image" "path pattern id start_line end_line") (read b)
+        builtin
+            "read"
+            "List files, read text or images, search files by regex, or retrieve saved output."
+            Parallel
+            (read b)
         if canWrite then
-            tool "edit" Serial (schema "create replace delete" "!path content old new edits") (edit b)
+            builtin
+                "edit"
+                "Always provide path. create requires only content, delete takes no other fields. For replace use either old and new together or a non-empty edits array of old/new pairs, never both or neither."
+                Serial
+                (edit b)
+
+            builtin "shell" "Run commands and send input to, wait for, or stop processes." Serial (shell b)
+
+        builtin
+            "agent"
+            (if b.depth >= Agents.maxDepth then
+                 "Maximum depth reached. Use peers or notify."
+             else
+                 "Manage child agents, list peers, or send a notification.")
+            Serial
+            (agent b)
+
+        builtin
+            "note"
+            "Save a working note of up to 4 KiB for continuation."
+            Serial
+            (form note |> arg "content" text |> single)
+        builtin
+            Agents.memoryTool
+            (if canWrite then
+                 "Read or update user or project memory."
+             else
+                 "Read user or project memory.")
+            Serial
+            (memory b)
+        builtin
+            Agents.askUserTool
+            "Ask a question with up to six suggested answers. The user may also enter free text."
+            Serial
+            (form (fun prompt options -> ToolAction.AskUser(prompt, defaultArg options []))
+             |> arg "prompt" nonempty
+             |> opt "options" (arrayOf 0 6 nonempty)
+             |> single)
+        builtin
+            "web_fetch"
+            "Fetch a public HTTP or HTTPS URL."
+            Parallel
+            (form (Web.sanitizeUri >> Result.defaultWith invalid >> ToolAction.WebFetch)
+             |> arg "url" text
+             |> single)
+
+        if
+            b.review.config.mcpServers
+            |> List.exists (fun server -> canWrite || server.readOnly)
+        then
+            let search query server limit =
+                ToolAction.ToolSearch(defaultArg query "", server, defaultArg limit 32)
+
+            builtin
+                "tool_search"
+                "Find MCP tools by name or description. Optionally filter by server. Returns qualified names, read-only flags, input schemas and server errors."
+                Parallel
+                (form search
+                 |> opt "query" text
+                 |> opt "server" nonempty
+                 |> opt "max_results" (integer 1 64)
+                 |> single)
+
+            let arguments =
+                """{"type":"object"}""",
+                fun (v: JsonElement) ->
+                    if v.ValueKind <> JsonValueKind.Object then
+                        invalid "Expected arguments to be an object."
+
+                    v.Clone()
+
+            let proxy =
+                form (fun name args -> name, args)
+                |> arg "name" text
+                |> arg "arguments" arguments
+                |> single
 
             tool
-                "shell"
-                Serial
-                (schema "exec send wait kill" "cmd cwd wait_ms pty background stall_timeout_ms proc_id input eof")
-                (shell b)
-        let agentSchema =
-            if b.depth >= Agents.maxDepth then
-                schema "peers notify" "target path summary"
-            else
-                schema
-                    "spawn send wait kill peers notify"
-                    "name task template context worktree cwd model readonly autonomy message names mode timeout_ms target path summary"
+                "mcp_read"
+                "Call a read-only MCP tool in parallel by its mcp__<server>__<tool> name with an arguments object."
+                Parallel
+                proxy
+                (invokeMcp b true)
 
-        tool "agent" Serial agentSchema (agent b)
-
-        tool "note" Serial (schema "" "!content") (fun args ->
-            let text = getString "content" args
-
-            if Encoding.UTF8.GetByteCount text > 4096 || args.GetPropertyCount() <> 1 then
-                invalid "Expected only content, up to 4 KiB."
-
-            ToolAction.Note text)
-
-        let ops = if canWrite then "read update" else "read"
-        tool Agents.memoryTool Serial (schema ops "!scope content sha256") (memory b)
-        tool Agents.askUserTool Serial (schema "" "!prompt") (getString "prompt" >> ToolAction.AskUser)
-
-        tool "web_fetch" Parallel (schema "" "!url") (fun args ->
-            Web.sanitizeUri (getString "url" args)
-            |> Result.defaultWith invalid
-            |> ToolAction.WebFetch)
-
-        if not mcp.IsEmpty then
-            tool "tool_search" Serial (schema "" "!query") (getString "query" >> ToolAction.ToolSearch)
-
-        for t in mcp do
-            tool t.qualifiedName Serial t.inputSchema (fun args -> ToolAction.Mcp(t, args.Clone()))
+            if canWrite then
+                tool
+                    "mcp_call"
+                    "Call any MCP tool serially by its mcp__<server>__<tool> name with an arguments object."
+                    Serial
+                    proxy
+                    (invokeMcp b false)
     ]
     |> List.filter (fun t -> b.depth = 0 || not (Agents.rootOnly.Contains (toolSpec t).name))

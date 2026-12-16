@@ -36,6 +36,12 @@ open System.Text.RegularExpressions
 open Galatea
 
 [<RequireQualifiedAccess>]
+type internal SearchCandidates =
+    | GitFiles of string list
+    | Walk
+    | TruncatedWalk
+
+[<RequireQualifiedAccess>]
 type internal ChildCommand =
     | Cancel
     | Steer of string
@@ -183,32 +189,34 @@ module Agents =
     let internal directory cwd path =
         resolveDirectory cwd path |> Result.bind requireDirectory
 
+    let private runGit maxOutputBytes admission cwd env args ct =
+        let flags =
+            [
+                "--no-pager"
+                "-c"
+                "core.hooksPath=/dev/null"
+                "-c"
+                "core.fsmonitor=false"
+                "-c"
+                "core.sshCommand=false"
+            ]
+
+        Process.runDirectWith
+            admission
+            {
+                command = "git"
+                args = flags @ args
+                cwd = cwd
+                env = env
+                stdin = [||]
+                timeoutMs = 30000
+                maxOutputBytes = maxOutputBytes
+            }
+            ct
+
     let private gitWith admission cwd env args ct =
         task {
-            let flags =
-                [
-                    "--no-pager"
-                    "-c"
-                    "core.hooksPath=/dev/null"
-                    "-c"
-                    "core.fsmonitor=false"
-                    "-c"
-                    "core.sshCommand=false"
-                ]
-
-            let! result =
-                Process.runDirectWith
-                    admission
-                    {
-                        command = "git"
-                        args = flags @ args
-                        cwd = cwd
-                        env = env
-                        stdin = [||]
-                        timeoutMs = 30000
-                        maxOutputBytes = 262144
-                    }
-                    ct
+            let! result = runGit 262144 admission cwd env args ct
 
             match result with
             | Error reason -> return Error reason
@@ -254,19 +262,19 @@ module Agents =
         }
 
     [<Struct; NoEquality; NoComparison>]
-    type private GitStatus =
+    type private GitSnapshot<'a> =
         {
             revision: int64
             ownerToken: CancellationToken
-            work: Task<struct (int64 * Result<string list, string>)>
+            work: Task<struct (int64 * 'a)>
         }
 
     // One cache per root, with the host environment fixed at registration.
     // Each waiter can leave independently. Only the root cancels shared Git I/O.
-    let internal cachedGitDirtyFiles (tracker: ModifiedTracker) hostEnv =
+    let private cachedGit (tracker: ModifiedTracker) (load: 'key -> CancellationToken -> Task<'a>) =
         let gate = Lock()
 
-        let cache = Dictionary<string, GitStatus>()
+        let cache = Dictionary<'key, GitSnapshot<'a>>()
 
         let stale now entry =
             entry.ownerToken.IsCancellationRequested
@@ -274,44 +282,142 @@ module Agents =
                 && (not entry.work.IsCompletedSuccessfully
                     || (let struct (expires, _) = entry.work.Result in expires <= now)))
 
-        fun rootToken cwd (ct: CancellationToken) ->
+        fun rootToken path (ct: CancellationToken) ->
             task {
                 ct.ThrowIfCancellationRequested()
 
-                match directory Environment.CurrentDirectory cwd with
-                | Error e -> return Error e
-                | Ok path ->
-                    let work =
-                        Sync.withLock gate (fun () ->
-                            let revision = tracker.Revision
-                            let now = Environment.TickCount64
+                let work =
+                    Sync.withLock gate (fun () ->
+                        let revision = tracker.Revision
+                        let now = Environment.TickCount64
 
-                            match cache.TryGetValue path with
-                            | true, entry when entry.revision = revision && not (stale now entry) -> entry.work
-                            | _ ->
-                                for KeyValue(key, entry) in cache do
-                                    if stale now entry then
-                                        cache.Remove key |> ignore
+                        match cache.TryGetValue path with
+                        | true, entry when entry.revision = revision && not (stale now entry) -> entry.work
+                        | _ ->
+                            for KeyValue(key, entry) in cache do
+                                if stale now entry then
+                                    cache.Remove key |> ignore
 
-                                let work =
-                                    task {
-                                        let! files = gitDirtyFiles path hostEnv rootToken
-                                        return struct (Environment.TickCount64 + 1500L, files)
-                                    }
+                            let work =
+                                task {
+                                    do! Task.Yield()
+                                    let! files = load path rootToken
+                                    return struct (Environment.TickCount64 + 1500L, files)
+                                }
 
-                                Sync.observeFault work
+                            Sync.observeFault work
 
-                                cache[path] <-
-                                    {
-                                        revision = revision
-                                        ownerToken = rootToken
-                                        work = work
-                                    }
+                            cache[path] <-
+                                {
+                                    revision = revision
+                                    ownerToken = rootToken
+                                    work = work
+                                }
 
-                                work)
+                            work)
 
-                    let! struct (_, files) = work.WaitAsync ct
-                    return files
+                let! struct (_, files) = work.WaitAsync ct
+                return files
+            }
+
+    let internal cachedGitDirtyFiles tracker hostEnv =
+        let lookup = cachedGit tracker (fun path -> gitDirtyFiles path hostEnv)
+
+        fun rootToken cwd (ct: CancellationToken) ->
+            ct.ThrowIfCancellationRequested()
+
+            match directory Environment.CurrentDirectory cwd with
+            | Error e -> Task.FromResult(Error e)
+            | Ok path -> lookup rootToken path ct
+
+    let internal cachedGitFiles tracker hostEnv =
+        let load root ct =
+            task {
+                let! listing =
+                    runGit
+                        (8 * 1024 * 1024)
+                        Spawn.Admission.Immediate
+                        root
+                        hostEnv
+                        [ "ls-files"; "--cached"; "--others"; "--exclude-standard"; "-z" ]
+                        ct
+
+                match listing with
+                | Ok r when r.truncated -> return SearchCandidates.TruncatedWalk
+                | Error _ -> return SearchCandidates.Walk
+                | Ok r when r.exitCode <> 0 -> return SearchCandidates.Walk
+                | Ok r ->
+                    let text = Encoding.UTF8.GetString r.stdout
+
+                    if text <> "" && (text[text.Length - 1] <> '\000' || text.Contains '\uFFFD') then
+                        return SearchCandidates.Walk
+                    else
+                        // Workspace tools open paths relative to /. Git can also report nested repositories as directories.
+                        let prefix = Path.GetRelativePath("/", root)
+
+                        return
+                            SearchCandidates.GitFiles
+                                [
+                                    for path in text.Split('\000', StringSplitOptions.RemoveEmptyEntries) do
+                                        if not (path.EndsWith("/", StringComparison.Ordinal)) then
+                                            if prefix = "." then path else Path.Combine(prefix, path)
+                                ]
+            }
+
+        let ignored struct (root, relative: string) ct =
+            task {
+                // Without --no-index a tracked descendant (e.g. .keep) masks the directory's ignore rule.
+                // Prefix leading ':' so Git evaluates literal directory names instead of pathspec magic.
+                let pathspec =
+                    if relative.StartsWith(":", StringComparison.Ordinal) then
+                        "./" + relative
+                    else
+                        relative
+
+                let! result =
+                    runGit
+                        4096
+                        Spawn.Admission.Immediate
+                        root
+                        hostEnv
+                        [ "check-ignore"; "-q"; "--no-index"; "--"; pathspec ]
+                        ct
+
+                return not (Result.exists (fun r -> r.exitCode = 1) result)
+            }
+
+        let lookup = cachedGit tracker load
+        let checkIgnore = cachedGit tracker ignored
+
+        fun rootToken (target: string) (ct: CancellationToken) ->
+            task {
+                ct.ThrowIfCancellationRequested()
+
+                let roots =
+                    if Workspace.isDirectory target then
+                        Workspace.gitAncestors target
+                    else
+                        []
+
+                match roots with
+                | [] -> return SearchCandidates.Walk
+                | root :: _ ->
+                    match! lookup rootToken root ct with
+                    | SearchCandidates.GitFiles files when target <> root ->
+                        let! isIgnored =
+                            checkIgnore rootToken (struct (root, Path.GetRelativePath(root, target))) ct
+
+                        if isIgnored then
+                            return SearchCandidates.Walk
+                        else
+                            let prefix = Path.GetRelativePath("/", target) + "/"
+
+                            return
+                                files
+                                |> List.filter (fun path -> path.StartsWith(prefix, StringComparison.Ordinal))
+                                |> SearchCandidates.GitFiles
+                    | (SearchCandidates.GitFiles _ | SearchCandidates.TruncatedWalk | SearchCandidates.Walk) as source ->
+                        return source
             }
 
     let private clean path (owner: WorktreeInfo option) hostEnv ct =

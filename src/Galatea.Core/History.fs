@@ -98,3 +98,58 @@ let forkEntries entries cutSeq =
             { seq = n; event = event }
 
         Ok(List.mapi copy prefix)
+
+let private findNote includeCovered (newest: Entry list) =
+    // Walk backwards so call order wins over completion order. IDs may recur in a later turn.
+    let successes = HashSet<string>()
+    let mutable cutoff = None
+    let mutable result = None
+
+    let note =
+        function
+        | TurnBlock.Call call when call.name = "note" && successes.Contains call.id ->
+            try
+                use doc =
+                    System.Text.Json.JsonDocument.Parse(
+                        call.args,
+                        System.Text.Json.JsonDocumentOptions(AllowDuplicateProperties = false)
+                    )
+
+                match doc.RootElement.TryGetProperty "content" with
+                | true, value -> Option.ofObj (value.GetString())
+                | false, _ -> None
+            with
+            | :? System.Text.Json.JsonException
+            | :? System.InvalidOperationException -> None
+        | TurnBlock.Call _
+        | TurnBlock.Content _ -> None
+
+    for entry in newest do
+        if result.IsNone && entry.seq > defaultArg cutoff 0L then
+            match entry.event with
+            | Event.Compaction(upto, _, _) ->
+                if not includeCovered && cutoff.IsNone then
+                    cutoff <- Some upto
+            | Event.ToolResult r ->
+                if not r.output.isError then
+                    successes.Add r.callId |> ignore
+            | Event.ModelTurn(TurnContent.ToolCalls blocks, _) ->
+                result <- List.rev blocks |> List.tryPick note
+                successes.Clear()
+            | Event.ModelTurn((TurnContent.FinalText _ | TurnContent.Truncated _ | TurnContent.Refused _), _)
+            | Event.Input _
+            | Event.Rewind _ -> successes.Clear()
+
+    result
+
+let latestNote newest = findNote false newest
+
+// Carry the note directly from the immutable path even across successive summaries.
+let carryNote newest upto (text: string) =
+    let covered = List.skipWhile (fun e -> e.seq > upto) newest
+
+    match findNote true covered with
+    | Some note when not (text.Contains(note, System.StringComparison.Ordinal)) ->
+        text + "\nLatest successful note:\n" + note
+    | Some _
+    | None -> text

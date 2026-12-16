@@ -115,12 +115,16 @@ let private execute config tools append ct streak calls =
 let private inferStep config specs append newest (ct: CancellationToken) =
     task {
         let ports = config.ports
-        let summary, active = Context.window newest
-        let window = List.skipWhile _.event.IsCompaction active
+        let original, active = Context.window newest
+        let mutable summary = original
+        let mutable window = List.skipWhile _.event.IsCompaction active
         let render = Context.render config.systemPrefix
-        let estimate ctx = ports.estimate ctx specs
+
+        let estimate anchored summary entries =
+            ports.estimate anchored summary entries specs
+
         let ctx = render summary window
-        let before = estimate ctx
+        let before = estimate true summary window
 
         let cuts =
             lazy
@@ -128,57 +132,88 @@ let private inferStep config specs append newest (ct: CancellationToken) =
                  |> List.takeWhile (fun n -> n < window.Head.seq))
 
         let mutable through = 0L
+        let mutable drops = 0
 
-        let after n text =
-            render (Some text) (List.takeWhile (fun e -> e.seq > n) window)
+        let remaining n =
+            List.takeWhile (fun e -> e.seq > n) window
+
+        let prefix n =
+            List.skipWhile (fun e -> e.seq > n) window
+
+        // Charge only the resolved suffix against the recent-work budget.
+        let chooseCut threshold candidates =
+            let recent = List.rev candidates |> List.truncate 4
+            let pending = estimate false None (remaining recent.Head)
+
+            recent
+            |> List.rev
+            |> List.find (fun n -> n = recent.Head || estimate false None (remaining n) - pending <= threshold / 4L)
+
+        let candidates () =
+            cuts.Value |> List.skipWhile (fun n -> n <= through)
+
+        let commit n text usage =
+            task {
+                do! append (Event.Compaction(n, text, usage))
+                through <- n
+                window <- remaining n
+                summary <- Some text
+                return Ok(render summary window)
+            }
 
         let drop msg =
             task {
                 ct.ThrowIfCancellationRequested()
-                // Keep the current request intact and never separate a call from its results.
-                let candidates = cuts.Value |> List.skipWhile (fun n -> n <= through)
+                // Leave complete rounds for later retries and never consume the unresolved tail.
+                match candidates () with
+                | [] -> return Error(InferError.ContextLimit msg)
+                | _ :: _ as available ->
+                    let count = available.Length
+                    let reserve = 2 - drops
 
-                match candidates with
-                | [] -> return Error(InferError.Other msg)
-                | _ :: _ ->
-                    let text = "[Earlier turns omitted to fit the context limit.]"
-                    let half xs = List.skip ((List.length xs - 1) / 2) xs
-                    let first = half candidates
-                    let mutable n = first.Head
+                    let skip =
+                        if reserve = 0 then
+                            count - 1
+                        else
+                            min ((count - 1) / 2) (max 0 (count - 1 - reserve))
 
-                    if not first.Tail.IsEmpty && estimate (after n text) > config.compactAtTokens then
-                        n <- (half first.Tail).Head
+                    let n = available[skip]
 
-                    do! append (Event.Compaction(n, text, None))
-                    through <- n
-                    return Ok(after n text)
+                    let text =
+                        History.carryNote newest n "[Earlier turns omitted to fit the context limit.]"
+
+                    drops <- drops + 1
+                    return! commit n text None
+            }
+
+        let compact threshold forced available =
+            task {
+                ct.ThrowIfCancellationRequested()
+                let n = chooseCut threshold available
+                let! result = ports.summarize (render summary (prefix n)) specs ct
+
+                match result with
+                | Error(InferError.ContextLimit msg) -> return! drop msg
+                | Error(InferError.CompactAndRetry _ | InferError.Other _ as err) -> return Error err
+                | Ok(text, usage) ->
+                    Option.iter ports.recordSpend usage
+                    let text = History.carryNote newest n text
+
+                    if estimate false (Some text) (remaining n) < estimate false summary window then
+                        return! commit n text usage
+                    elif forced then
+                        return! drop "Fallback summary did not shrink the context."
+                    else
+                        return Ok ctx
             }
 
         let proactive = before > config.compactAtTokens && not cuts.Value.IsEmpty
 
         let! prepared =
-            task {
-                if not proactive then
-                    return Ok ctx
-                else
-                    let n = List.last cuts.Value
-                    let prefix = render summary (List.skipWhile (fun e -> e.seq > n) window)
-                    let! result = ports.summarize prefix specs ct
-
-                    match result with
-                    | Error(InferError.ContextLimit msg) -> return! drop msg
-                    | Error(InferError.Other msg) -> return Error(InferError.Other msg)
-                    | Ok(text, usage) ->
-                        Option.iter ports.recordSpend usage
-                        let smaller = after n text
-
-                        if estimate smaller < before then
-                            do! append (Event.Compaction(n, text, usage))
-                            through <- n
-                            return Ok smaller
-                        else
-                            return Ok ctx
-            }
+            if proactive then
+                compact config.compactAtTokens false cuts.Value
+            else
+                Task.FromResult(Ok ctx)
 
         let isExhausted () =
             match ports.budgetStatus () with
@@ -198,12 +233,33 @@ let private inferStep config specs append newest (ct: CancellationToken) =
                     return Some result
                 }
 
-        match! request proactive prepared with
-        | Some(Error(InferError.ContextLimit msg)) ->
-            let! reduced = drop msg
-            return! request true reduced
-        | Some(Error(InferError.Other _) | Ok _)
-        | None as result -> return result
+        let! first = request proactive prepared
+        let mutable result = first
+        let mutable retry = true
+        let mutable fallbackCompactions = 0
+
+        while retry && drops < 3 do
+            match result with
+            | Some(Error(InferError.CompactAndRetry threshold)) when fallbackCompactions < 3 ->
+                fallbackCompactions <- fallbackCompactions + 1
+
+                match candidates () with
+                | [] ->
+                    // Only the pinned fallback can tell whether the unresolved input fits.
+                    let! next = request false (Ok(render summary window))
+                    result <- next
+                | available ->
+                    let! reduced = compact threshold true available
+                    let! next = request true reduced
+                    result <- next
+            | Some(Error(InferError.ContextLimit msg)) when not (candidates ()).IsEmpty ->
+                let! reduced = drop msg
+                let! next = request true reduced
+                result <- next
+            | Some(Error(InferError.CompactAndRetry _ | InferError.ContextLimit _ | InferError.Other _) | Ok _)
+            | None -> retry <- false
+
+        return result
     }
 
 let run (config: LoopConfig) entries (ct: CancellationToken) =
@@ -276,6 +332,8 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
 
                     match! inferStep config specs append newest ct with
                     | None -> outcome <- Some Outcome.Exhausted
+                    | Some(Error(InferError.CompactAndRetry _)) ->
+                        outcome <- Some(Outcome.Failed "Fallback compaction limit exceeded.")
                     | Some(Error(InferError.ContextLimit msg | InferError.Other msg)) ->
                         outcome <- Some(Outcome.Failed msg)
                     | Some(Ok(turn, usage)) ->

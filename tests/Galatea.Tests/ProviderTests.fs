@@ -47,11 +47,19 @@ let private config kind url =
                 {
                     name = "main"
                     provider = "test"
+                    contextWindow = None
+                    maxOutputTokens = None
+                    reasoningEffort = None
+                    webSearch = false
                     model = "m"
                 }
                 {
                     name = "backup"
                     provider = "test"
+                    contextWindow = None
+                    maxOutputTokens = None
+                    reasoningEffort = None
+                    webSearch = false
                     model = "fallback"
                 }
             ]
@@ -62,6 +70,7 @@ let private tools =
     [
         {
             name = "read"
+            description = "Read a file."
             schema = """{"type":"object","properties":{"path":{"type":"string"}}}"""
         }
     ]
@@ -142,6 +151,30 @@ type private Finish =
     | Truncated
     | Refusal
 
+let private startStep index step =
+    data (sprintf """{"event_type":"step.start","index":%d,"step":%s}""" index step)
+
+let private stepDelta index delta =
+    event "step.delta" (sprintf """{"index":%d,"delta":%s}""" index delta)
+
+let private stopStep index =
+    data (sprintf """{"type":"step.stop","index":%d}""" index)
+
+let private geminiDone status =
+    data (
+        sprintf
+            """{"event_type":"interaction.completed","interaction":{"status":"%s","usage":{"total_input_tokens":100,"total_tool_use_tokens":50,"total_cached_tokens":0,"total_output_tokens":25,"total_thought_tokens":0,"total_tokens":125}}}"""
+            status
+    )
+
+let private geminiText =
+    startStep 0 """{"type":"model_output"}"""
+    + stepDelta 0 """{"type":"text","text":"hello"}"""
+    + stopStep 0
+
+let private geminiCall index id =
+    startStep index (sprintf """{"type":"function_call","name":"read","id":"%s","arguments":{}}""" id)
+
 let private stream kind finish =
     match kind with
     | ProviderKind.OpenAI
@@ -205,24 +238,23 @@ let private stream kind finish =
         + event "message_delta" (sprintf """{"delta":{"stop_reason":"%s"},"usage":{"output_tokens":2}}""" reason)
         + event "message_stop" "{}"
     | ProviderKind.Gemini ->
-        let reason =
-            match finish with
-            | Text
-            | Call -> "STOP"
-            | Truncated -> "MAX_TOKENS"
-            | Refusal -> "SAFETY"
-
-        data """{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}"""
-        + (if finish = Call then
-               data
-                   """{"candidates":[{"content":{"parts":[{"thoughtSignature":"sensitive","functionCall":{"name":"read","args":{}}}]}}]}"""
-           else
-               "")
-        + data (
-            sprintf
-                """{"candidates":[{"finishReason":"%s"}],"usageMetadata":{"promptTokenCount":11,"cachedContentTokenCount":6,"candidatesTokenCount":2}}"""
-                reason
-        )
+        data """{"event_type":"interaction.created","interaction":{"status":"in_progress"}}"""
+        + event "interaction.status_update" """{"status":"in_progress"}"""
+        + geminiText
+        + match finish with
+          | Text -> geminiDone "completed"
+          | Call ->
+              startStep 1 """{"type":"thought"}"""
+              + stepDelta 1 """{"type":"thought_summary","content":{"type":"text","text":"summary"}}"""
+              + stepDelta 1 """{"type":"thought_signature","signature":"sensitive"}"""
+              + stopStep 1
+              + geminiCall 2 "call"
+              + stepDelta 2 """{"type":"arguments_delta","arguments":"{"}"""
+              + stepDelta 2 """{"type":"arguments_delta","arguments":"}"}"""
+              + stopStep 2
+              + geminiDone "requires_action"
+          | Truncated -> geminiDone "incomplete"
+          | Refusal -> geminiDone "failed"
 
 let private exchange server kind sse (pending: Task<'a>) =
     task {
@@ -236,10 +268,11 @@ let private exchange server kind sse (pending: Task<'a>) =
             match kind with
             | ProviderKind.Gemini ->
                 equalHeader ctx "x-goog-api-key" "access"
-                "/v1beta/models/m:streamGenerateContent?alt=sse"
+                "/v1beta/interactions"
             | ProviderKind.Anthropic ->
                 equalHeader ctx "x-api-key" "access"
-                equalHeader ctx "anthropic-version" "2023-06-01"
+                equalHeader ctx "anthropic-version" "2026-10-21"
+                Expect.isNull ctx.Request.Headers["anthropic-beta"] "GA headers"
                 "/v1/messages"
             | ProviderKind.OpenAI
             | ProviderKind.ChatGpt ->
@@ -269,14 +302,7 @@ let private verifyRequest kind summary (raw: string) =
     let groups field parts =
         let history = getList field id r
 
-        Expect.equal
-            (List.map (getString "role") history)
-            [
-                "user"
-                (if kind = ProviderKind.Gemini then "model" else "assistant")
-                "user"
-            ]
-            "coalesced"
+        Expect.equal (List.map (getString "role") history) [ "user"; "assistant"; "user" ] "coalesced"
 
         let first = getList parts id history.Head
         Expect.equal (getString "text" first[0]) "recap" "summary first"
@@ -287,9 +313,16 @@ let private verifyRequest kind summary (raw: string) =
 
     let firstTool = (getList "tools" id r).Head
 
-    if kind <> ProviderKind.Gemini then
-        Expect.isTrue (getBool "stream" r) "SSE"
-        Expect.equal (getString "model" r) "m" "model id"
+    Expect.isTrue (getBool "stream" r) "SSE"
+    Expect.equal (getString "model" r) "m" "model id"
+
+    let fn =
+        if kind = ProviderKind.OpenAICompat then
+            property "function" firstTool
+        else
+            firstTool
+
+    Expect.equal (getString "description" fn) "Read a file." "tool description"
 
     match kind with
     | ProviderKind.OpenAI
@@ -322,6 +355,15 @@ let private verifyRequest kind summary (raw: string) =
             Expect.equal (getString "tool_choice" r) "none" "summary"
     | ProviderKind.Anthropic ->
         Expect.equal (getString "system" r) "system" "prefix"
+        Expect.equal (getInt64 "max_tokens" r) 16384L "default output"
+        Expect.equal (getString "type" (property "cache_control" r)) "ephemeral" "GA cache"
+        Expect.isNone (tryGetProperty "thinking" r) "omit implicit thinking"
+
+        if not summary then
+            let output = property "output_config" r
+            Expect.isNone (tryGetProperty "effort" output) "omit implicit effort"
+            Expect.equal (getString "type" (property "format" output)) "json_schema" "GA format"
+
         let tail = groups "messages" "content"
         Expect.equal (getString "type" tail[0]) "tool_result" "first"
         Expect.equal (getString "type" tail[2]) "image" "image"
@@ -331,23 +373,37 @@ let private verifyRequest kind summary (raw: string) =
         if summary then
             Expect.equal (property "tool_choice" r |> getString "type") "none" "summary"
     | ProviderKind.Gemini ->
-        let tail = groups "contents" "parts"
-        Expect.equal (property "functionResponse" tail[0] |> getString "name") "read" "resolved from callId"
-        contains "systemInstruction"
+        let steps = getList "input" id r
+        Expect.isFalse (getBool "store" r) "stateless"
+        Expect.equal (getString "system_instruction" r) "system" "prefix"
+
+        Expect.equal
+            (List.map (getString "type") steps)
+            [
+                "user_input"
+                "user_input"
+                "function_call"
+                "function_result"
+                "user_input"
+                "user_input"
+                if summary then
+                    "user_input"
+            ]
+            "flat steps"
+
+        Expect.equal (getString "name" steps[3]) "read" "name from call"
+        Expect.equal (getString "call_id" steps[3]) "prev" "call"
+        Expect.isTrue (getBool "is_error" steps[3]) "tool error"
+        Expect.equal (getString "mime_type" (getList "content" id steps[4] |> List.last)) "image/png" "image"
         contains "google_search"
-        contains "inlineData"
 
         if summary then
-            Expect.equal
-                (r
-                 |> property "toolConfig"
-                 |> property "functionCallingConfig"
-                 |> getString "mode")
-                "NONE"
-                "summary"
+            Expect.equal (getString "tool_choice" (property "generation_config" r)) "none" "summary"
         else
-            contains "responseSchema"
-            contains "application/json"
+            let format = property "response_format" r
+            Expect.equal (getString "mime_type" format) "application/json" "schema mime"
+            Expect.equal (getString "type" format) "text" "schema type"
+            Expect.equal (getString "type" (property "schema" format)) "object" "schema"
 
 let private fixture (dir: TempDir) kind url =
     File.WriteAllBytes(dir.Path "img", [| 1uy; 2uy; 3uy |])
@@ -356,10 +412,6 @@ let private fixture (dir: TempDir) kind url =
         credentials (dir.Path "chatgpt/default.json") "https://auth.openai.com" "client" "person" 4102444800L
 
     new ProviderDispatcher(dir.Root, config kind url)
-
-let private expectSynthetic (id: string) =
-    Expect.stringStarts id "gemini_" "synthetic call ID"
-    Expect.isTrue (fst (Guid.TryParseExact(id.Substring(7), "N"))) "unique suffix"
 
 let private summaryTools kind =
     testCaseTask $"{kind} summary only disables tools declared on the wire"
@@ -373,11 +425,11 @@ let private summaryTools kind =
             for search in [ false; true ] do
                 let opts =
                     { Providers.options dir.Root with
-                        webSearch = search
+                        webSearch = Some search
                     }
 
                 let! raw, answer =
-                    Providers.summarize dispatch opts None empty [] ct
+                    Providers.summarize dispatch opts empty [] ct
                     |> exchange listener kind (stream kind Text)
 
                 Expect.isOk answer "summary"
@@ -389,7 +441,13 @@ let private summaryTools kind =
                 let declared = search && kind <> ProviderKind.OpenAICompat
                 Expect.equal (has "tools") declared "search tools"
                 Expect.equal (has "tool_choice") (declared && kind <> ProviderKind.Gemini) "search choice"
-                Expect.isFalse (has "toolConfig") "no function declarations"
+
+                if kind = ProviderKind.Gemini then
+                    let choice =
+                        tryGetProperty "generation_config" doc.RootElement
+                        |> Option.bind (tryGetString "tool_choice")
+
+                    Expect.equal choice (if declared then Some "none" else None) "Gemini summary choice"
         }
 
 let private summarySpend =
@@ -404,7 +462,14 @@ let private summarySpend =
             let spend = ResizeArray<Usage>()
 
             let summarize body =
-                Providers.summarize dispatch (Providers.options dir.Root) (Some spend.Add) empty tools ct
+                Providers.summarize
+                    dispatch
+                    { Providers.options dir.Root with
+                        onPartialUsage = Some spend.Add
+                    }
+                    empty
+                    tools
+                    ct
                 |> exchange listener kind body
 
             for body in
@@ -441,7 +506,7 @@ let private emptyPrompts =
             for kind, field, parts in
                 [
                     ProviderKind.Anthropic, "messages", "content"
-                    ProviderKind.Gemini, "contents", "parts"
+                    ProviderKind.Gemini, "input", "content"
                 ] do
                 use dispatch = fixture dir kind url
 
@@ -452,7 +517,12 @@ let private emptyPrompts =
                 Expect.isOk answer "completion"
                 use doc = JsonDocument.Parse raw
                 let user = getList field id doc.RootElement |> List.exactlyOne
-                Expect.equal (getString "role" user) "user" "role"
+
+                if kind = ProviderKind.Gemini then
+                    Expect.equal (getString "type" user) "user_input" "role"
+                else
+                    Expect.equal (getString "role" user) "user" "role"
+
                 Expect.isNotEmpty (getList parts (getString "text") user |> List.exactlyOne) "placeholder"
         }
 
@@ -468,7 +538,7 @@ let private dialect kind =
 
             let opts =
                 { Providers.options dir.Root with
-                    webSearch = true
+                    webSearch = Some true
                     jsonSchema = Some """{"type":"object"}"""
                     emitDelta = deltas.Add
                 }
@@ -481,7 +551,19 @@ let private dialect kind =
             verifyRequest kind false raw
             Expect.equal (List.ofSeq deltas) [ "hello" ] "delta"
             let turn, spend = ok result
-            Expect.equal spend (Some Fixtures.usage) "usage with cache"
+
+            let expectedUsage =
+                if kind = ProviderKind.Gemini then
+                    {
+                        input = 100L
+                        output = 25L
+                        cacheWrite = 0L
+                        cachedInput = 0L
+                    }
+                else
+                    Fixtures.usage
+
+            Expect.equal spend (Some expectedUsage) "tool use is a breakdown of input"
 
             match turn with
             | TurnContent.ToolCalls blocks ->
@@ -493,10 +575,7 @@ let private dialect kind =
 
                 let callId = (List.exactlyOne calls).id
 
-                if kind = ProviderKind.Gemini then
-                    expectSynthetic callId
-                else
-                    Expect.equal callId "call" "provider ID"
+                Expect.equal callId "call" "provider ID"
 
                 Expect.equal calls [ Fixtures.read callId ] "assembled tool"
 
@@ -539,11 +618,11 @@ let private dialect kind =
             | TurnContent.Refused _ -> failtest "expected tools"
 
             let! summary, summarized =
-                Providers.summarize dispatch opts None context tools ct
+                Providers.summarize dispatch opts context tools ct
                 |> exchange listener kind (stream kind Text)
 
             verifyRequest kind true summary
-            Expect.equal summarized (Ok("hello", Some Fixtures.usage)) "summary and spend"
+            Expect.equal summarized (Ok("hello", Some expectedUsage)) "summary and spend"
             Expect.equal deltas.Count 1 "private summary"
             let! _, short = infer Truncated
 
@@ -553,9 +632,10 @@ let private dialect kind =
 
             let! _, blocked = infer Refusal
 
-            match fst (ok blocked) with
-            | TurnContent.Refused _ -> ()
-            | _ -> failtest "expected refusal"
+            match kind, blocked with
+            | ProviderKind.Gemini, Error(InferError.Other _) -> ()
+            | _, Ok(TurnContent.Refused _, _) -> ()
+            | _ -> failtest "expected refusal or failed interaction"
         }
 
 
@@ -606,6 +686,7 @@ let private transport =
                 )
 
             let pending = Providers.infer compat (Providers.options dir.Root) empty [] ct
+
             let! request = accept listener
             Expect.isFalse handler.UseCookies "injected handler cookies"
             Expect.isFalse handler.AllowAutoRedirect "injected handler redirect"
@@ -625,15 +706,24 @@ let private backoff =
             use listener = server
             use gate = new SemaphoreSlim(1, 1)
 
+            let cfg = config ProviderKind.OpenAI url
+            let backup = { cfg.models[1] with webSearch = true }
+
             use dispatch =
-                new ProviderDispatcher(dir.Root, config ProviderKind.OpenAI url, gate = gate)
+                new ProviderDispatcher(
+                    dir.Root,
+                    { cfg with
+                        models = [ cfg.models.Head; backup ]
+                    },
+                    gate = gate
+                )
 
             let opts =
                 { Providers.options dir.Root with
                     fallbackModels = [ "backup" ]
                 }
 
-            let first = Providers.infer dispatch opts empty [] ct
+            let first = dispatch.Dispatch opts false None empty [] ct
             let! limited = accept listener
             let! _ = readBody limited
             Expect.equal gate.CurrentCount 0 "pending HTTP holds gate"
@@ -664,7 +754,7 @@ let private backoff =
             let! second = sibling.WaitAsync timeout
             Expect.isOk second "sibling"
 
-            for status in [ 503; 500; 200 ] do
+            for status in [ 503; 500; 502; 200 ] do
                 let! request = accept listener
                 let! raw = readBody request
                 Expect.isGreaterThanOrEqual timer.Elapsed.TotalMilliseconds 950. "respected Retry-After"
@@ -677,7 +767,29 @@ let private backoff =
                     reply request status "application/json" "{}"
 
             let! recovered = first.WaitAsync timeout
-            Expect.isOk recovered "fallback completed"
+            let _, served, model, tokens = ok recovered
+            Expect.equal tokens (Some 13L) "single hop occupancy"
+            Expect.equal served.model "fallback" "actual scope"
+            Expect.equal model.name "backup" "actual config"
+
+            let target search =
+                dispatch.TargetScope
+                    { opts with
+                        model = Some "backup"
+                        webSearch = search
+                    }
+                    empty.systemPrefix
+                    []
+
+            Expect.equal (target None) (Some served) "fallback uses its own search fingerprint"
+            Expect.equal (target (Some true)) (Some served) "explicit search matches opt-in"
+            Expect.notEqual (target (Some false)) (Some served) "search suppression invalidates prefix"
+
+            Expect.notEqual
+                (Some served)
+                (dispatch.TargetScope opts empty.systemPrefix [])
+                "fallback cannot anchor primary"
+
             Expect.equal gate.CurrentCount 1 "slot returned"
         }
 
@@ -794,8 +906,17 @@ let private incremental =
             use listener = server
             use gate = new SemaphoreSlim(1, 1)
 
+            let cfg = config ProviderKind.OpenAI url
+            let backup = { cfg.models[1] with webSearch = true }
+
             use dispatch =
-                new ProviderDispatcher(dir.Root, config ProviderKind.OpenAI url, gate = gate)
+                new ProviderDispatcher(
+                    dir.Root,
+                    { cfg with
+                        models = [ cfg.models.Head; backup ]
+                    },
+                    gate = gate
+                )
 
             let got =
                 TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -835,7 +956,7 @@ let private incremental =
         }
 
 let private distinct =
-    testCaseTask "parallel and successive Gemini calls without IDs and interleaved Compat indices stay distinct"
+    testCaseTask "interleaved Gemini and Compat indices stay distinct"
     <| fun () ->
         task {
             use dir = new TempDir()
@@ -861,32 +982,19 @@ let private distinct =
                     | TurnContent.Refused _ -> return failtest "missing tools"
                 }
 
-            let! a, b =
+            let! pair =
                 check
                     ProviderKind.Gemini
                     empty
-                    (data
-                        """{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"functionCall":{"name":"read","args":{}}}]},"finishReason":"STOP"}]}""")
+                    (geminiCall 1 "b"
+                     + geminiCall 0 "a"
+                     + stepDelta 1 """{"type":"arguments_delta","arguments":"{"}"""
+                     + stopStep 0
+                     + stepDelta 1 """{"type":"arguments_delta","arguments":"}"}"""
+                     + stopStep 1
+                     + geminiDone "requires_action")
 
-            let next =
-                { empty with
-                    messages =
-                        [
-                            Message.Model [ TurnBlock.Call(Fixtures.read a); TurnBlock.Call(Fixtures.read b) ]
-                            Message.ToolResults [ Fixtures.result a; Fixtures.result b ]
-                        ]
-                }
-
-            let! c, explicitId =
-                check
-                    ProviderKind.Gemini
-                    next
-                    (data
-                        """{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"functionCall":{"id":"gemini_0","name":"read","args":{}}}]},"finishReason":"STOP"}]}""")
-
-            List.iter expectSynthetic [ a; b; c ]
-            Expect.equal (Set.ofList [ a; b; c ]).Count 3 "unique across turns"
-            Expect.equal explicitId "gemini_0" "preserve supplied ID"
+            Expect.equal pair ("a", "b") "Gemini orders calls by index"
 
             let! ids =
                 check
@@ -905,6 +1013,52 @@ let private limits =
     testList
         "unit.providers"
         [
+            testCaseTask "Gemini anchors only reliable inputs and prefers the start of a continuation"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    let responses = Collections.Generic.Queue<string>()
+
+                    use handler =
+                        { new HttpMessageHandler() with
+                            override _.SendAsync(_, _) =
+                                let body = responses.Dequeue()
+
+                                Task.FromResult(
+                                    new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent(body))
+                                )
+                        }
+
+                    let cfg = config ProviderKind.Gemini "https://test.invalid"
+                    use dispatch = new ProviderDispatcher(dir.Root, cfg, handler)
+                    let plain = (geminiDone "completed").Replace(""""total_tool_use_tokens":50,""", "")
+                    let hosted = startStep 1 """{"type":"google_search_call","id":"s"}""" + stopStep 1
+
+                    let first =
+                        data
+                            """{"event_type":"interaction.completed","interaction":{"status":"requires_continuation","continuation_token":"resume","usage":{"initial_input_tokens":10,"total_input_tokens":30,"total_output_tokens":5}}}"""
+
+                    let last =
+                        plain.Replace(
+                            """"total_input_tokens":100""",
+                            """"initial_input_tokens":15,"total_input_tokens":100"""
+                        )
+
+                    for hops, expected in
+                        [
+                            [ geminiText + plain ], Some 125L
+                            [ geminiText + geminiDone "completed" ], None
+                            [ geminiText + hosted + plain ], None
+                            [ geminiText + hosted + last ], Some 40L
+                            [ first; geminiText + last ], Some 40L
+                        ] do
+                        List.iter responses.Enqueue hops
+                        let! result = dispatch.Dispatch (Providers.options dir.Root) false None empty [] ct
+                        let (_, billed), _, _, occupancy = ok result
+                        Expect.equal occupancy expected "input plus all outputs without repeated input"
+                        Expect.equal billed.Value.input (if hops.Length = 1 then 100L else 130L) "billing is cumulative"
+                        Expect.isEmpty responses "all hops consumed"
+                }
             testCaseTask "SSE stops at DONE, resets event fields and bounds lines before allocating strings"
             <| fun () ->
                 task {
@@ -939,9 +1093,9 @@ let private limits =
                         ()
                 }
             test "deterministic estimate and valid calls only" {
-                let estimate = Providers.estimateTokens context tools
-                Expect.equal estimate (Providers.estimateTokens context tools) "deterministic"
-                Expect.isGreaterThan estimate (Providers.estimateTokens empty []) "image + tools"
+                let estimate = Providers.estimateTokens None context tools
+                Expect.equal estimate (Providers.estimateTokens None context tools) "deterministic"
+                Expect.isGreaterThan estimate (Providers.estimateTokens None empty []) "image + tools"
                 Expect.isError (ProviderCommon.validate (TurnContent.ToolCalls [], None)) "missing call"
 
                 Expect.isError
@@ -1108,7 +1262,10 @@ let private anthropicUsage =
                 Providers.infer dispatch (Providers.options dir.Root) empty [] ct
                 |> exchange listener kind sse
 
-            Expect.equal (ok answer) (Fixtures.final "hello", Some Fixtures.usage) "retained counts and stop"
+            Expect.equal
+                (ok answer)
+                (Fixtures.final "hello", Some { Fixtures.usage with cacheWrite = 3L })
+                "retained counts and stop"
         }
 
 let private nativeSearch =
@@ -1123,7 +1280,7 @@ let private nativeSearch =
 
             let opts =
                 { Providers.options dir.Root with
-                    webSearch = true
+                    webSearch = Some true
                 }
 
             let search =
@@ -1167,14 +1324,1051 @@ let private nativeSearch =
             | TurnContent.ToolCalls _ -> failtest "expected native tool result"
         }
 
+let private anchored =
+    testList
+        "unit.usage"
+        [
+            test "portable Responses pairs are charged once and native reasoning ciphertext is free" {
+                let scope =
+                    {
+                        provider = "p"
+                        model = "m"
+                        accountDigest = "account"
+                        prefixDigest = Some "prefix"
+                    }
+
+                let opaque s =
+                    TurnBlock.Content(ContentBlock.Opaque(scope, s))
+
+                let text = TurnBlock.Content(ContentBlock.Text "hello")
+                let call = TurnBlock.Call(Fixtures.read "a")
+
+                let measure target blocks =
+                    Providers.estimateTokens
+                        (Some target)
+                        { empty with
+                            messages = [ Message.Model blocks ]
+                        }
+                        tools
+
+                let paired =
+                    [
+                        opaque """{"type":"message","content":[{"text":"hello"}]}"""
+                        text
+                        opaque """{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}"""
+                        call
+                        opaque (sprintf """{"type":"reasoning","encrypted_content":"%s"}""" (String.replicate 5000 "x"))
+                    ]
+
+                let neutral = measure scope [ text; call ]
+                Expect.equal (measure scope paired) neutral "native copies and encrypted bytes"
+                let large = String.replicate 8000 "Q"
+
+                let encrypted =
+                    [
+                        opaque (sprintf """{"type":"thought","signature":"%s"}""" large)
+                        opaque (sprintf """{"type":"redacted_thinking","data":"%s"}""" large)
+                    ]
+
+                Expect.equal (measure scope (encrypted @ paired)) neutral "opaque ciphertext has no token cost"
+
+                for template in
+                    [
+                        """{"type":"thought","signature":"%s","summary":[{"text":"abc"}]}"""
+                        """{"type":"thinking","signature":"%s","thinking":"abc"}"""
+                    ] do
+                    let size value =
+                        measure scope (opaque (template.Replace("%s", value)) :: paired)
+
+                    Expect.equal (size large) (size "") "signature length is irrelevant"
+                    Expect.isGreaterThan (size large) neutral "readable summary or thinking retained"
+
+                let search = opaque """{"type":"web_search_call","id":"search"}"""
+                Expect.isGreaterThan (measure scope (search :: paired)) neutral "replayed native search"
+
+                Expect.equal
+                    (measure { scope with model = "other" } (search :: paired))
+                    neutral
+                    "foreign opaque ignored"
+            }
+            test "anchor requires a matching scope, prefix, summary and retained sequence" {
+                use dir = new TempDir()
+
+                use dispatch =
+                    new ProviderDispatcher(dir.Root, config ProviderKind.OpenAI "https://test.invalid")
+
+                let opts = Providers.options dir.Root
+                let target = dispatch.TargetScope opts "system" tools |> Option.get
+
+                let changed =
+                    [
+                        { tools.Head with
+                            description = String.replicate 60 "x"
+                        }
+                    ]
+
+                let changedScope = dispatch.TargetScope opts "system" changed |> Option.get
+                Expect.notEqual changedScope.prefixDigest target.prefixDigest "description affects replay"
+
+                Expect.isGreaterThan
+                    (Providers.estimateTokens None empty changed)
+                    (Providers.estimateTokens None empty tools)
+                    "description affects cost"
+
+                let anchor =
+                    {
+                        turnSeq = 2L
+                        servedScope = target
+                        summary = Some "recap"
+                        totalTokens = 9999L
+                    }
+
+                let window =
+                    Fixtures.entries [ Fixtures.input "old"; Fixtures.answer; Fixtures.input "new" ]
+                    |> List.rev
+
+                let estimate actual summary entries anchored =
+                    UsageAnchor.estimate (Some anchor) (Some actual) "system" anchored summary entries tools
+
+                let delta =
+                    Providers.estimateTokens (Some target) (Context.render "" None [ window.Head ]) []
+
+                Expect.equal (estimate target anchor.summary window true) (9999L + delta) "only later entries"
+
+                for actual, summary, entries in
+                    [
+                        changedScope, anchor.summary, window
+                        { target with model = "fallback" }, anchor.summary, window
+                        { target with accountDigest = "other" }, anchor.summary, window
+                        target, Some "new summary", window
+                        target, anchor.summary, [ window.Head ]
+                    ] do
+                    Expect.equal
+                        (estimate actual summary entries true)
+                        (estimate actual summary entries false)
+                        "invalidated"
+
+                Expect.equal
+                    (UsageAnchor.estimate None (Some target) "system" true anchor.summary window tools)
+                    (estimate target anchor.summary window false)
+                    "cold start"
+            }
+            test "transport deadlines protect separate phases" {
+                Expect.equal ProviderCommon.headersTimeout (TimeSpan.FromSeconds 120.) "headers"
+                Expect.equal ProviderCommon.streamIdleTimeout (TimeSpan.FromSeconds 180.) "stream"
+                Expect.equal ProviderCommon.totalTimeout (TimeSpan.FromMinutes 15.) "request"
+            }
+        ]
+
+let private configured kind =
+    testCaseTask $"{kind} model limits, thinking, cache, schema and multimodal tool outputs"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            use _setup = fixture dir kind url
+
+            let opts =
+                { Providers.options dir.Root with
+                    sessionId = Some "id"
+                    disableCache = true
+                    jsonSchema = Some """{"type":"object"}"""
+                }
+
+            let result =
+                { Fixtures.result "prev" with
+                    output =
+                        { Fixtures.output "payload" with
+                            images = [ picture ]
+                        }
+                }
+
+            let ctx =
+                { empty with
+                    messages =
+                        [
+                            Message.Model [ TurnBlock.Call(Fixtures.read "prev") ]
+                            Message.ToolResults [ result ]
+                        ]
+                }
+
+            for effort, level, gemini in
+                [
+                    ReasoningEffort.Off, "none", "minimal"
+                    ReasoningEffort.Low, "low", "low"
+                    ReasoningEffort.Medium, "medium", "medium"
+                    ReasoningEffort.High, "high", "high"
+                    ReasoningEffort.XHigh, "xhigh", "xhigh"
+                    ReasoningEffort.Max, "max", "xhigh"
+                ] do
+                let cfg = config kind url
+
+                let model =
+                    { cfg.models.Head with
+                        reasoningEffort = Some effort
+                        maxOutputTokens = Some 321L
+                    }
+
+                use dispatcher = new ProviderDispatcher(dir.Root, { cfg with models = [ model ] })
+
+                let! raw, answer =
+                    Providers.infer dispatcher opts ctx tools ct
+                    |> exchange listener kind (stream kind Text)
+
+                Expect.isOk answer "completion"
+                use doc = JsonDocument.Parse raw
+                let root = doc.RootElement
+
+                let absent field =
+                    Expect.isNone (tryGetProperty field root) field
+
+                match kind with
+                | ProviderKind.OpenAI
+                | ProviderKind.ChatGpt
+                | ProviderKind.OpenAICompat ->
+                    Expect.equal (getString "prompt_cache_key" root) (ProviderCommon.digest "id") "64 hex session hash"
+                    absent "prompt_cache_retention"
+
+                    if kind = ProviderKind.OpenAICompat then
+                        Expect.equal (getString "reasoning_effort" root) level "compat effort"
+                        absent "max_completion_tokens"
+                    else
+                        Expect.equal (getString "effort" (property "reasoning" root)) level "responses effort"
+                        let inputs = getList "input" id root
+                        Expect.equal inputs.Length 3 "no extra user image"
+
+                        Expect.equal
+                            (getList "output" (getString "type") inputs[2])
+                            [ "input_text"; "input_image" ]
+                            "multimodal result"
+
+                        if kind = ProviderKind.OpenAI then
+                            Expect.equal (getInt64 "max_output_tokens" root) 321L "configured output"
+                        else
+                            Expect.isFalse (getBool "store" root) "OAuth store"
+                            Expect.isTrue (getBool "stream" root) "OAuth streaming"
+                            Expect.equal (getString "instructions" root) ctx.systemPrefix "OAuth instructions"
+
+                            Expect.isFalse
+                                (inputs |> List.exists (fun item -> tryGetString "role" item = Some "system"))
+                                "OAuth role"
+
+                            for field in
+                                [
+                                    "max_output_tokens"
+                                    "max_tool_calls"
+                                    "truncation"
+                                    "temperature"
+                                    "top_p"
+                                    "user"
+                                ] do
+                                absent field
+                | ProviderKind.Anthropic ->
+                    absent "cache_control"
+                    Expect.equal (getInt64 "max_tokens" root) 321L "configured output"
+                    let output = property "output_config" root
+                    Expect.equal (getString "type" (property "format" output)) "json_schema" "format alongside effort"
+
+                    if effort = ReasoningEffort.Off then
+                        absent "thinking"
+                        Expect.isNone (tryGetProperty "effort" output) "off"
+                    else
+                        Expect.equal (getString "type" (property "thinking" root)) "adaptive" "thinking"
+                        Expect.equal (getString "effort" output) level "effort"
+
+                    let! summary, _ =
+                        Providers.summarize dispatcher opts ctx tools ct
+                        |> exchange listener kind (stream kind Text)
+
+                    use compact = JsonDocument.Parse summary
+                    Expect.isNone (tryGetProperty "thinking" compact.RootElement) "never disabled"
+
+                    if effort = ReasoningEffort.Off then
+                        Expect.isNone (tryGetProperty "output_config" compact.RootElement) "summary keeps explicit off"
+                    else
+                        Expect.equal
+                            (getString "effort" (property "output_config" compact.RootElement))
+                            "low"
+                            "summary effort"
+                | ProviderKind.Gemini ->
+                    let generation = property "generation_config" root
+                    Expect.equal (getInt64 "max_output_tokens" generation) 321L "output"
+                    Expect.equal (getString "thinking_level" generation) gemini "thinking level"
+                    Expect.equal (getString "mode" (property "cache_control" root)) "off" "single-use"
+                    let step = getList "input" id root |> List.last
+                    Expect.equal (getList "result" (getString "type") step) [ "text"; "image" ] "tool result parts"
+                    Expect.isFalse (getBool "is_error" step) "success"
+        }
+
+let private continuations kind =
+    testCaseTask $"{kind} continues internally, merges segments and enforces a hop limit"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let listener, url = LoopbackHttp.listenHttp ()
+            use server = listener
+            use dispatcher = fixture dir kind url
+
+            let partial = ResizeArray<Usage>()
+
+            let opts =
+                { Providers.options dir.Root with
+                    onPartialUsage = Some partial.Add
+                }
+
+            let infer () =
+                dispatcher.Dispatch opts false None empty tools ct
+
+            let anthropic = kind = ProviderKind.Anthropic
+
+            let pause =
+                if anthropic then
+                    anthropicBlock """{"type":"new_block"}""" [ """{"type":"new_delta"}""" ]
+                    + anthropicBlock
+                        """{"type":"server_tool_use","id":"s","name":"web_search","caller":{"type":"direct"},"input":{"query":"q"}}"""
+                        []
+                    + anthropicBlock """{"type":"web_search_tool_result","tool_use_id":"s","content":[]}""" []
+                    + (stream kind Text)
+                        .Replace("end_turn", "pause_turn")
+                        .Replace(
+                            """{"type":"text"}""",
+                            """{"type":"text","citations":[{"type":"web_search_result_location","title":"Source"}]}"""
+                        )
+                else
+                    geminiText
+                    + data
+                        """{"event_type":"interaction.completed","interaction":{"status":"requires_continuation","continuation_token":"resume","usage":{"initial_input_tokens":10,"total_input_tokens":11,"total_cached_tokens":6,"total_output_tokens":2}}}"""
+
+            let pending = infer ()
+            let! first = accept server
+            let! initial = readBody first
+            reply first 200 "text/event-stream" pause
+            let! raw, result = exchange server kind (stream kind Text) pending
+            let (turn, spend), _, _, tokens = ok result
+
+            let expected =
+                if anthropic then
+                    {
+                        input = 22L
+                        cachedInput = 12L
+                        cacheWrite = 0L
+                        output = 4L
+                    }
+                else
+                    {
+                        input = 111L
+                        cachedInput = 6L
+                        cacheWrite = 0L
+                        output = 27L
+                    }
+
+            Expect.equal spend (Some expected) "bill all completed hops"
+            Expect.equal tokens (Some(if anthropic then 13L else 37L)) "context occupancy excludes repeated input"
+            Expect.isEmpty partial "success is billed by the caller only"
+
+            match turn with
+            | TurnContent.FinalText parts ->
+                Expect.equal
+                    (parts
+                     |> List.choose (function
+                         | ContentBlock.Text t -> Some t
+                         | ContentBlock.Opaque _ -> None))
+                    [ "hello"; "hello" ]
+                    "segment order"
+            | _ -> failtest "expected a single final turn"
+
+            use next = JsonDocument.Parse raw
+
+            if anthropic then
+                let messages = getList "messages" id next.RootElement
+                Expect.equal (List.map (getString "role") messages) [ "user"; "assistant" ] "no synthetic prompt"
+
+                Expect.equal
+                    (getList "content" (getString "type") messages[1])
+                    [ "server_tool_use"; "web_search_tool_result"; "text" ]
+                    "raw blocks"
+
+                Expect.stringContains raw "direct" "preserve original server tool fields"
+                Expect.stringContains raw "Source" "preserve citations"
+
+                let window = (stream kind Text).Replace("end_turn", "model_context_window_exceeded")
+                let! _, normal = infer () |> exchange server kind window
+
+                let! _, summary =
+                    Providers.summarize dispatcher opts empty tools ct
+                    |> exchange server kind window
+
+                match normal, summary with
+                | Error(InferError.ContextLimit _), Error(InferError.ContextLimit _) -> ()
+                | _ -> failtest "summary and normal window stops must trigger shrink"
+
+                Expect.sequenceEqual partial [ Fixtures.usage; Fixtures.usage ] "each window error charged once"
+                partial.Clear()
+            else
+                use original = JsonDocument.Parse initial
+                Expect.equal (getString "continuation_token" next.RootElement) "resume" "resume token"
+
+                Expect.equal
+                    ((property "input" next.RootElement).GetRawText())
+                    ((property "input" original.RootElement).GetRawText())
+                    "stateless original input"
+
+                let single =
+                    (stream kind Text)
+                        .Replace(
+                            """"total_input_tokens":100""",
+                            """"initial_input_tokens":30,"total_input_tokens":100"""
+                        )
+
+                let! _, standalone = infer () |> exchange server kind single
+                let _, _, _, occupancy = ok standalone
+                Expect.equal occupancy (Some 55L) "single interaction uses initial input when available"
+
+                for status in [ "completed"; "failed"; "cancelled" ] do
+                    let pending = infer ()
+                    let! request = accept server
+                    let! _ = readBody request
+                    reply request 200 "text/event-stream" (pause.Replace(""""initial_input_tokens":10,""", ""))
+                    let! _, completed = pending |> exchange server kind (geminiText + geminiDone status)
+
+                    if status = "completed" then
+                        let (_, billed), _, _, occupancy = ok completed
+                        Expect.equal billed (Some expected) "usage retained without initial input"
+                        Expect.isNone occupancy "no reliable multi-hop anchor"
+                        Expect.isEmpty partial "no duplicate settlement"
+                    else
+                        Expect.isError completed "failed interaction"
+                        Expect.sequenceEqual partial [ expected ] "failed interaction includes final spend"
+                        partial.Clear()
+
+            let looping = infer ()
+
+            for _ in 1..6 do
+                let! request = accept server
+                let! _ = readBody request
+                reply request 200 "text/event-stream" pause
+
+            let! limited = looping.WaitAsync timeout
+            Expect.isError limited "bounded continuation"
+
+            Expect.sequenceEqual
+                partial
+                [
+                    {
+                        input = 66L
+                        cachedInput = 36L
+                        cacheWrite = 0L
+                        output = 12L
+                    }
+                ]
+                "hop exhaustion bills all six once"
+        }
+
+let private wireErrors =
+    testCaseTask "diagnostic fields, cache writes and incomplete Responses"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.OpenAI
+            use dispatch = fixture dir kind url
+
+            let infer () =
+                Providers.infer dispatch (Providers.options dir.Root) empty tools ct
+
+            for header in [ "request-id"; "x-request-id"; "openai-request-id"; "anthropic-request-id" ] do
+                let pending = infer ()
+                let! request = accept listener
+                let! _ = readBody request
+                request.Response.Headers.Add(header, "rid-1")
+
+                reply
+                    request
+                    400
+                    "application/json"
+                    """{"error":{"code":"bad_input","message":"invalid input Bearer access"},"debug":"private"}"""
+
+                match! pending with
+                | Error(InferError.Other msg) ->
+                    for value in [ "400"; "bad_input"; "invalid input"; "request_id=rid-1" ] do
+                        Expect.stringContains msg value "diagnostic"
+
+                    for value in [ "access"; "private"; "Bearer" ] do
+                        Expect.isFalse (msg.Contains(value, StringComparison.Ordinal)) "redacted"
+                | _ -> failtest "HTTP error"
+
+            let! _, complete =
+                infer ()
+                |> exchange
+                    server
+                    kind
+                    (responseText
+                     + responseDone.Replace("\"cached_tokens\":6", "\"cached_tokens\":6,\"cache_write_tokens\":4"))
+
+            Expect.equal
+                (snd (ok complete))
+                (Some { Fixtures.usage with cacheWrite = 4L })
+                "cache writes included in total input"
+
+            for reason in [ "content_filter"; "max_output_tokens"; "other" ] do
+                let body =
+                    event
+                        "response.incomplete"
+                        (sprintf """{"response":{"incomplete_details":{"reason":"%s"}}}""" reason)
+
+                let! _, result = infer () |> exchange server kind (responseText + body)
+                let turn, _ = ok result
+
+                Expect.isTrue
+                    (if reason = "content_filter" then
+                         turn.IsRefused
+                     else
+                         turn.IsTruncated)
+                    "incomplete reason"
+        }
+
+let private geminiIntegrity =
+    testCaseTask
+        "Gemini rejects partial calls, incomplete streams and failed statuses, and replays private search steps"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.Gemini
+            use dispatch = fixture dir kind url
+
+            let infer ctx sse =
+                Providers.infer dispatch (Providers.options dir.Root) ctx tools ct
+                |> exchange listener kind sse
+
+            let action = geminiDone "requires_action"
+            let call = geminiCall 0 "id"
+
+            for body in
+                [
+                    call + action
+                    call + stopStep 0
+                    call + stopStep 0 + geminiDone "completed"
+                    call
+                    + stepDelta 0 """{"type":"arguments_delta","arguments":"{"}"""
+                    + stopStep 0
+                    + action
+                    geminiCall 0 "" + stopStep 0 + action
+                    action
+                    geminiDone "requires_continuation"
+                    geminiDone "cancelled"
+                    geminiDone "failed"
+                    data """{"event_type":"error","error":{"message":"failed"}}"""
+                ] do
+                let! _, result = infer empty body
+                Expect.isError result "must not execute"
+
+            let search =
+                startStep 0 """{"type":"google_search_call","id":"s"}"""
+                + stepDelta 0 """{"type":"google_search_call","arguments":{"queries":["term"]},"signature":"private"}"""
+                + stopStep 0
+                + startStep 1 """{"type":"google_search_result","call_id":"s"}"""
+                + stepDelta 1 """{"type":"google_search_result","is_error":false,"result":[{"title":"result"}]}"""
+                + stepDelta 1 """{"type":"future"}"""
+                + stopStep 1
+                + geminiDone "completed"
+
+            let! _, result = infer empty search
+
+            match fst (ok result) with
+            | TurnContent.FinalText parts ->
+                let replay =
+                    { empty with
+                        messages =
+                            [
+                                Message.Model(List.map TurnBlock.Content parts)
+                                Message.Prompt(User, "next", [])
+                            ]
+                    }
+
+                let! native, _ = infer replay (stream kind Text)
+
+                for field in [ "private"; "term"; "google_search_result"; "call_id" ] do
+                    Expect.stringContains native field "merged step"
+
+                let! crossed, _ = infer { replay with systemPrefix = "changed" } (stream kind Text)
+                Expect.isFalse (crossed.Contains("private", StringComparison.Ordinal)) "scoped search"
+            | _ -> failtest "search is not a local function"
+        }
+
+let private schemaProjection =
+    testCaseTask "Anthropic relaxes nested wire constraints while local validation remains strict"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.Anthropic
+            use dispatch = fixture dir kind url
+
+            let request value =
+                let opts =
+                    { Providers.options dir.Root with
+                        jsonSchema = Some value
+                    }
+
+                Providers.infer dispatch opts empty [] ct
+                |> exchange listener kind (stream kind Text)
+
+            let schema =
+                """{"type":"object","additionalProperties":true,"properties":{"minimum":{"type":"array","items":{"oneOf":[{"type":"integer","minimum":2,"maximum":4},{"type":"string","minLength":2,"maxLength":4},{"type":"object","properties":{"inner":{"type":"number","minimum":0}}}]}}}}"""
+
+            let! raw, result = request schema
+            Expect.isOk result "wire"
+            use doc = JsonDocument.Parse raw
+
+            let wire =
+                doc.RootElement
+                |> property "output_config"
+                |> property "format"
+                |> property "schema"
+
+            let nested = wire |> property "properties" |> property "minimum" |> property "items"
+            let choices = getList "anyOf" id nested
+            Expect.isNone (tryGetProperty "oneOf" nested) "rewrite oneOf"
+
+            for obj in [ wire; choices[2] ] do
+                Expect.isFalse (getBool "additionalProperties" obj) "closed object"
+
+            for field in [ "minimum"; "maximum"; "minLength"; "maxLength" ] do
+                Expect.isFalse (nested.GetRawText().Contains(field, StringComparison.Ordinal)) field
+
+            let valid = JsonSchema.compile schema |> ok
+            Expect.isTrue (valid """{"minimum":[3,"abc",{"inner":1}],"other":true}""") "original remains open"
+
+            for value in [ "1"; "5"; "\"a\""; "\"abcde\""; """{"inner":-1}""" ] do
+                Expect.isFalse (valid (sprintf """{"minimum":[%s]}""" value)) value
+
+            let! raw, _ =
+                request
+                    """{"$defs":{"a":{"type":"array","minItems":2,"maxItems":4,"uniqueItems":true}},"definitions":{"b":{"not":{},"type":"array","minItems":0}},"allOf":[{"type":"array","minItems":1,"prefixItems":[{"anyOf":[{"type":"number","multipleOf":2,"exclusiveMinimum":1,"exclusiveMaximum":10}]}]}]}"""
+
+            use doc = JsonDocument.Parse raw
+
+            let projected =
+                doc.RootElement
+                |> property "output_config"
+                |> property "format"
+                |> property "schema"
+
+            for field in
+                [
+                    "not"
+                    "maxItems"
+                    "uniqueItems"
+                    "multipleOf"
+                    "exclusiveMinimum"
+                    "exclusiveMaximum"
+                ] do
+                Expect.isFalse (projected.GetRawText().Contains("\"" + field + "\"", StringComparison.Ordinal)) field
+
+            Expect.isNone (projected |> property "$defs" |> property "a" |> tryGetProperty "minItems") "too large"
+            Expect.equal (projected |> property "definitions" |> property "b" |> getInt64 "minItems") 0L "zero retained"
+            Expect.equal (getList "allOf" (getInt64 "minItems") projected) [ 1L ] "one retained"
+        }
+
+let private schemaGuard =
+    testCaseTask "Anthropic skips formats that would close maps or forbid required keys"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.Anthropic
+            let cfg = config kind url
+
+            let schemas =
+                [
+                    """{"type":"object","additionalProperties":{"type":"string"}}"""
+                    """{"type":"object","oneOf":[{"properties":{"a":{"type":"string"}}},{"properties":{"b":{"type":"integer"}}}]}"""
+                    """{"anyOf":[{"required":["a"]},{"required":["b"]}]}"""
+                    """{"properties":{"a":{"type":"string"}},"required":["a","b"]}"""
+                    """{"type":"array","items":{"properties":{"map":{"additionalProperties":{"type":"integer"}}}}}"""
+                    """{"type":["object","null"],"anyOf":[{"properties":{"a":{}}}]}"""
+                    """{"type":"object","allOf":[{"properties":{"a":{}}}]}"""
+                ]
+
+            for effort in [ None; Some ReasoningEffort.High ] do
+                let model =
+                    { cfg.models.Head with
+                        reasoningEffort = effort
+                    }
+
+                use dispatch = new ProviderDispatcher(dir.Root, { cfg with models = [ model ] })
+
+                for schema in schemas do
+                    let opts =
+                        { Providers.options dir.Root with
+                            jsonSchema = Some schema
+                        }
+
+                    let! raw, result =
+                        Providers.infer dispatch opts empty [] ct
+                        |> exchange listener kind (stream kind Text)
+
+                    Expect.isOk result "send without an incompatible format"
+                    use doc = JsonDocument.Parse raw
+
+                    match effort with
+                    | None -> Expect.isNone (tryGetProperty "output_config" doc.RootElement) "no empty output_config"
+                    | Some _ ->
+                        let output = property "output_config" doc.RootElement
+                        Expect.equal (getString "effort" output) "high" "keep reasoning effort"
+                        Expect.isNone (tryGetProperty "format" output) "omit only format"
+
+            use dispatch = fixture dir kind url
+
+            let opts =
+                { Providers.options dir.Root with
+                    jsonSchema =
+                        Some
+                            """{"type":[null,"object"],"properties":{"required":{"type":"string"}},"required":["required"]}"""
+                }
+
+            let! raw, result =
+                Providers.infer dispatch opts empty [] ct
+                |> exchange listener kind (stream kind Text)
+
+            Expect.isOk result "non-string type elements cannot throw"
+            use doc = JsonDocument.Parse raw
+
+            let wire =
+                doc.RootElement
+                |> property "output_config"
+                |> property "format"
+                |> property "schema"
+
+            Expect.isFalse (getBool "additionalProperties" wire) "declared keys still project"
+        }
+
+let private geminiSignedCall =
+    testCaseTask "Gemini replays the signed raw step once with assembled arguments and a named result"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.Gemini
+            use dispatch = fixture dir kind url
+            let opts = Providers.options dir.Root
+
+            let signed =
+                startStep
+                    0
+                    """{"type":"function_call","id":"c","name":"read","signature":"signed","extra":123,"arguments":{}}"""
+                + stepDelta 0 """{"type":"arguments_delta","arguments":"{\"path\":"}"""
+                + stepDelta 0 """{"type":"arguments_delta","arguments":"\"file\"}"}"""
+                + stopStep 0
+                + geminiDone "requires_action"
+
+            let! _, result =
+                Providers.infer dispatch opts empty tools ct |> exchange listener kind signed
+
+            match fst (ok result) with
+            | TurnContent.ToolCalls([ TurnBlock.Content(ContentBlock.Opaque(scope, _)); TurnBlock.Call call ] as blocks) ->
+                let context parts =
+                    { empty with
+                        messages = [ Message.Model parts; Message.ToolResults [ Fixtures.result call.id ] ]
+                    }
+
+                let cost parts =
+                    Providers.estimateTokens (Some scope) (context parts) tools
+
+                Expect.equal (cost blocks) (cost [ TurnBlock.Call call ]) "one charge"
+
+                for same in [ true; false ] do
+                    let ctx =
+                        { context blocks with
+                            systemPrefix = if same then empty.systemPrefix else "changed"
+                        }
+
+                    let! raw, answer =
+                        Providers.infer dispatch opts ctx tools ct
+                        |> exchange listener kind (stream kind Text)
+
+                    Expect.isOk answer "replay"
+                    use doc = JsonDocument.Parse raw
+                    let steps = getList "input" id doc.RootElement
+
+                    Expect.equal
+                        (List.map (getString "type") steps)
+                        [ "user_input"; "function_call"; "function_result" ]
+                        "no duplicates"
+
+                    Expect.equal
+                        (tryGetString "signature" steps[1])
+                        (if same then Some "signed" else None)
+                        "scoped signature"
+
+                    Expect.equal (tryGetInt64 "extra" steps[1]) (if same then Some 123L else None) "provider metadata"
+                    Expect.equal (property "arguments" steps[1] |> getString "path") "file" "assembled args"
+                    Expect.equal (getString "name" steps[2]) "read" "result name"
+            | _ -> failtest "signed call must retain native and neutral blocks"
+        }
+
+let private anthropicReplay =
+    testCaseTask "Anthropic merges repeated pauses and removes empty text and unpaired search blocks"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.Anthropic
+            use dispatch = fixture dir kind url
+
+            let opts =
+                { Providers.options dir.Root with
+                    webSearch = Some true
+                }
+
+            let pending = Providers.infer dispatch opts empty tools ct
+
+            for text in [ "one"; "two" ] do
+                let! request = accept listener
+                let! _ = readBody request
+
+                let body =
+                    anthropicBlock """{"type":"text","text":"","citations":[]}""" []
+                    + (stream kind Text).Replace("hello", text).Replace("end_turn", "pause_turn")
+
+                reply request 200 "text/event-stream" body
+
+            let! raw, answer = exchange listener kind (stream kind Text) pending
+            use doc = JsonDocument.Parse raw
+            let messages = getList "messages" id doc.RootElement
+            Expect.equal (List.map (getString "role") messages) [ "user"; "assistant" ] "one merged assistant"
+            Expect.equal (getList "content" (getString "text") messages[1]) [ "one"; "two" ] "empty citations stripped"
+
+            Expect.equal
+                (fst (ok answer))
+                (TurnContent.FinalText(List.map ContentBlock.Text [ "one"; "two"; "hello" ]))
+                "no empty history blocks"
+
+            let scope = dispatch.TargetScope opts empty.systemPrefix tools |> Option.get
+
+            let native value =
+                TurnBlock.Content(ContentBlock.Opaque(scope, value))
+
+            let useBlock =
+                native """{"type":"server_tool_use","name":"web_search","id":"srv","input":{}}"""
+
+            let resultBlock =
+                native """{"type":"web_search_tool_result","tool_use_id":"srv","content":[]}"""
+
+            let blocks = [ useBlock; TurnBlock.Call(Fixtures.read "c") ]
+
+            let mixed =
+                { empty with
+                    messages = [ Message.Model blocks; Message.ToolResults [ Fixtures.result "c" ] ]
+                }
+
+            let! summary, _ =
+                Providers.summarize dispatch opts mixed tools ct
+                |> exchange listener kind (stream kind Text)
+
+            Expect.isFalse
+                (summary.Contains("server_tool_use", StringComparison.Ordinal))
+                "summary prompt cannot interrupt search"
+
+            Expect.stringContains summary "tool_result" "client pair kept"
+
+            let truncated =
+                { empty with
+                    messages =
+                        [
+                            Message.Model [ TurnBlock.Content(ContentBlock.Text "partial"); useBlock ]
+                            Message.Prompt(Notice, "Continue from where you stopped.", [])
+                        ]
+                }
+
+            let! retry, _ =
+                Providers.infer dispatch opts truncated tools ct
+                |> exchange listener kind (stream kind Text)
+
+            Expect.isFalse
+                (retry.Contains("server_tool_use", StringComparison.Ordinal))
+                "prompt after a truncated search"
+
+            Expect.stringContains retry "partial" "other assistant content retained"
+            Expect.stringContains retry "Continue from where you stopped." "continuation prompt retained"
+
+            let orphan =
+                { empty with
+                    messages =
+                        [
+                            Message.Model [ resultBlock; TurnBlock.Content(ContentBlock.Text "after cut") ]
+                            Message.Prompt(User, "next", [])
+                        ]
+                }
+
+            let! after, _ =
+                Providers.infer dispatch opts orphan tools ct
+                |> exchange listener kind (stream kind Text)
+
+            Expect.isFalse (after.Contains("web_search_tool_result", StringComparison.Ordinal)) "orphan omitted"
+            Expect.stringContains after "after cut" "other content kept"
+
+            let tail bs =
+                Fixtures.entries [ Fixtures.model (TurnContent.ToolCalls bs); Fixtures.reply "c" ]
+
+            let pending = Anthropic.hasPendingServerTool (Some scope)
+            Expect.isTrue (pending (tail blocks)) "pending"
+            Expect.isFalse (pending (tail (blocks @ [ resultBlock ]))) "resolved"
+
+            for target in
+                [
+                    None
+                    Some { scope with model = "different" }
+                    Some
+                        { scope with
+                            prefixDigest = Some "changed"
+                        }
+                    Some { scope with provider = "other" }
+                ] do
+                Expect.isFalse (Anthropic.hasPendingServerTool target (tail blocks)) "no foreign pending search"
+
+            let foreignResult =
+                TurnBlock.Content(
+                    ContentBlock.Opaque(
+                        { scope with model = "different" },
+                        """{"type":"web_search_tool_result","tool_use_id":"srv"}"""
+                    )
+                )
+
+            Expect.isTrue (pending (tail (blocks @ [ foreignResult ]))) "foreign results cannot resolve a local search"
+        }
+
+let private failedContinuations =
+    testCaseTask "completed hops are billed once across errors, cancellation and exhausted budgets"
+    <| fun () ->
+        task {
+            use dir = new TempDir()
+            let server, url = LoopbackHttp.listenHttp ()
+            use listener = server
+            let kind = ProviderKind.Anthropic
+            use dispatch = fixture dir kind url
+            let partial = ResizeArray<Usage>()
+
+            let opts =
+                { Providers.options dir.Root with
+                    onPartialUsage = Some partial.Add
+                }
+
+            let pause = (stream kind Text).Replace("end_turn", "pause_turn")
+
+            let respond status body =
+                task {
+                    let! request = accept listener
+                    let! _ = readBody request
+                    reply request status "text/event-stream" body
+                }
+
+            for status, body, hops in
+                [
+                    400, "{}", 1
+                    200, event "error" """{"error":{"type":"invalid_request_error"}}""", 1
+                    200, (stream kind Text).Replace("end_turn", "model_context_window_exceeded"), 2
+                ] do
+                let pending = Providers.infer dispatch opts empty tools ct
+                do! respond 200 pause
+                do! respond status body
+                let! result = pending.WaitAsync timeout
+                Expect.isError result "failure propagated"
+                Expect.equal partial.Count 1 "one settlement"
+                Expect.equal partial[0].input (int64 hops * 11L) "completed inputs"
+                Expect.equal partial[0].output (int64 hops * 2L) "completed outputs"
+                partial.Clear()
+
+            let transient = Providers.infer dispatch opts empty tools ct
+            do! respond 200 pause
+
+            for _ in 1..4 do
+                do! respond 503 "{}"
+
+            let! exhausted = transient.WaitAsync timeout
+            Expect.isError exhausted "retries exhausted"
+            Expect.sequenceEqual partial [ Fixtures.usage ] "only the completed hop is billed"
+            partial.Clear()
+            let mutable attempt = 0
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, _) =
+                        attempt <- attempt + 1
+
+                        if attempt = 1 then
+                            Task.FromResult(
+                                new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent(pause))
+                            )
+                        else
+                            Task.FromException<HttpResponseMessage>(OperationCanceledException())
+                }
+
+            use timed = new ProviderDispatcher(dir.Root, config kind url, handler)
+            let! expired = Providers.infer timed opts empty tools ct
+            Expect.isError expired "transport timeout"
+            Expect.sequenceEqual partial [ Fixtures.usage ] "timeout charges completed hop"
+            partial.Clear()
+            use cancel = new CancellationTokenSource()
+            let pending = Providers.infer dispatch opts empty tools cancel.Token
+            do! respond 200 pause
+            let! request = accept listener
+            let! _ = readBody request
+            cancel.Cancel()
+
+            try
+                let! _ = pending.WaitAsync timeout
+                failtest "cancellation ignored"
+            with :? OperationCanceledException ->
+                ()
+
+            request.Response.Close()
+            Expect.sequenceEqual partial [ Fixtures.usage ] "cancelled follow-up billed"
+            partial.Clear()
+
+            let limited =
+                Providers.infer
+                    dispatch
+                    { opts with
+                        canContinue = Some(fun pending -> pending < 13L)
+                    }
+                    empty
+                    tools
+                    ct
+
+            do! respond 200 pause
+            let! result = limited.WaitAsync timeout
+            Expect.isError result "budget stopped before sending hop one"
+            Expect.sequenceEqual partial [ Fixtures.usage ] "exhausted first hop billed"
+        }
+
 let tests =
     testList
         "providers"
         [
+            anchored
             limits
             testList
                 "integration.providers"
                 [
+                    yield! List.map configured kinds
+                    continuations ProviderKind.Anthropic
+                    continuations ProviderKind.Gemini
+                    schemaProjection
+                    schemaGuard
+                    geminiSignedCall
+                    anthropicReplay
+                    failedContinuations
+                    wireErrors
+                    geminiIntegrity
                     yield! List.map dialect kinds
                     yield! List.map summaryTools kinds
                     summarySpend

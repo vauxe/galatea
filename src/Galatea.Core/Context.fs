@@ -13,7 +13,8 @@ module Context =
         | None -> None, newest
         | Some(cutoff, text) -> Some text, List.takeWhile (fun e -> e.seq > cutoff) newest
 
-    let internal render systemPrefix summary newest =
+    // The active window is newest first, as supplied to Ports.estimate.
+    let render systemPrefix summary newest =
         let prepend messages e =
             match e.event with
             | (Event.Compaction _ | Event.Rewind _) -> messages

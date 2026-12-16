@@ -19,26 +19,28 @@ let private ct = CancellationToken.None
 let private config url =
     sprintf
         """{"providers":[{"kind":"openai","name":"local","baseUrl":"%s","apiKey":"placeholder"}],
-      "models":[{"name":"primary","provider":"local","model":"main"},{"name":"review","provider":"local","model":"quick"}],
-      "defaultModel":"primary","reviewModel":"review","safeCommands":["ls","git status","cat"],
+      "models":[{"name":"primary","provider":"local","model":"main"},{"name":"review","provider":"local","model":"quick","webSearch":true}],
+      "defaultModel":"primary","reviewModel":"review",
       "pre_tool_use":[{"command":"false"}]}"""
         url
     |> bytes
     |> Config.parseConfig
     |> ok
 
-let private shell cwd cmd =
+let private shellWithPty pty cwd cmd =
     ToolAction.ShellExec
         {
             cwd = cwd
             cmd = cmd
             waitMs = 1000
-            pty = false
+            pty = pty
             background = false
             stallTimeoutMs = None
             env = Map.empty
             logDir = cwd
         }
+
+let private shell = shellWithPty false
 
 let private send cwd input launch recent =
     ToolAction.ShellSend(
@@ -48,6 +50,7 @@ let private send cwd input launch recent =
         1000,
         Some
             {
+                confined = false
                 launchCommand = launch
                 cwd = cwd
                 recentStdin = recent
@@ -72,17 +75,7 @@ let private spawn path =
     )
 
 let private mcp readOnly =
-    let info =
-        {
-            serverName = "docs"
-            toolName = "lookup"
-            qualifiedName = "mcp__docs__lookup"
-            description = ""
-            inputSchema = "{}"
-            readOnly = readOnly
-        }
-
-    ToolAction.Mcp(info, JsonElement.Parse "{}")
+    ToolAction.Mcp("mcp__docs__lookup", readOnly, JsonElement.Parse "{}")
 
 let private context (dir: TempDir) config dispatcher gate =
     {
@@ -100,9 +93,12 @@ let private context (dir: TempDir) config dispatcher gate =
         filesDir = dir.Path "home/session/files"
         auditGate = Lock()
         config = config
+        sandbox = Task.FromResult SandboxAvailability.Available
+        ptySafe = fun () -> true
         reviewSemaphore = gate
         dispatcher = dispatcher
         recordSpend = ignore
+        canContinue = fun _ -> true
     }
 
 let private expectAsk decision =
@@ -123,7 +119,7 @@ let private scenario name run =
             use gate = new SemaphoreSlim(1, 1)
             use dispatcher = new ProviderDispatcher(dir.Root, cfg, gate = main)
             let ctx = context dir cfg dispatcher gate
-            do! run dir listener ctx (shell ctx.workspaceRoot "./run.sh")
+            do! run dir listener ctx (shell ctx.workspaceRoot "git commit -m reviewed")
             Expect.equal gate.CurrentCount 1 "review slot returned"
             Expect.equal main.CurrentCount 0 "main inference remains saturated"
             Expect.isFalse (File.Exists(dir.Path "home/session/history.jsonl")) "ephemeral history"
@@ -175,35 +171,219 @@ let private unitTests =
     testList
         "unit.safety"
         [
-            test "safeCommands requires exact argv prefixes with no shell syntax" {
-                let safe = isSafeCommand [ "git status"; "ls"; "  " ]
+            test "sandbox PTY needs an explicit disabled legacy ioctl and readable effective capabilities" {
+                let safe legacy caps =
+                    Sandbox.ptySafe (fun path ->
+                        if path = "/proc/self/status" then
+                            caps |> Option.map (fun bits -> $"Name:\ttest\nCapEff:\t{bits}\n")
+                        else
+                            legacy)
 
-                for cmd in [ "git status"; "git  status --short"; "ls -la"; "ls\t." ] do
-                    Expect.isTrue (safe cmd) cmd
+                Expect.isTrue (safe (Some "0\n") (Some "0000000000000000")) "safe"
 
-                for cmd in
+                for legacy, caps in
                     [
-                        "git statusx"
-                        "lsof"
-                        ""
-                        "pwd"
-                        "git status; rm -rf /"
-                        "git status && curl x"
-                        "git status | sh"
-                        "git status $(id)"
-                        "git status > out"
-                        "ls\rfoo"
-                        "ls\nfoo"
-                        "ls < in"
-                        "ls (pwd)"
-                        "ls {foo}"
-                        "ls `id`"
-                        "ls &"
-                        "ls || pwd"
-                        "ls *.key"
-                        "ls $VAR"
+                        None, Some "0"
+                        Some "1", Some "0"
+                        Some "0", None
+                        Some "", Some "0"
+                        Some "0", Some "invalid"
+                        Some "0", Some "0000000000200000"
                     ] do
-                    Expect.isFalse (safe cmd) cmd
+                    Expect.isFalse (safe legacy caps) "fail closed"
+            }
+            test "shellPassEnv excludes injection variables, credentials and secret-like names" {
+                let config =
+                    Config.parseConfig (
+                        bytes
+                            """{"providers":[{"name":"p","kind":"openai","apiKeyEnv":"VENDOR"}],
+                    "mcpServers":[{"name":"s","transport":"http","url":"https://example.test","bearer":{"env":"HTTPVALUE"},
+                    "headers":[{"name":"X-Test","env":"HEADER"}]},
+                    {"name":"local","transport":"stdio","command":"tool","env":["MCPVALUE"]}]}"""
+                    )
+                    |> ok
+
+                Expect.isEmpty config.shellPassEnv "opt-in"
+
+                let denied =
+                    """LD_PRELOAD DYLD_FOO BASH_ENV ENV PROMPT_COMMAND IFS CDPATH GLOBIGNORE PS4 ZDOTDIR FPATH
+                    PERL5OPT PYTHONSTARTUP PYTHONPATH NODE_OPTIONS RUBYOPT DOTNET_STARTUP_HOOKS CORECLR_PROFILER_PATH
+                    GALATEA_CUSTOM foo_kEy sEcReT_var user_TOKEN password passwd credential Auth private cookie session
+                    VENDOR HTTPVALUE HEADER mcpvalue X_Bearer userPassPhrase
+                    GIT_SSH_COMMAND GIT_EXEC_PATH GIT_ASKPASS SSH_ASKPASS GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS
+                    GIT_CONFIG_COUNT RUBYLIB PERL5DB OPENSSL_CONF OPENSSL_ENGINES OPENSSL_MODULES
+                    CORECLR_ENABLE_PROFILING DOTNET_ENABLE_PROFILING"""
+                        .Split([| ' '; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+
+                let cfg =
+                    { config with
+                        shellPassEnv = "BUILD_MODE" :: List.ofArray denied
+                    }
+
+                let vars =
+                    Sandbox.shellEnvironment (fun _ -> "test") (Some cfg) (Map.ofList [ "BUILD_MODE", "client" ])
+
+                Expect.equal
+                    vars
+                    (Map.ofList [ "BUILD_MODE", "test" ])
+                    "only an explicitly selected benign host variable"
+            }
+            test "sandbox mount reservations include private aliases even on hosts without them" {
+                let reserved = Sandbox.reservedMount ()
+
+                for path in
+                    [
+                        "/private/tmp"
+                        "/private/etc"
+                        "/private/etc/conf"
+                        "/tmp"
+                        "/etc"
+                        "/dev"
+                        "/proc"
+                        "/System"
+                    ] do
+                    Expect.isTrue (reserved false path) path
+
+                for path in [ "/tmp/repo"; "/private/tmp/repo" ] do
+                    Expect.isFalse (reserved false path) "explicit temp workspace"
+                    Expect.isTrue (reserved true path) "no imported metadata in temp"
+            }
+            test "Seatbelt escapes paths, denies network and limits writes to grants" {
+                use dir = TempDir.UnderArtifacts()
+                let repo = dir.Dir "repo"
+                let git = dir.Dir "repo/.git"
+
+                let scope =
+                    {
+                        workspace = repo
+                        addDirs = [ dir.Dir "repo/readonly", true ]
+                        home = dir.Dir "home"
+                        shared = dir.Dir "home/shared/root"
+                        writable = dir.Dir "home/shared/root/own"
+                    }
+
+                let user = dir.Dir "user"
+                let bin = dir.Dir "user/bin"
+                let sdk = dir.Dir "user/dotnet"
+
+                let unsafe =
+                    [
+                        "/"
+                        "/tmp"
+                        "/private/tmp"
+                        "/usr"
+                        user
+                        dir.Dir "user/.ssh/bin"
+                        dir.Root
+                        repo
+                        dir.Dir "repo/readonly"
+                        scope.shared
+                        scope.writable
+                        scope.home
+                        dir.Dir "home/bin"
+                        "relative"
+                        dir.Path "absent"
+                    ]
+
+                let env =
+                    Map.ofList [ "HOME", user; "PATH", String.concat ":" (bin :: unsafe); "DOTNET_ROOT", sdk ]
+
+                let policy = SandboxPolicy.WorkspaceWritable scope
+                let profile, _ = Sandbox.seatbelt policy "/tmp/a\"b\\c" env
+
+                let executable path =
+                    $"(allow file-read* file-map-executable (subpath \"{path}\"))"
+
+                for path in unsafe do
+                    let occurrences = profile.Split(executable path, StringSplitOptions.None).Length - 1
+                    Expect.equal occurrences (if path = "/usr" then 1 else 0) path
+
+                let command, args = Sandbox.macProbe
+                Expect.equal command "/usr/bin/sandbox-exec" "probe tool"
+                let baseline = args[1]
+                Expect.equal args [ "-p"; baseline; "/bin/sh"; "-c"; "true" ] "probe real shell"
+                Expect.stringContains profile baseline "same runtime profile"
+
+                for part in
+                    [
+                        "(deny default)"
+                        "(deny network*)"
+                        "(allow signal (target same-sandbox))"
+                        "(allow process-info* (target same-sandbox))"
+                        "(allow file-ioctl (literal \"/dev/tty\"))"
+                        executable "/usr"
+                    ] do
+                    Expect.stringContains baseline part part
+
+                for path in [ "/private/tmp"; "/private/etc" ] do
+                    let unsafeScope = SandboxPolicy.WorkspaceWritable { scope with workspace = path }
+
+                    Expect.throwsT<IOException>
+                        (fun () -> Sandbox.seatbelt unsafeScope "/tmp/private" env |> ignore)
+                        path
+
+                for part in
+                    [
+                        executable bin
+                        executable sdk
+                        ".ssh"
+                        ".aws"
+                        ".gnupg"
+                        ".kube"
+                        ".docker"
+                        ".netrc"
+                        ".git-credentials"
+                        $"(deny file-write* (subpath \"{git}\"))"
+                        $"(deny file-write* (subpath \"{scope.shared}\"))"
+                        $"(allow file-write* (subpath \"{repo}\"))"
+                        $"(allow file-write* (subpath \"{scope.writable}\"))"
+                        """(allow file-read* file-write* (subpath "/tmp/a\"b\\c"))"""
+                    ] do
+                    Expect.stringContains profile part part
+
+                Expect.isFalse
+                    (profile.Contains($"(allow file-read* (subpath \"{scope.home}\"))"))
+                    "private engine root"
+            }
+            test "private temp cleanup restores owner permissions without following symlinks" {
+                use dir = new TempDir()
+                let tmp = DirectoryInfo(dir.Dir "temp")
+                let nested = dir.Dir "temp/work/nested"
+                dir.Write "temp/work/nested/file" "data" |> ignore
+                let kept = dir.Dir "kept"
+                Directory.CreateSymbolicLink(dir.Path "temp/link", kept) |> ignore
+                File.SetUnixFileMode(kept, enum<UnixFileMode> 0o755)
+                File.SetUnixFileMode(nested, enum<UnixFileMode> 0o500)
+                File.SetUnixFileMode(dir.Path "temp/work", enum<UnixFileMode> 0o555)
+                Sandbox.cleanupTemp tmp
+                Expect.isFalse (Directory.Exists tmp.FullName) "removed read-only tree"
+                Expect.equal (int (File.GetUnixFileMode kept)) 0o755 "symlink target untouched"
+            }
+            test "private temp cleanup can enter an unreadable root and unreadable children" {
+                use dir = new TempDir()
+                let temp = DirectoryInfo(dir.Dir "temp")
+                let kept = dir.Dir "kept"
+                let marker = dir.Write "kept/marker" "unchanged"
+                Directory.CreateSymbolicLink(dir.Path "temp/link", kept) |> ignore
+                File.SetUnixFileMode(kept, enum<UnixFileMode> 0o755)
+
+                let children =
+                    [ for bits in [ 0o000; 0o100; 0o200; 0o300 ] -> dir.Dir $"temp/{bits}", bits ]
+
+                try
+                    for path, bits in children do
+                        File.WriteAllText(Path.Combine(path, "file"), "data")
+                        File.SetUnixFileMode(path, enum<UnixFileMode> bits)
+
+                    File.SetUnixFileMode(temp.FullName, enum<UnixFileMode> 0o000)
+                    Sandbox.cleanupTemp temp
+                    Expect.isFalse (Directory.Exists temp.FullName) "root and children removed"
+                    Expect.equal (mode kept) 0o755 "symlink target permissions unchanged"
+                    Expect.equal (File.ReadAllText marker) "unchanged" "symlink target contents intact"
+                finally
+                    for path in temp.FullName :: List.map fst children do
+                        if Directory.Exists path then
+                            File.SetUnixFileMode(path, enum<UnixFileMode> 0o700)
             }
             test "reviewer protects extra secret names case-insensitively" {
                 use dir = new TempDir()
@@ -447,7 +627,11 @@ let private integration =
                                     send ctx.workspaceRoot ("echo > " + path) "sh" ""
                                 ] do
                                 let! blocked = decide ctx autonomy action ct
-                                Expect.isTrue blocked.verdict.IsDeny path
+
+                                if action.IsShellExec && autonomy <> Autonomy.Full then
+                                    Expect.isTrue blocked.plan.IsConfined "kernel enforces read-only peers"
+                                else
+                                    Expect.isTrue blocked.verdict.IsDeny path
 
                             let! allowed = decide ctx autonomy (ToolAction.ReadList path) ct
                             Expect.equal allowed.verdict ReviewVerdict.Allow path
@@ -455,6 +639,11 @@ let private integration =
                         for action in [ shell ctx.home "rm -rf shared"; shell ctx.home "mv shared /tmp/moved" ] do
                             let! blocked = decide ctx autonomy action ct
                             Expect.isTrue blocked.verdict.IsDeny "bare shared operand from home"
+
+                        let! denied =
+                            decide ctx autonomy (exec "curl https://example.test -o $GALATEA_SHARED/peer/output") ct
+
+                        Expect.isTrue denied.verdict.IsDeny "shared isolation survives direct execution"
 
                     let copy = exec "cat $GALATEA_SHARED/peer/file > $GALATEA_SHARED_DIR/copy"
                     let! copied = decide ctx Autonomy.Full copy ct
@@ -483,7 +672,9 @@ let private integration =
                                     {
                                         name = "docs"
                                         readOnly = true
-                                        transport = McpTransport.Http "https://docs.example"
+                                        timeoutMs = None
+                                        required = false
+                                        transport = McpTransport.Http("https://docs.example", None, [])
                                     }
                                 ]
                         }
@@ -552,9 +743,6 @@ let private integration =
                             "rm -rf /prefix*"
                             "rm -rf ~/*.*"
                             "rm -rf $HOME/?foo"
-                            "crontab -e"
-                            "launchctl load x"
-                            "systemctl --user start x"
                             "cat ~/'.ssh'/file"
                             "cat 'with spaces/keys/k'"
                             "cat 'with'\" spaces\"/keys/k"
@@ -568,7 +756,6 @@ let private integration =
                             "cat data,@a:b/id_rsa"
                             "curl --data-binary @/etc/passwd"
                             "cat $HOME/.s\\sh/id"
-                            "eval $x"
                         ] do
                         Expect.isError (check (exec cmd)) cmd
 
@@ -684,6 +871,292 @@ let private integration =
                     Environment.SetEnvironmentVariable("HOME", saved)
             }
 
+            scenario "Git metadata writes are denied for edits and direct shell operands under either spelling"
+            <| fun dir _ ctx _ ->
+                task {
+                    let git = dir.Dir "repo/.git"
+                    Directory.CreateSymbolicLink(dir.Path "repo/alias", git) |> ignore
+
+                    File.CreateSymbolicLink(dir.Path "repo/.git/out", dir.Write "repo/ordinary" "data")
+                    |> ignore
+
+                    for mode in [ Autonomy.Auto; Autonomy.Full; Autonomy.Ask ] do
+                        for path in
+                            [
+                                ".git"
+                                ".git/HEAD"
+                                ".git/index"
+                                ".git/config.worktree"
+                                ".git/hooks/pre-commit"
+                                "alias/HEAD"
+                                ".git/out"
+                            ] do
+                            for act in
+                                [
+                                    ToolAction.Edit(EditRequest.Create(path, "data"))
+                                    ToolAction.Edit(EditRequest.Delete path)
+                                    shell ctx.workspaceRoot $"curl https://example.test -o {path}"
+                                ] do
+                                let! denied = decide ctx mode act ct
+                                Expect.isTrue denied.verdict.IsDeny path
+
+                    for mode in [ Autonomy.Auto; Autonomy.Full ] do
+                        for act in
+                            [
+                                ToolAction.ReadText(".git/HEAD", None, None)
+                                shell ctx.workspaceRoot "cat .git/HEAD"
+                                shell ctx.workspaceRoot "/bin/cat .git/HEAD"
+                            ] do
+                            let! allowed = decide ctx mode act ct
+                            Expect.isTrue allowed.verdict.IsAllow "ordinary metadata read"
+
+                    let! redirected =
+                        decide ctx Autonomy.Full (shell ctx.workspaceRoot "echo data > .git") ct
+
+                    Expect.isTrue redirected.verdict.IsDeny "cannot replace gitfile"
+                }
+
+            scenario "unquoted backtick substitutions cannot inherit a reader's permission to write"
+            <| fun _ _ ctx _ ->
+                task {
+                    let exec = shell ctx.workspaceRoot
+
+                    for cmd in
+                        [
+                            "cat `rm -rf .git`"
+                            "cat `rm -rf ../extra/file`"
+                            "cat `rm -rf $GALATEA_SHARED/peer/file`"
+                        ] do
+                        let! denied = decide ctx Autonomy.Full (exec cmd) ct
+                        Expect.isTrue denied.verdict.IsDeny cmd
+
+                    for mode in [ Autonomy.Auto; Autonomy.Ask ] do
+                        let! denied = decide ctx mode (exec "curl https://example.test && `rm -rf .git`") ct
+                        Expect.isTrue (denied.plan.IsDirect && denied.verdict.IsDeny) "no escalation around .git"
+
+                    let! quoted = decide ctx Autonomy.Full (exec "cat '`rm -rf .git`'") ct
+                    Expect.isTrue quoted.verdict.IsAllow "single quoted text stays opaque"
+                }
+
+            scenario "nested read-only operands and outgoing symlinks are protected on every direct route"
+            <| fun dir _ ctx _ ->
+                task {
+                    let locked = dir.Dir "repo/locked"
+                    let alias = Directory.CreateSymbolicLink(dir.Path "locked-alias", locked)
+
+                    File.CreateSymbolicLink(dir.Path "extra/escape", dir.Write "repo/ordinary" "data")
+                    |> ignore
+
+                    for root in [ locked; alias.FullName ] do
+                        let scoped =
+                            { ctx with
+                                addDirs = (root, true) :: ctx.addDirs
+                            }
+
+                        let unavailable =
+                            { scoped with
+                                sandbox = Task.FromResult(SandboxAvailability.Unavailable "test")
+                            }
+
+                        for mode in [ Autonomy.Full; Autonomy.Auto; Autonomy.Ask ] do
+                            for cmd in [ "rm -rf locked"; "rm ../extra/escape" ] do
+                                let action = shell ctx.workspaceRoot cmd
+                                let! direct = decide unavailable mode action ct
+                                Expect.isTrue (direct.plan.IsDirect && direct.verdict.IsDeny) cmd
+
+                                let! escalated =
+                                    decide scoped mode (shell ctx.workspaceRoot ("git push && " + cmd)) ct
+
+                                Expect.isTrue (escalated.plan.IsDirect && escalated.verdict.IsDeny) cmd
+
+                                if mode <> Autonomy.Full then
+                                    let! local = decide scoped mode action ct
+                                    Expect.isTrue local.plan.IsConfined "local commands retain OS enforcement"
+
+                            let! edit =
+                                decide scoped mode (ToolAction.Edit(EditRequest.Delete "../extra/escape")) ct
+
+                            Expect.isTrue edit.verdict.IsDeny "protect the symlink itself"
+                }
+
+            scenario "direct shell operands respect read-only extra directories"
+            <| fun dir _ ctx _ ->
+                task {
+                    Directory.CreateSymbolicLink(dir.Path "repo/alias", dir.Path "extra") |> ignore
+
+                    for mode in [ Autonomy.Full; Autonomy.Auto; Autonomy.Ask ] do
+                        for cmd in
+                            [
+                                "curl https://example.test -o ../extra/file"
+                                "curl host > alias/file"
+                                "git push && rm -rf ../extra/file"
+                            ] do
+                            let! denied = decide ctx mode (shell ctx.workspaceRoot cmd) ct
+                            Expect.isTrue denied.plan.IsDirect cmd
+                            Expect.isTrue denied.verdict.IsDeny cmd
+
+                    let! removed =
+                        decide ctx Autonomy.Full (shell ctx.workspaceRoot "rm -rf ../extra/file") ct
+
+                    Expect.isTrue removed.verdict.IsDeny "direct rm"
+                    let! read = decide ctx Autonomy.Full (shell ctx.workspaceRoot "cat ../extra/file") ct
+                    Expect.isTrue read.verdict.IsAllow "read allowed"
+                }
+
+            scenario
+                "system references can run confined while protected paths and destructive operations require approval"
+            <| fun _ _ ctx _ ->
+                task {
+                    let ctx =
+                        { ctx with
+                            gitDirtyFiles = fun _ -> failtest "unexpected review"
+                        }
+
+                    let exec = shell ctx.workspaceRoot
+
+                    for cmd in [ "cat /usr/share/data"; "cat /private/usr/lib/data" ] do
+                        let! result = decide ctx Autonomy.Auto (exec cmd) ct
+                        Expect.isTrue (result.plan.IsConfined && result.verdict.IsAllow) cmd
+
+                    for act in
+                        [
+                            exec "env -i rm /usr/bin/tool"
+                            exec "env - rm /usr/bin/tool"
+                            exec "env --unset FOO rm /usr/bin/tool"
+                            exec "env --chdir . rm /usr/bin/tool"
+                            exec "env -uFOO rm /usr/bin/tool"
+                            exec "env -C. rm /usr/bin/tool"
+                            exec "env -i0 rm /usr/bin/tool"
+                            exec "env -0i rm /usr/bin/tool"
+                            exec "env -i0u FOO rm /usr/bin/tool"
+                            exec "env --null rm /usr/bin/tool"
+                            exec "</dev/null rm /usr/bin/tool"
+                            exec "2>/dev/null rm /usr/bin/tool"
+                            exec "echo `cat .git/config`"
+                            exec "echo `rm /usr/bin/tool`"
+                            exec "/bin/rm /opt/file"
+                            exec "echo test > /lib/file"
+                            exec "echo test >| /lib/file"
+                            exec "curl https://example.test >| /bin/file"
+                            exec "curl https://example.test >& /bin/file"
+                            exec "curl host -o /bin/file"
+                            exec "cat /etc/passwd"
+                            exec "cat /private/etc/passwd"
+                            exec "cat /System/file"
+                            exec "cat /proc/self/status"
+                            exec "cat /dev/fd/1"
+                            exec "cat .git/config"
+                            exec "cat .git/hooks/post-merge"
+                            ToolAction.Edit(EditRequest.Delete "/usr/bin/file")
+                            spawn "/usr/bin"
+                        ] do
+                        let! result = decide ctx Autonomy.Auto act ct
+                        expectAsk result
+                        Expect.equal (getString "source" (JsonElement.Parse(Array.last (log ctx)))) "static" "no model"
+                }
+
+            scenario "local and opaque shell commands never acquire direct execution or trigger review"
+            <| fun _ _ ctx _ ->
+                task {
+                    let ctx =
+                        { ctx with
+                            gitDirtyFiles = fun _ -> failtest "unexpected review"
+                        }
+
+                    for cmd in
+                        [
+                            "git status"
+                            "git diff"
+                            "git log"
+                            "git show HEAD"
+                            "git rev-parse HEAD"
+                            "git ls-files"
+                            "dotnet build --no-restore"
+                            "dotnet test --no-build"
+                            "make"
+                            "pytest"
+                            "echo git commit"
+                            "cat file"
+                            "python3 script.py"
+                            "/usr/bin/python3 -c 'print(1)'"
+                            "/bin/sh -c 'echo ok'"
+                            "PATH=/usr/bin:/bin make"
+                            "env FOO=1 /usr/bin/git status"
+                            "printf '%s' 'git push' | sh"
+                            "sh -c 'curl https://example.test'"
+                            "c\\url host"
+                            "eval $x"
+                            "some-unknown"
+                        ] do
+                        for mode in [ Autonomy.Auto; Autonomy.Ask; Autonomy.Full ] do
+                            let! d = decide ctx mode (shell ctx.workspaceRoot cmd) ct
+                            Expect.equal d.verdict.IsAllow (mode <> Autonomy.Ask) cmd
+                            Expect.equal d.plan.IsConfined (mode <> Autonomy.Full) cmd
+
+                    for mode in [ Autonomy.Ask; Autonomy.Auto ] do
+                        let exec = shell ctx.workspaceRoot "unknown"
+
+                        let! unavailable =
+                            decide
+                                { ctx with
+                                    sandbox = Task.FromResult(SandboxAvailability.Unavailable "userns")
+                                }
+                                mode
+                                exec
+                                ct
+
+                        expectAsk unavailable
+                        Expect.isTrue unavailable.plan.IsDirect "explicit approval required"
+                        Expect.stringContains (string unavailable.verdict) "userns" "probe reason"
+
+                        let pty = shellWithPty true ctx.workspaceRoot "unknown"
+                        let! unsupported = decide { ctx with ptySafe = fun () -> false } mode pty ct
+                        expectAsk unsupported
+                        Expect.stringContains (string unsupported.verdict) "non-PTY" "specific refusal"
+                }
+            scenario "explicit escalations use the same read-only reviewer and direct plan"
+            <| fun dir server ctx _ ->
+                task {
+                    let exec = shell ctx.workspaceRoot
+                    let external = dir.Dir "other"
+
+                    for act in
+                        [
+                            exec "git commit"
+                            exec "/usr/bin/git commit"
+                            exec "PATH=/usr/bin:/bin /usr/bin/git push"
+                            exec "env FOO=1 git commit"
+                            exec "env - /usr/bin/git commit"
+                            exec "env --unset FOO /usr/bin/git commit"
+                            exec "env -i0u FOO /usr/bin/git commit"
+                            exec "2>/dev/null </dev/null /usr/bin/git commit"
+                            exec "/usr/bin/env -i /usr/bin/git --git-dir=.git commit"
+                            exec "/usr/bin/env -u BAR curl https://example.test"
+                            exec "env -u BAR curl host"
+                            exec "env -i -0 --ignore-environment --unset=BAR --chdir=. -C . -- FOO=1 /usr/bin/git push"
+                            exec "git -C src -c name=value --git-dir=.git --no-pager push"
+                            exec "git --work-tree src --bare fetch"
+                            exec "curl https://example.test"
+                            exec "wget host"
+                            exec "uv pip install pkg"
+                            exec "dotnet restore"
+                            exec "tool ssh://host"
+                            exec "cat ../other/file"
+                            exec "cat /var/data/file"
+                            shell external "pwd"
+                            ToolAction.ReadList external
+                            ToolAction.Edit(EditRequest.Delete "../other/file")
+                        ] do
+                        let pending = decide ctx Autonomy.Auto act ct
+                        let! body = exchange server allow
+                        Expect.stringContains body "quick" "reviewer"
+                        let! decision = pending
+                        Expect.isTrue decision.plan.IsDirect "same direct plan"
+                        Expect.equal decision.verdict ReviewVerdict.Allow "model consent"
+                        let! ask = decide ctx Autonomy.Ask act ct
+                        expectAsk ask
+                        Expect.isTrue ask.plan.IsDirect "manual consent"
+                }
             scenario "read-only addDirs, external paths and mutating MCP calls need review"
             <| fun dir server ctx _ ->
                 task {
@@ -766,7 +1239,9 @@ let private integration =
                         }
 
                     let act =
-                        shell ctx.workspaceRoot ("echo " + String.replicate 3 (String('x', 3000) + " ") + "omittedTail")
+                        shell
+                            ctx.workspaceRoot
+                            ("git commit -m " + String.replicate 3 (String('x', 3000) + " ") + "omittedTail")
 
                     let pending = decide ctx Autonomy.Auto act ct
                     let! body = exchange server allow
@@ -827,6 +1302,11 @@ let private integration =
                     use doc = JsonDocument.Parse body
                     Expect.equal (getString "model" doc.RootElement) "quick" "review model"
                     Expect.equal (getList "tools" (getString "name") doc.RootElement) [ "read" ] "only read"
+
+                    Expect.isFalse
+                        (body.Contains("web_search", StringComparison.Ordinal))
+                        "review disables hosted search"
+
                     let prompt = getList "input" (getList "content" (getString "text")) doc.RootElement
 
                     Expect.stringContains
@@ -894,7 +1374,7 @@ let private integration =
                     let! result = pending
                     Expect.equal result.verdict ReviewVerdict.Allow "approved"
                     Expect.equal (List.map _.canonicalPath result.inspected) paths "all inspected"
-                    let verify () = verifyInspectedFiles result.inspected
+                    let verify () = verifyInspectedFiles result
                     Expect.isOk (verify ()) "unchanged"
 
                     for path in paths do
@@ -1033,7 +1513,7 @@ let private integration =
                             workspaceRoot = dir.Path "var/repo"
                         }
 
-                    let act = shell ctx.workspaceRoot "./run.sh"
+                    let act = shell ctx.workspaceRoot "git commit -m reviewed"
                     File.CreateSymbolicLink(dir.Path "var/repo/link", file) |> ignore
                     Directory.CreateSymbolicLink(dir.Path "var/repo/linkdir", folder) |> ignore
                     let pending = decide ctx Autonomy.Auto act ct
@@ -1048,7 +1528,7 @@ let private integration =
                     let inspected = List.exactlyOne result.inspected
                     Expect.equal inspected.requestedPath (dir.Path "var/repo/folder/file") "spelling preserved"
                     Expect.equal inspected.canonicalPath file "physical target"
-                    let verify () = verifyInspectedFiles result.inspected
+                    let verify () = verifyInspectedFiles result
                     Expect.isOk (verify ()) "unchanged alias"
 
                     File.Move(file, file + ".orig")

@@ -54,21 +54,9 @@ module internal Api =
         }
 
     let writeModels w (models: ModelInfo list) =
-        objects w "models" models (fun w m ->
-            str w "name" m.name
-            str w "provider" m.provider
-            str w "model" m.model)
+        objects w "models" models Config.writeModel
 
-    let models e =
-        getList
-            "models"
-            (fun m ->
-                {
-                    name = getString "name" m
-                    provider = getString "provider" m
-                    model = getString "model" m
-                })
-            e
+    let models e = getList "models" Config.parseModel e
 
     let private writeStatus w status =
         str

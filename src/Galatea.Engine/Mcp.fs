@@ -15,6 +15,14 @@ type McpToolInfo =
         readOnly: bool
     }
 
+type McpSearchError = { server: string; error: string }
+
+type McpSearchResult =
+    {
+        tools: McpToolInfo list
+        errors: McpSearchError list
+    }
+
 open System.Collections.Generic
 open System.IO
 open System.Net.Http
@@ -28,7 +36,6 @@ open ModelContextProtocol.Protocol
 
 module private Mcp =
     let limit = 4 * 1024 * 1024
-    let timeout = TimeSpan.FromSeconds 15.
     let refuse reason = raise (InvalidDataException reason)
 
     // Enforce the bound before the SDK can buffer an unterminated line or a chunked response.
@@ -79,9 +86,16 @@ module private Mcp =
 
             base.Dispose disposing
 
-    type Handler(endpoint: Uri, headers: (string * string) list) =
+    type Handler(endpoint: Uri, headers: (string * string) list, timeout) =
         inherit
-            DelegatingHandler(new SocketsHttpHandler(AllowAutoRedirect = false, UseCookies = false, UseProxy = false))
+            DelegatingHandler(
+                new SocketsHttpHandler(
+                    ConnectTimeout = timeout,
+                    AllowAutoRedirect = false,
+                    UseCookies = false,
+                    UseProxy = false
+                )
+            )
 
         member private _.Send(request, ct) = base.SendAsync(request, ct)
 
@@ -115,7 +129,7 @@ module private Mcp =
                     return raise ex
             }
 
-    let http home name url bearer headers =
+    let http home name url bearer headers timeout =
         let uri = Uri(url, UriKind.Absolute)
 
         if
@@ -134,20 +148,12 @@ module private Mcp =
                 | CredentialSource.Environment _ -> raw.Trim(' ')
 
             if
-                value.Length = 0
-                || value.Length > 16384
-                || not (String.forall (fun c -> c >= minChar && c <= '~') value)
+                not (Config.validHeaderValue value)
+                || String.exists (fun c -> c < minChar) value
             then
                 refuse "Invalid MCP credential."
 
             value
-
-        let reserved =
-            """host authorization cookie connection transfer-encoding proxy-authorization upgrade te trailer
-               content-type content-length content-encoding accept mcp-session-id mcp-protocol-version"""
-                .Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-
-        let names = HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
         let values =
             [
@@ -155,17 +161,9 @@ module private Mcp =
                 | Some source -> "Authorization", "Bearer " + credential '!' source
                 | None -> ()
                 for key, source in headers do
-                    if
-                        not (names.Add key)
-                        || names.Count > 32
-                        || key.Length = 0
-                        || key.Length > 128
-                        || not (String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '-' || c = '_') key)
-                        || Array.contains (key.ToLowerInvariant()) reserved
-                    then
-                        refuse "Invalid MCP header."
-
-                    key, credential ' ' source
+                    match source with
+                    | McpHeader.Secret secret -> key, credential ' ' secret
+                    | McpHeader.Value value -> key, value
             ]
 
         let settings =
@@ -177,13 +175,20 @@ module private Mcp =
                 ConnectionTimeout = timeout
             )
 
-        let http = new HttpClient(new Handler(uri, values), Timeout = timeout)
+        let http = new HttpClient(new Handler(uri, values, timeout), Timeout = timeout)
         let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
         transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask())
 
-    let stdio command args ct =
+    let stdio command args allowlist ct =
         task {
-            let! launch = Process.spawnSeparate command args limit ct
+            let env =
+                (Config.currentLaunchEnv (), allowlist)
+                ||> List.fold (fun env key ->
+                    match Environment.GetEnvironmentVariable key with
+                    | null -> env
+                    | value -> Map.add key value env)
+
+            let! launch = Process.spawnSeparate command args env limit ct
             let stdin, stdout, close = launch |> Result.defaultWith refuse
             let bounded = new BoundedStream(stdout, true, stdout.Dispose)
             return StreamClientTransport(stdin, bounded) :> IClientTransport, close
@@ -205,21 +210,18 @@ module private Mcp =
                     let name = server.ToolPrefix + tool.Name
                     let schema = tool.InputSchema.GetRawText()
                     let description = tool.Description |> Option.ofObj |> Option.defaultValue ""
-                    size <- size + schema.Length + description.Length
+                    let schemaSize = Encoding.UTF8.GetByteCount schema
+                    size <- size + schemaSize + Encoding.UTF8.GetByteCount description
 
                     if
                         name.Length > 64
                         || not (Config.validMcpName tool.Name && names.Add name)
                         || tool.InputSchema.ValueKind <> JsonValueKind.Object
-                        || schema.Length > 65536
+                        || schemaSize > 65536
                         || size > limit
                         || tools.Count >= 1024
                     then
                         refuse "Invalid or oversized MCP tool catalog."
-
-                    // Apply the same flat-schema contract before publishing a frozen tool.
-                    writeBytes (fun w -> ProviderCommon.schema w "inputSchema" { name = name; schema = schema })
-                    |> ignore
 
                     tools.Add
                         {
@@ -315,6 +317,7 @@ module private Mcp =
         }
 
     type Server(home, server: McpServerConfig, stopped: CancellationToken) =
+        let timeout = TimeSpan.FromMilliseconds(int64 (defaultArg server.timeoutMs 15000))
         let gate = new SemaphoreSlim(1, 1)
         let mutable session: (McpClient * (unit -> Task)) option = None
 
@@ -336,10 +339,9 @@ module private Mcp =
             task {
                 let! transport, release =
                     match server.transport with
-                    | McpTransport.Stdio(command, args) -> stdio command args ct
-                    | McpTransport.Http url -> Task.FromResult(http home server.name url None [])
-                    | McpTransport.AuthenticatedHttp(url, bearer, headers) ->
-                        Task.FromResult(http home server.name url bearer headers)
+                    | McpTransport.Stdio(command, args, env) -> stdio command args env ct
+                    | McpTransport.Http(url, bearer, headers) ->
+                        Task.FromResult(http home server.name url bearer headers timeout)
 
                 let mutable started = None
 
@@ -353,8 +355,7 @@ module private Mcp =
                         let first, last =
                             match server.transport with
                             | McpTransport.Stdio _ -> release, disposeClient
-                            | McpTransport.Http _
-                            | McpTransport.AuthenticatedHttp _ -> disposeClient, release
+                            | McpTransport.Http _ -> disposeClient, release
 
                         use _cleanup =
                             { new IAsyncDisposable with
@@ -414,8 +415,7 @@ module private Mcp =
                     gate.Release() |> ignore
             }
 
-        member _.Name = server.name
-        member _.Tools = tools |> Option.defaultValue []
+        member _.Config = server
 
         member _.Run
             (
@@ -454,6 +454,11 @@ module private Mcp =
                     releaseUser ()
             }
 
+        member this.Catalog ct =
+            match tools with
+            | Some snapshot -> Task.FromResult(Ok snapshot)
+            | None -> this.Run(ct, fun _ snapshot _ -> Task.FromResult(Ok snapshot))
+
         // The owner cancels admission and all waiters before closing.
         member _.Close() =
             task {
@@ -474,7 +479,7 @@ type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
         let root = lazy (Option.defaultWith Config.galateaHome home)
 
         if not (Config.validMcpServers config.mcpServers) then
-            invalidArg "config" "Invalid or duplicate MCP server name."
+            invalidArg "config" "Invalid MCP server configuration."
 
         config.mcpServers
         |> List.map (fun s -> Mcp.Server(root.Value, s, stopped.Token))
@@ -489,38 +494,65 @@ type McpManager(config: AppConfig, ?filesDir: string, ?home: string) =
             }
             :> Task)
 
-    member _.Discover(ct: CancellationToken) =
+    member _.SearchTools
+        (query: string, serverFilter: string option, maxResults: int, readOnlyOnly: bool, ct: CancellationToken)
+        =
         task {
-            let all = ResizeArray<McpToolInfo>()
-            let mutable error = None
+            ct.ThrowIfCancellationRequested()
 
-            for server in servers do
-                if error.IsNone then
-                    let! result = server.Run(ct, fun _ tools _ -> Task.FromResult(Ok tools))
+            let targets =
+                servers
+                |> List.filter (fun s ->
+                    (not readOnlyOnly || s.Config.readOnly)
+                    && Option.forall ((=) s.Config.name) serverFilter)
 
-                    match result with
-                    | Ok tools -> all.AddRange tools
-                    | Error e -> error <- Some e
+            if maxResults < 1 || maxResults > 64 then
+                return Error "max_results must be between 1 and 64."
+            elif serverFilter.IsSome && targets.IsEmpty then
+                return Error "Unknown or ineligible MCP server."
+            else
+                let! catalogs = targets |> List.map (fun s -> s.Catalog ct) |> Task.WhenAll
+                ct.ThrowIfCancellationRequested()
+                let hits = ResizeArray<McpToolInfo>()
+                let errors = ResizeArray<McpSearchError>()
+                let mutable failure = None
 
-            return
-                match error with
-                | Some e -> Error e
-                | None -> Ok(List.ofSeq all)
+                let matches (s: string) =
+                    s.Contains(query, StringComparison.OrdinalIgnoreCase)
+
+                for server, catalog in Seq.zip targets catalogs do
+                    match catalog with
+                    | Error reason when server.Config.required || serverFilter.IsSome ->
+                        failure <- Some $"MCP server '{server.Config.name}': {reason}"
+                    | Error reason ->
+                        errors.Add
+                            {
+                                server = server.Config.name
+                                error = reason
+                            }
+                    | Ok tools ->
+                        for tool in tools do
+                            if
+                                hits.Count < maxResults
+                                && (matches tool.qualifiedName || matches tool.description)
+                            then
+                                hits.Add tool
+
+                return
+                    match failure with
+                    | Some reason -> Error reason
+                    | None ->
+                        Ok
+                            {
+                                tools = List.ofSeq hits
+                                errors = List.ofSeq errors
+                            }
         }
-
-    member _.SearchTools(query: string, maxResults: int) =
-        let matches (s: string) =
-            s.Contains(query, StringComparison.OrdinalIgnoreCase)
-
-        servers
-        |> List.collect _.Tools
-        |> List.filter (fun t -> matches t.qualifiedName || matches t.description)
-        |> List.truncate (max 0 maxResults)
 
     member _.CallTool(qualifiedName: string, arguments: JsonElement, ct: CancellationToken, ?filesDir: string) =
         match
             Config.mcpServerForTool config.mcpServers qualifiedName
-            |> Option.bind (fun target -> servers |> List.tryFind (fun server -> server.Name = target.name)),
+            |> Option.bind (fun target -> servers |> List.tryFind (fun server -> server.Config.name = target.name)),
             Mcp.arguments arguments
         with
         | None, _ -> Task.FromResult(Error "Unknown MCP server.")

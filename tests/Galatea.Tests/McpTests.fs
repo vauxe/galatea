@@ -20,6 +20,8 @@ let private settings transport =
             [
                 {
                     name = "local"
+                    timeoutMs = None
+                    required = false
                     transport = transport
                     readOnly = true
                 }
@@ -39,14 +41,25 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion": "2025-11-25", "serverInfo": {"name":"test","version":"1"}, "capabilities":{"tools":{}}}
     elif method == "tools/list":
+        if sys.argv[2] == "wait":
+            continue
+        if sys.argv[2].startswith("peer:"):
+            import time
+            while not os.path.exists(sys.argv[2][5:]):
+                time.sleep(0.01)
         if sys.argv[2] == "oversize":
             print("z" * 4200000, end="", flush=True)
             continue
         with open(sys.argv[1], "a") as f:
             print("discovery", file=f)
         result = {"tools":[{"name":"echo","description":"Repeat input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}},"annotations":{"readOnlyHint":False}}]}
-        if sys.argv[2] == "ref":
-            result["tools"][0]["inputSchema"]["properties"]["text"] = {"$ref":"#/$defs/text"}
+        if sys.argv[2] in ("ref", "large-schema"):
+            schema = result["tools"][0]["inputSchema"]
+            schema["properties"]["text"] = {"$ref":"#/$defs/text"}
+            if sys.argv[2] == "large-schema":
+                for i in range(500):
+                    schema["properties"]["field" + str(i)] = {"type":"string","description":"x" * 50}
+                schema["$defs"] = {"text":{"type":"string","description":"schema tail marker"}}
     elif method == "tools/call":
         args = msg["params"]["arguments"]
         text = args["text"]
@@ -63,6 +76,8 @@ for line in sys.stdin:
             import subprocess
             subprocess.Popen(["sleep", "10"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             text = "leader" if os.getsid(0) == os.getpid() else "shared"
+        if text == "allow":
+            text = os.environ.get("GALATEA_MCP_TEST_TOKEN", "") + ":" + os.environ.get("GALATEA_MCP_NOT_LISTED", "")
         if text == "env":
             text = "clean" if "PATH" in os.environ and "GALATEA_MCP_TEST_TOKEN" not in os.environ else "leak"
         if text == "large":
@@ -84,18 +99,20 @@ for line in sys.stdin:
 """
 
 let internal stdio path mode =
-    McpTransport.Stdio("python3", [ "-I"; "-S"; "-u"; "-c"; script; path; mode ])
+    McpTransport.Stdio("python3", [ "-I"; "-S"; "-u"; "-c"; script; path; mode ], [])
 
 let private echo = "mcp__local__echo"
+
+let private search (manager: McpManager) =
+    manager.SearchTools("", Some "local", 32, false, ct)
 
 let private noServers =
     testCaseTask "unconfigured discovery and search are empty"
     <| fun () ->
         task {
             use manager = new McpManager(defaults)
-            let! discovered = manager.Discover ct
-            Expect.equal discovered (Ok []) "no tools"
-            Expect.isEmpty (manager.SearchTools("", 10)) "no search hits"
+            let! discovered = manager.SearchTools("", None, 32, false, ct)
+            Expect.equal discovered (Ok { tools = []; errors = [] }) "no tools"
             let! unknown = manager.CallTool(echo, JsonElement.Parse("{}"), ct)
             Expect.isError unknown "no server"
         }
@@ -123,16 +140,17 @@ let private local =
             let marker, files = dir.Path "started", dir.Path "files"
             let cfg = settings (stdio marker "normal")
             use manager = new McpManager(cfg, filesDir = files)
-            Expect.isEmpty (manager.SearchTools("echo", 1)) "search never starts a server"
             Expect.isFalse (File.Exists marker) "no startup before first use"
-            let! snapshots = [ manager.Discover ct; manager.Discover ct ] |> Task.WhenAll
-            let info = snapshots[0] |> ok |> List.exactlyOne
+            let! snapshots = [ search manager; search manager ] |> Task.WhenAll
+            let info = (ok snapshots[0]).tools |> List.exactlyOne
             Expect.equal snapshots[1] snapshots[0] "same snapshot"
             Expect.equal (info.serverName, info.toolName, info.qualifiedName) ("local", "echo", echo) "names"
             Expect.isTrue info.readOnly "config takes precedence over annotations"
             Expect.stringContains info.inputSchema "properties" "schema"
-            Expect.equal (manager.SearchTools("REPEAT", 1)) [ info ] "search description"
-            Expect.isEmpty (manager.SearchTools("echo", 0)) "search cap"
+            let! found = manager.SearchTools("REPEAT", None, 1, false, ct)
+            Expect.equal (ok found).tools [ info ] "search description"
+            let! invalid = manager.SearchTools("echo", None, 0, false, ct)
+            Expect.isError invalid "search cap"
 
             let! roundTrip =
                 manager.CallTool(echo, JsonElement.Parse("""{"text":"hi there!"}"""), ct)
@@ -166,7 +184,7 @@ let private local =
             let! interrupted = hanging
             Expect.isError interrupted "dispose cancels pending call"
             Expect.isTrue child.HasExited "server reaped"
-            let! closed = manager.Discover ct
+            let! closed = search manager
             Expect.isError closed "no resurrection"
         }
 
@@ -182,7 +200,7 @@ let private http =
 
             let config =
                 sprintf
-                    """{"mcpServers":[{"name":"local","transport":"http","url":"%s","bearer":{"env":"GALATEA_MCP_TEST_TOKEN"},"headers":[{"name":"X-Api-Key","key_file":"remote"}]}]}"""
+                    """{"mcpServers":[{"name":"local","transport":"http","url":"%s","bearer":{"env":"GALATEA_MCP_TEST_TOKEN"},"headers":[{"name":"X-Api-Key","key_file":"remote"},{"name":"X-Client","value":"Galatea Test"}]}]}"""
                     url
                 |> bytes
                 |> Config.parseConfig
@@ -220,6 +238,7 @@ let private http =
 
                 equalHeader request "Authorization" "Bearer test-value"
                 equalHeader request "X-Api-Key" "Token secret"
+                equalHeader request "X-Client" "Galatea Test"
                 Expect.isNull request.Request.Headers["Cookie"] "cookies disabled"
                 request.Response.Headers.Add("Set-Cookie", "untrusted=1")
 
@@ -231,11 +250,11 @@ let private http =
 
             let! response = pending
             Expect.equal (ok response).content "response" "round trip"
-            let! discovered = manager.Discover ct
-            Expect.isFalse (List.exactlyOne (ok discovered)).readOnly "hint cannot grant authority"
+            let! discovered = search manager
+            Expect.isFalse (List.exactlyOne (ok discovered).tools).readOnly "hint cannot grant authority"
             File.SetUnixFileMode(key, enum<UnixFileMode> 0o644)
             use other = new McpManager(config, home = dir.Root)
-            let! refused = (other.Discover ct).WaitAsync Fixtures.timeout
+            let! refused = (search other).WaitAsync Fixtures.timeout
             Expect.isError refused "reject nonprivate key file"
         }
 
@@ -271,13 +290,97 @@ let tests =
                 [
                     testSequenced local
                     testSequenced http
+                    testSequenced (
+                        withToken "stdio receives only explicitly forwarded extra variables" (fun () ->
+                            task {
+                                use dir = new TempDir()
+
+                                let cfg =
+                                    settings (
+                                        McpTransport.Stdio(
+                                            "python3",
+                                            [ "-I"; "-S"; "-u"; "-c"; script; dir.Path "start"; "normal" ],
+                                            [ "GALATEA_MCP_TEST_TOKEN" ]
+                                        )
+                                    )
+
+                                let saved = Environment.GetEnvironmentVariable "GALATEA_MCP_NOT_LISTED"
+
+                                try
+                                    Environment.SetEnvironmentVariable("GALATEA_MCP_NOT_LISTED", "private")
+                                    use manager = new McpManager(cfg)
+                                    let! result = manager.CallTool(echo, JsonElement.Parse("""{"text":"allow"}"""), ct)
+                                    Expect.equal (ok result).content "test-value:" "only allowlisted token"
+                                finally
+                                    Environment.SetEnvironmentVariable("GALATEA_MCP_NOT_LISTED", saved)
+                            })
+                    )
+                    testCaseTask
+                        "parallel discovery isolates optional deadlines and fails required or explicitly selected servers"
+                    <| fun () ->
+                        task {
+                            use dir = new TempDir()
+
+                            let server name mode =
+                                { (settings (stdio (dir.Path name) mode)).mcpServers.Head with
+                                    name = name
+                                    timeoutMs = Some 3000
+                                }
+
+                            let left = server "left" ("peer:" + dir.Path "right")
+                            let right = server "right" ("peer:" + dir.Path "left")
+
+                            let slow =
+                                { server "slow" "wait" with
+                                    timeoutMs = Some 500
+                                }
+
+                            let writer =
+                                { server "writer" "normal" with
+                                    readOnly = false
+                                }
+
+                            let cfg =
+                                { defaults with
+                                    mcpServers = [ left; slow; right; writer ]
+                                }
+
+                            use manager = new McpManager(cfg)
+                            let! found = manager.SearchTools("", None, 32, true, ct).WaitAsync(Fixtures.timeout)
+                            let response = ok found
+
+                            Expect.equal
+                                (response.tools |> List.map _.serverName)
+                                [ "left"; "right" ]
+                                "both start before either replies"
+
+                            Expect.equal (response.errors |> List.map _.server) [ "slow" ] "single failure"
+                            Expect.stringContains response.errors.Head.error "timed out" "configured deadline"
+                            Expect.isFalse (File.Exists(dir.Path "writer")) "read-only search skips writes"
+                            let! limited = manager.SearchTools("", Some "left", 1, true, ct)
+                            Expect.equal (ok limited).tools [ response.tools.Head ] "target only"
+
+                            for name in [ "slow"; "writer"; "missing" ] do
+                                let! targeted = manager.SearchTools("", Some name, 32, true, ct)
+                                Expect.isError targeted name
+
+                            use required =
+                                new McpManager(
+                                    { cfg with
+                                        mcpServers = [ { slow with required = true }; server "healthy" "normal" ]
+                                    }
+                                )
+
+                            let! failure = required.SearchTools("", None, 32, false, ct)
+                            Expect.isError failure "required failure"
+                        }
                     testCaseTask "cancelling one outstanding RPC keeps the shared transport alive"
                     <| fun () ->
                         task {
                             use dir = new TempDir()
                             let marker = dir.Path "started"
                             use manager = new McpManager(settings (stdio marker "normal"))
-                            let! _ = manager.Discover ct
+                            let! _ = search manager
                             use stop = new CancellationTokenSource()
 
                             let waiting =
@@ -313,7 +416,7 @@ let tests =
                                     .CallTool(echo, JsonElement.Parse(sprintf """{"text":"%s"}""" text), ct)
                                     .WaitAsync(Fixtures.timeout)
 
-                            let! _ = manager.Discover ct
+                            let! _ = search manager
                             let pid = File.ReadLines marker |> Seq.head
                             // The server holds successful replies in pairs but returns errors immediately.
                             let sibling = call "pid"
@@ -357,7 +460,7 @@ let tests =
 
                             let! started = call "descendant"
                             Expect.equal (ok started).content "leader" "dedicated session"
-                            let tools = manager.SearchTools("", 10)
+                            let! tools = search manager
 
                             use child =
                                 Diagnostics.Process.GetProcessById(int (File.ReadLines marker |> Seq.head))
@@ -365,7 +468,8 @@ let tests =
                             let! crashed = call "crash"
                             Expect.isError crashed "failed action is never replayed"
                             Expect.isTrue child.HasExited "leader reaped before returning"
-                            Expect.equal (manager.SearchTools("", 10)) tools "snapshot retained"
+                            let! retained = search manager
+                            Expect.equal retained tools "snapshot retained"
                             let! again = call "again"
                             Expect.equal (ok again).content "again" "subsequent call reconnects"
                             let lines = File.ReadAllLines marker
@@ -374,14 +478,13 @@ let tests =
                             let! _ = call "descendant"
                             do! manager.DisposeAsync().AsTask().WaitAsync(Fixtures.timeout)
                         }
-                    testCaseTask "discovery rejects nested schema references"
+                    testCaseTask "discovery preserves nested schema references"
                     <| fun () ->
                         task {
                             use dir = new TempDir()
                             use manager = new McpManager(settings (stdio (dir.Path "started") "ref"))
-                            let! result = manager.Discover(ct).WaitAsync(Fixtures.timeout)
-                            Expect.isError result "unsupported schema"
-                            Expect.isEmpty (manager.SearchTools("", 10)) "no partial catalog"
+                            let! result = (search manager).WaitAsync(Fixtures.timeout)
+                            Expect.stringContains (ok result).tools.Head.inputSchema "#/$defs/text" "reference returned"
                         }
                     testCaseTask "reserved or empty HTTP header names are rejected before connection"
                     <| fun () ->
@@ -404,11 +507,13 @@ let tests =
                                     "mcp-protocol-version"
                                 ] do
                                 let http =
-                                    McpTransport.AuthenticatedHttp(url, None, [ key, CredentialSource.KeyFile "token" ])
+                                    McpTransport.Http(
+                                        url,
+                                        None,
+                                        [ key, McpHeader.Secret(CredentialSource.KeyFile "token") ]
+                                    )
 
-                                use manager = new McpManager(settings http, home = dir.Root)
-                                let! result = manager.Discover(ct).WaitAsync(Fixtures.timeout)
-                                Expect.isError result key
+                                Expect.isError (settings http |> Config.serializeConfig |> Config.parseConfig) key
                                 Expect.isFalse received.IsCompleted "no request"
 
                             Galatea.Sync.observeFault received
@@ -443,14 +548,10 @@ let tests =
                     <| fun () ->
                         task {
                             let t =
-                                McpTransport.AuthenticatedHttp(
-                                    "https://127.0.0.1",
-                                    Some(CredentialSource.Environment "HOME"),
-                                    []
-                                )
+                                McpTransport.Http("https://127.0.0.1", Some(CredentialSource.Environment "HOME"), [])
 
                             use manager = new McpManager(settings t)
-                            let! invalid = manager.Discover ct
+                            let! invalid = search manager
                             Expect.isError invalid "refuse unsafe source"
 
                             let ambiguous =
@@ -463,8 +564,8 @@ let tests =
                         task {
                             let server, url = LoopbackHttp.listenHttp ()
                             use listener = server
-                            use manager = new McpManager(settings (McpTransport.Http url))
-                            let pending = manager.Discover ct
+                            use manager = new McpManager(settings (McpTransport.Http(url, None, [])))
+                            let pending = search manager
                             let! request = accept listener
                             let! _ = readBody request
                             use response = request.Response
@@ -480,8 +581,8 @@ let tests =
                         task {
                             let server, url = LoopbackHttp.listenHttp ()
                             use listener = server
-                            use manager = new McpManager(settings (McpTransport.Http url))
-                            let pending = manager.Discover ct
+                            use manager = new McpManager(settings (McpTransport.Http(url, None, [])))
+                            let pending = search manager
                             let! request = accept listener
                             let! _ = readBody request
                             use response = request.Response
@@ -502,8 +603,8 @@ let tests =
                         task {
                             let server, url = LoopbackHttp.listenHttp ()
                             use listener = server
-                            use manager = new McpManager(settings (McpTransport.Http url))
-                            let pending = manager.Discover ct
+                            use manager = new McpManager(settings (McpTransport.Http(url, None, [])))
+                            let pending = search manager
                             let! request = accept listener
                             let! _ = readBody request
                             request.Response.RedirectLocation <- url + "forbidden"

@@ -39,11 +39,24 @@ type ProviderConfig =
         authFile: string option
     }
 
+[<RequireQualifiedAccess>]
+type ReasoningEffort =
+    | Off
+    | Low
+    | Medium
+    | High
+    | XHigh
+    | Max
+
 type ModelConfig =
     {
         name: string
         provider: string
         model: string
+        contextWindow: int64 option
+        maxOutputTokens: int64 option
+        reasoningEffort: ReasoningEffort option
+        webSearch: bool
     }
 
 type HookRule =
@@ -59,15 +72,21 @@ type CredentialSource =
     | KeyFile of path: string
 
 [<RequireQualifiedAccess>]
+type McpHeader =
+    | Value of string
+    | Secret of CredentialSource
+
+[<RequireQualifiedAccess>]
 type McpTransport =
-    | Stdio of command: string * args: string list
-    | Http of url: string
-    | AuthenticatedHttp of url: string * bearer: CredentialSource option * headers: (string * CredentialSource) list
+    | Stdio of command: string * args: string list * env: string list
+    | Http of url: string * bearer: CredentialSource option * headers: (string * McpHeader) list
 
 type McpServerConfig =
     {
         name: string
         transport: McpTransport
+        timeoutMs: int option
+        required: bool
         readOnly: bool
     }
 
@@ -80,7 +99,7 @@ type AppConfig =
         defaultModel: string option
         reviewModel: string option
         autonomy: Autonomy
-        safeCommands: string list
+        shellPassEnv: string list
         webFetchAllowlist: string list
         preToolUseHooks: HookRule list
         postToolUseHooks: HookRule list
@@ -312,12 +331,66 @@ module Config =
             authFile = tryGetString "auth_file" item
         }
 
-    let private parseModel item =
+    let private positive name n =
+        if n <= 0L then
+            invalid $"'{name}' must be positive."
+
+        n
+
+    let internal effortName =
+        function
+        | ReasoningEffort.Off -> "off"
+        | ReasoningEffort.Low -> "low"
+        | ReasoningEffort.Medium -> "medium"
+        | ReasoningEffort.High -> "high"
+        | ReasoningEffort.XHigh -> "xhigh"
+        | ReasoningEffort.Max -> "max"
+
+    let parseModel item =
+        let effort name =
+            [
+                ReasoningEffort.Off
+                ReasoningEffort.Low
+                ReasoningEffort.Medium
+                ReasoningEffort.High
+                ReasoningEffort.XHigh
+                ReasoningEffort.Max
+            ]
+            |> List.tryFind (fun e -> effortName e = name)
+            |> Option.defaultWith (fun () -> invalid "Unknown reasoningEffort.")
+
+        let limit name =
+            tryGetInt64 name item |> Option.map (positive name)
+
         {
             name = getString "name" item
             provider = getString "provider" item
             model = getString "model" item
+            contextWindow = limit "contextWindow"
+            maxOutputTokens = limit "maxOutputTokens"
+            webSearch = tryGetBool "webSearch" item |> Option.defaultValue false
+            reasoningEffort = tryGetString "reasoningEffort" item |> Option.map effort
         }
+
+    let writeModel w (m: ModelConfig) =
+        str w "name" m.name
+        str w "provider" m.provider
+        str w "model" m.model
+        Option.iter (number w "contextWindow") m.contextWindow
+        Option.iter (number w "maxOutputTokens") m.maxOutputTokens
+        flag w "webSearch" m.webSearch
+        optStr w "reasoningEffort" (Option.map effortName m.reasoningEffort)
+
+    let internal compactThreshold config model =
+        match config.models |> List.tryFind (fun m -> m.name = model) with
+        | Some {
+                   contextWindow = Some window
+                   maxOutputTokens = output
+               } ->
+            let reserve = defaultArg output (min 16384L (window / 5L))
+            max 1L (window - window / 10L - reserve)
+        | Some _
+        | None -> config.compactAtTokens
 
     let private parseHook item =
         {
@@ -330,6 +403,53 @@ module Config =
         not (String.IsNullOrEmpty name)
         && String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') name
 
+    let private blockedStdioVariables =
+        """BASH_ENV ENV IFS PROMPT_COMMAND SHELLOPTS BASHOPTS CDPATH ZDOTDIR GCONV_PATH GLIBC_TUNABLES
+           PYTHONPATH PYTHONHOME PYTHONSTARTUP NODE_OPTIONS NODE_PATH RUBYOPT PERL5OPT PERL5LIB
+           JAVA_TOOL_OPTIONS _JAVA_OPTIONS DOTNET_STARTUP_HOOKS"""
+            .Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        |> Set.ofArray
+
+    let internal validStdioVariable (name: string) =
+        let key = name.ToUpperInvariant()
+
+        name.Length > 0
+        && not (Char.IsAsciiDigit name[0])
+        && String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_') name
+        && not (
+            key.StartsWith("LD_", StringComparison.Ordinal)
+            || key.StartsWith("DYLD_", StringComparison.Ordinal)
+            || blockedStdioVariables.Contains key
+        )
+
+    let private reservedHeaders =
+        """host authorization cookie connection transfer-encoding proxy-authorization upgrade te trailer
+           content-type content-length content-encoding accept mcp-session-id mcp-protocol-version"""
+            .Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+
+    let internal validHeaderValue (value: string) =
+        value.Length > 0
+        && value.Length <= 16384
+        && String.forall (fun c -> c >= ' ' && c <= '~') value
+
+    let private validTransport =
+        function
+        | McpTransport.Stdio(_, _, env) -> List.forall validStdioVariable env
+        | McpTransport.Http(_, _, headers) ->
+            let names = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+            headers.Length <= 32
+            && headers
+               |> List.forall (fun (key, source) ->
+                   names.Add key
+                   && key.Length > 0
+                   && key.Length <= 128
+                   && String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '-' || c = '_') key
+                   && not (Array.contains (key.ToLowerInvariant()) reservedHeaders)
+                   && match source with
+                      | McpHeader.Value value -> validHeaderValue value
+                      | McpHeader.Secret _ -> true)
+
     let internal validMcpServers (servers: McpServerConfig list) =
         let names = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
 
@@ -337,7 +457,9 @@ module Config =
         |> List.forall (fun s ->
             validMcpName s.name
             && not (s.name.Contains "__" || s.name.EndsWith("_", StringComparison.Ordinal))
-            && names.Add s.name)
+            && names.Add s.name
+            && Option.forall (fun timeout -> timeout > 0) s.timeoutMs
+            && validTransport s.transport)
 
     let internal mcpServerForTool (servers: McpServerConfig list) (qualified: string) =
         if
@@ -355,37 +477,48 @@ module Config =
     let private parseServer item =
         let transport =
             match getString "transport" item with
-            | "stdio" -> McpTransport.Stdio(getString "command" item, listOrEmpty "args" asString item)
+            | "stdio" ->
+                McpTransport.Stdio(
+                    getString "command" item,
+                    listOrEmpty "args" asString item,
+                    listOrEmpty "env" asString item
+                )
             | "http" ->
-                let source field =
-                    match tryGetString "env" field, tryGetString "key_file" field with
-                    | Some name, None -> CredentialSource.Environment name
-                    | None, Some path -> CredentialSource.KeyFile path
+                if (tryGetProperty "env" item).IsSome then
+                    invalid "MCP env is stdio only."
+
+                let secret field =
+                    match tryGetString "env" field, tryGetString "key_file" field, tryGetString "value" field with
+                    | Some name, None, None -> CredentialSource.Environment name
+                    | None, Some path, None -> CredentialSource.KeyFile path
                     | _ -> invalid "Expected exactly one MCP credential env or key_file."
 
-                let url = getString "url" item
-                let bearer = tryGetProperty "bearer" item |> Option.map source
-                let headers = listOrEmpty "headers" (fun h -> getString "name" h, source h) item
+                let header h =
+                    let source =
+                        match tryGetString "value" h with
+                        | Some value when (tryGetProperty "env" h).IsNone && (tryGetProperty "key_file" h).IsNone ->
+                            McpHeader.Value value
+                        | _ -> McpHeader.Secret(secret h)
 
-                match bearer, headers with
-                | None, [] -> McpTransport.Http url
-                | _ -> McpTransport.AuthenticatedHttp(url, bearer, headers)
+                    getString "name" h, source
+
+                McpTransport.Http(
+                    getString "url" item,
+                    tryGetProperty "bearer" item |> Option.map secret,
+                    listOrEmpty "headers" header item
+                )
             | _ -> invalid "Unknown MCP transport."
 
         {
             name = getString "name" item
             transport = transport
+            timeoutMs = tryGetProperty "timeout_ms" item |> Option.map _.GetInt32()
+            required = defaultArg (tryGetBool "required" item) false
             readOnly = tryGetBool "read_only" item |> Option.defaultValue false
         }
 
     let parseConfig (bytes: byte[]) : Result<AppConfig, string> =
         parseObject (ReadOnlyMemory bytes) (fun root ->
-            let positive name n =
-                if n <= 0L then
-                    invalid $"'{name}' must be positive."
-
-                n
-
             let limit name fallback =
                 let n = tryGetInt64 name root |> Option.defaultValue fallback |> positive name
 
@@ -397,7 +530,7 @@ module Config =
             let servers = listOrEmpty "mcpServers" parseServer root
 
             if not (validMcpServers servers) then
-                invalid "Invalid or duplicate MCP server name."
+                invalid "Invalid MCP server name, timeout, environment or headers."
 
             {
                 providers = listOrEmpty "providers" parseProvider root
@@ -408,7 +541,7 @@ module Config =
                     tryGetString "autonomy" root
                     |> Option.map parseAutonomy
                     |> Option.defaultValue Autonomy.Auto
-                safeCommands = listOrEmpty "safeCommands" asString root
+                shellPassEnv = listOrEmpty "shellPassEnv" asString root
                 webFetchAllowlist = listOrEmpty "webFetchAllowlist" asString root
                 preToolUseHooks = listOrEmpty "pre_tool_use" parseHook root
                 postToolUseHooks = listOrEmpty "post_tool_use" parseHook root
@@ -439,15 +572,12 @@ module Config =
                 optStr w "apiKey" p.apiKey
                 optStr w "auth_file" p.authFile)
 
-            objects w "models" config.models (fun w m ->
-                str w "name" m.name
-                str w "provider" m.provider
-                str w "model" m.model)
+            objects w "models" config.models writeModel
 
             optStr w "defaultModel" config.defaultModel
             optStr w "reviewModel" config.reviewModel
             str w "autonomy" (autonomyName config.autonomy)
-            strings w "safeCommands" config.safeCommands
+            strings w "shellPassEnv" config.shellPassEnv
             strings w "webFetchAllowlist" config.webFetchAllowlist
             objects w "pre_tool_use" config.preToolUseHooks writeHook
             objects w "post_tool_use" config.postToolUseHooks writeHook
@@ -456,8 +586,11 @@ module Config =
                 str w "name" server.name
                 flag w "read_only" server.readOnly
 
+                flag w "required" server.required
+                server.timeoutMs |> Option.iter (int64 >> number w "timeout_ms")
+
                 match server.transport with
-                | McpTransport.AuthenticatedHttp(url, bearer, headers) ->
+                | McpTransport.Http(url, bearer, headers) ->
                     let writeSource w source =
                         match source with
                         | CredentialSource.Environment name -> str w "env" name
@@ -471,11 +604,12 @@ module Config =
 
                     objects w "headers" headers (fun w (name, source) ->
                         str w "name" name
-                        writeSource w source)
-                | McpTransport.Http url ->
-                    str w "transport" "http"
-                    str w "url" url
-                | McpTransport.Stdio(command, args) ->
+
+                        match source with
+                        | McpHeader.Value value -> str w "value" value
+                        | McpHeader.Secret secret -> writeSource w secret)
+                | McpTransport.Stdio(command, args, env) ->
+                    strings w "env" env
                     str w "transport" "stdio"
                     str w "command" command
                     strings w "args" args)

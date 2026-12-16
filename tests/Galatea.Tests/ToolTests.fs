@@ -82,7 +82,12 @@ let private batching =
 
                 let def =
                     {
-                        spec = { name = "typed"; schema = "schema" }
+                        spec =
+                            {
+                                name = "typed"
+                                description = "typed"
+                                schema = "schema"
+                            }
                         concurrency = Serial
                         decode =
                             fun raw ->

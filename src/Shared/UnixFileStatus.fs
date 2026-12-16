@@ -570,6 +570,36 @@ module internal UnixFileStatus =
         if fchmod (fd, 0o700u) <> 0 then
             failIo "restore directory owner permissions" (Marshal.GetLastPInvokeError())
 
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private fchmodat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode, int flags)
+
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private chmod([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, uint32 mode)
+
+    // O_RDONLY needs read permission. Pin an unreadable directory without following
+    // links before changing its mode so a replaced entry cannot redirect chmod.
+    let restoreUnreadableDirectoryAt parent name =
+        if OperatingSystem.IsMacOS() then
+            if fchmodat (parent, name, 0o700u, 0x20) <> 0 then // AT_SYMLINK_NOFOLLOW
+                failIo "restore directory owner permissions" (Marshal.GetLastPInvokeError())
+        elif OperatingSystem.IsLinux() then
+            let flags = openFlags ()
+
+            let fd =
+                openat (parent, name, flags.search ||| flags.noFollow ||| flags.openDirectory)
+                |> checkOpenDescriptor
+
+            use folder = new SafeFileHandle(nativeint fd, true)
+
+            withDescriptor folder (fun pinned ->
+                if descriptorType pinned <> 0x4000 then
+                    raise (IOException "Expected a directory.")
+
+                if chmod ($"/proc/self/fd/{pinned}", 0o700u) <> 0 then
+                    failIo "restore directory owner permissions" (Marshal.GetLastPInvokeError()))
+        else
+            raise (PlatformNotSupportedException "Cannot restore directory permissions on this OS.")
+
     [<DllImport("libc", SetLastError = true)>]
     extern int private fsync(int fd)
 

@@ -52,10 +52,12 @@ type TurnContent =
     | Truncated of blocks: ContentBlock list
     | Refused of reason: string
 
+// Input already includes both cached reads and writes.
 type Usage =
     {
         input: int64
         cachedInput: int64
+        cacheWrite: int64
         output: int64
     }
 
@@ -103,7 +105,12 @@ type Concurrency =
     | Parallel
     | Serial
 
-type ToolSpec = { name: string; schema: string }
+type ToolSpec =
+    {
+        name: string
+        description: string
+        schema: string
+    }
 
 [<RequireQualifiedAccess>]
 type ToolExecution =
@@ -123,6 +130,7 @@ type Tool = private Tool of ToolSpec * Concurrency * (string -> string -> Cancel
 
 [<RequireQualifiedAccess>]
 type InferError =
+    | CompactAndRetry of targetThreshold: int64
     | ContextLimit of string
     | Other of string
 
@@ -142,7 +150,7 @@ type Ports =
     {
         infer: Context -> ToolSpec list -> CancellationToken -> Task<Result<TurnContent * Usage option, InferError>>
         summarize: Context -> ToolSpec list -> CancellationToken -> Task<Result<string * Usage option, InferError>>
-        estimate: Context -> ToolSpec list -> int64
+        estimate: bool -> string option -> Entry list -> ToolSpec list -> int64
         append: Event -> Task<Entry>
         drainInputs: DrainMode -> (InputSource * string * MediaRef list) list
         budgetStatus: unit -> BudgetStatus

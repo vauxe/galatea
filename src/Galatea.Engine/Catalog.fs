@@ -15,6 +15,7 @@ type CatalogKind =
 type CatalogEntry =
     {
         name: string
+        path: string
         description: string
         kind: CatalogKind
         model: string option
@@ -31,7 +32,7 @@ module Catalog =
 
     let private invalid reason = raise (InvalidDataException reason)
 
-    let private scan (markdown: string) =
+    let private scan kind (markdown: string) =
         let values = Dictionary<string, string>()
         let text = markdown.Replace("\r\n", "\n", StringComparison.Ordinal)
         let mutable pos = 0
@@ -39,6 +40,7 @@ module Catalog =
         if text.StartsWith("---\n", StringComparison.Ordinal) then
             pos <- 4
             let mutable reading = true
+            let mutable skipping = false
 
             while reading do
                 if pos >= text.Length then
@@ -51,6 +53,8 @@ module Catalog =
 
                 if line = "---" then
                     reading <- false
+                elif skipping && line.Length > 0 && Char.IsWhiteSpace line[0] then
+                    ()
                 elif line.Trim() <> "" && not (line.StartsWith("#", StringComparison.Ordinal)) then
                     let colon = line.IndexOf ':'
 
@@ -60,26 +64,29 @@ module Catalog =
                     let key = line.Substring(0, colon).TrimEnd()
                     let raw = line.Substring(colon + 1).Trim()
 
-                    if not (List.contains key [ "name"; "description"; "model"; "readonly"; "worktree" ]) then
-                        invalid "Unknown field."
+                    skipping <- not (List.contains key [ "name"; "description"; "model"; "readonly"; "worktree" ])
 
-                    let value =
-                        if raw.Length > 0 && (raw[0] = '"' || raw[0] = '\'') then
-                            if raw.Length < 2 || raw[raw.Length - 1] <> raw[0] then
-                                invalid "Unclosed scalar."
+                    if skipping then
+                        if kind = CatalogKind.Agent then
+                            invalid "Unknown field."
+                    else
+                        let value =
+                            if raw.Length > 0 && (raw[0] = '"' || raw[0] = '\'') then
+                                if raw.Length < 2 || raw[raw.Length - 1] <> raw[0] then
+                                    invalid "Unclosed scalar."
 
-                            raw.Substring(1, raw.Length - 2)
-                        else
-                            raw
+                                raw.Substring(1, raw.Length - 2)
+                            else
+                                raw
 
-                    if not (values.TryAdd(key, value)) then
-                        invalid "Duplicate field."
+                        if not (values.TryAdd(key, value)) then
+                            invalid "Duplicate field."
 
         values, text.Substring pos
 
-    let parseFrontmatter kind fromRepo name markdown =
+    let parseFrontmatter kind fromRepo name path markdown =
         Storage.protect (fun () ->
-            let fields, body = scan markdown
+            let fields, body = scan kind markdown
 
             let get key =
                 match fields.TryGetValue key with
@@ -111,6 +118,7 @@ module Catalog =
 
             {
                 name = name
+                path = path
                 description = description
                 kind = kind
                 model = model
@@ -139,7 +147,7 @@ module Catalog =
                     invalid "Binary catalog entry."
 
                 text.TrimStart '\uFEFF'))
-        |> Result.bind (parseFrontmatter kind fromRepo name)
+        |> Result.bind (parseFrontmatter kind fromRepo name (Path.GetFullPath(rel, Path.GetFullPath root)))
         |> Result.toOption
 
     let private sorted entries =
@@ -222,10 +230,7 @@ module Catalog =
     let renderCatalogIndex entries =
         sorted entries
         |> List.map (fun entry ->
-            let kind =
-                match entry.kind with
-                | CatalogKind.Skill -> "skill"
-                | CatalogKind.Agent -> "agent"
-
-            $"- {kind} ``{entry.name}`` — {entry.description}")
+            match entry.kind with
+            | CatalogKind.Skill -> $"- skill `{entry.name}` ({entry.path}) — {entry.description}"
+            | CatalogKind.Agent -> $"- agent `{entry.name}` — {entry.description}")
         |> String.concat "\n"

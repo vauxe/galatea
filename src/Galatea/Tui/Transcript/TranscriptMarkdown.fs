@@ -1341,7 +1341,7 @@ module internal TranscriptMarkdown =
         offsets[prefixLines], prefix.ToArray(), tail.ToArray()
 
     let prepareEntry previous (entry: TranscriptEntry) =
-        if entry.kind = UserMessage || entry.kind = Shell then
+        if entry.kind.IsLiteral then
             let tail =
                 splitLines entry.text
                 |> List.map (fun (line, start, hardBreak) ->

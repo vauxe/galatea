@@ -15,7 +15,12 @@ type InferenceOptions =
         model: string option
         fallbackModels: string list
         filesDir: string
-        webSearch: bool
+        webSearch: bool option
+        onPartialUsage: (Usage -> unit) option
+        canContinue: (int64 -> bool) option
+        onFallback: (ModelConfig -> string list -> ReplayScope -> int64 option) option
+        sessionId: string option
+        disableCache: bool
         jsonSchema: string option
         emitDelta: string -> unit
     }
@@ -42,6 +47,9 @@ type ProviderDispatcher
     let accounts =
         ConcurrentDictionary<string, ChatGptAuthSession>(StringComparer.Ordinal)
 
+    let accountPath (p: ProviderConfig) =
+        IO.Path.GetFullPath(defaultArg p.authFile "chatgpt/default.json", IO.Path.GetFullPath home)
+
     let authorize (p: ProviderConfig) ct =
         task {
             match p.kind with
@@ -55,8 +63,7 @@ type ProviderDispatcher
                         clock = defaultArg clock defaults.clock
                     }
 
-                let key =
-                    IO.Path.GetFullPath(defaultArg p.authFile "chatgpt/default.json", IO.Path.GetFullPath home)
+                let key = accountPath p
 
                 let! activated =
                     match accounts.TryGetValue key with
@@ -100,34 +107,68 @@ type ProviderDispatcher
         | Some m ->
             match config.providers |> List.tryFind (fun p -> p.name = m.provider) with
             | None -> Error $"Unknown provider '{m.provider}'."
-            | Some p -> endpoint p |> Result.map (fun url -> p, m.model, url)
+            | Some p -> endpoint p |> Result.map (fun url -> p, m, url)
+
+    let primary (opts: InferenceOptions) =
+        opts.model
+        |> Option.orElse config.defaultModel
+        |> Option.orElseWith (fun () -> config.models |> List.tryHead |> Option.map _.name)
+
+    let fingerprint (webSearch: bool) system (tools: ToolSpec list) =
+        let specs =
+            tools |> List.map (fun t -> t.name + "\000" + t.description + "\000" + t.schema)
+
+        String.concat "\000" (system :: string webSearch :: specs) |> digest
+
+    let replayScope (p: ProviderConfig) (model: ModelConfig) url prefix account =
+        {
+            provider = p.name
+            model = model.model
+            accountDigest = digest $"{Config.kindName p.kind}\000{url}\000{account}"
+            prefixDigest = Some prefix
+        }
 
     member internal _.Models = config.models
 
+    member internal _.TargetScope opts system tools =
+        primary opts
+        |> Option.bind (lookup >> Result.toOption)
+        |> Option.bind (fun (p, model, url) ->
+            let account =
+                match p.kind with
+                | ProviderKind.ChatGpt ->
+                    match accounts.TryGetValue(accountPath p) with
+                    | true, session -> Some session.accountDigest
+                    | false, _ -> None
+                | ProviderKind.OpenAI
+                | ProviderKind.OpenAICompat
+                | ProviderKind.Anthropic
+                | ProviderKind.Gemini ->
+                    resolveApiKey home p
+                    |> Result.toOption
+                    |> Option.map (fun key -> digest (defaultArg key ""))
+
+            account
+            |> Option.map (
+                replayScope p model url (fingerprint (defaultArg opts.webSearch model.webSearch) system tools)
+            ))
+
     member internal _.Dispatch (opts: InferenceOptions) summary gateOverride (ctx: Context) (tools: ToolSpec list) ct =
-        let specs = tools |> List.map (fun t -> t.name + "\000" + t.schema)
+        let primaryModel = primary opts
 
-        let prefix =
-            String.concat "\000" (ctx.systemPrefix :: string opts.webSearch :: specs)
-            |> digest
-
-        let resolve name markStarted =
+        let resolve name rest token =
             task {
                 match lookup name with
-                | Error e -> return Error e
+                | Error e -> return Error(InferError.Other e)
                 | Ok(p, model, url) ->
-                    let request (key, account) =
-                        let scope =
-                            {
-                                provider = p.name
-                                model = model
-                                accountDigest = digest $"{Config.kindName p.kind}\000{url}\000{account}"
-                                prefixDigest = Some prefix
-                            }
+                    let search = defaultArg opts.webSearch model.webSearch
+                    let prefix = fingerprint search ctx.systemPrefix tools
 
+                    let request key scope markStarted =
                         {
                             model =
                                 {
+                                    config = model
                                     kind = p.kind
                                     key = key
                                     baseUrl = url
@@ -136,8 +177,11 @@ type ProviderDispatcher
                             context = ctx
                             tools = tools
                             image = loadImages opts.filesDir
-                            webSearch = opts.webSearch
+                            webSearch = search
                             toolChoiceNone = summary
+                            promptCacheKey = Option.map digest opts.sessionId
+                            disableCache = opts.disableCache
+                            continuationToken = None
                             jsonSchema = if summary then None else opts.jsonSchema
                             emitDelta =
                                 fun s ->
@@ -148,8 +192,22 @@ type ProviderDispatcher
                             markStarted = markStarted
                         }
 
-                    let! auth = authorize p ct
-                    return Result.map request auth
+                    let! auth = authorize p token
+
+                    match auth with
+                    | Error e -> return Error(InferError.Other e)
+                    | Ok(key, account) ->
+                        let scope = replayScope p model url prefix account
+
+                        let threshold =
+                            if Some name = primaryModel then
+                                None
+                            else
+                                opts.onFallback |> Option.bind (fun select -> select model rest scope)
+
+                        match threshold with
+                        | Some n -> return Error(InferError.CompactAndRetry n)
+                        | None -> return Ok(request key scope)
             }
 
         let prepare (req: ProviderRequest) =
@@ -160,13 +218,8 @@ type ProviderDispatcher
             | ProviderKind.Anthropic -> Anthropic.prepare req
             | ProviderKind.Gemini -> Gemini.prepare req
 
-        let primary =
-            opts.model
-            |> Option.orElse config.defaultModel
-            |> Option.orElseWith (fun () -> config.models |> List.tryHead |> Option.map _.name)
-
         let candidates =
-            match primary with
+            match primaryModel with
             | Some m -> m :: opts.fallbackModels
             | None -> opts.fallbackModels
 
@@ -175,7 +228,7 @@ type ProviderDispatcher
                 gate = defaultArg gateOverride runtime.gate
             }
 
-        run selected resolve prepare (List.distinct candidates) ct
+        run selected resolve prepare (List.distinct candidates) opts.onPartialUsage opts.canContinue ct
 
     interface IDisposable with
         member _.Dispose() =
@@ -196,14 +249,19 @@ module Providers =
             model = None
             fallbackModels = []
             filesDir = filesDir
-            webSearch = false
+            webSearch = None
+            onPartialUsage = None
+            canContinue = None
+            onFallback = None
+            sessionId = None
+            disableCache = false
             jsonSchema = None
             emitDelta = ignore
         }
 
     let listConfiguredModels (dispatcher: ProviderDispatcher) = dispatcher.Models
 
-    let estimateTokens (ctx: Context) (tools: ToolSpec list) =
+    let estimateTokens scope (ctx: Context) (tools: ToolSpec list) =
         let tokens (s: string) =
             (int64 (Encoding.UTF8.GetByteCount s) + 2L) / 3L
 
@@ -211,8 +269,28 @@ module Providers =
 
         let cost =
             function
-            | TurnBlock.Content(ContentBlock.Text s)
-            | TurnBlock.Content(ContentBlock.Opaque(_, s)) -> tokens s
+            | TurnBlock.Content(ContentBlock.Text s) -> tokens s
+            | TurnBlock.Content(ContentBlock.Opaque(owner, s)) ->
+                if Some owner <> scope then
+                    0L
+                else
+                    // Native messages and signed calls have a portable copy in the same turn.
+                    let native root =
+                        match JsonPrimitives.tryGetString "type" root with
+                        | Some("message" | "function_call") -> 0L
+                        | Some "redacted_thinking" -> 0L
+                        | Some "thinking" ->
+                            JsonPrimitives.tryGetString "thinking" root
+                            |> Option.map tokens
+                            |> Option.defaultValue 0L
+                        | Some("reasoning" | "thought") ->
+                            JsonPrimitives.tryGetProperty "summary" root
+                            |> Option.map (fun value -> tokens (value.GetRawText()))
+                            |> Option.defaultValue 0L
+                        | _ -> tokens s
+
+                    JsonPrimitives.parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes s)) native
+                    |> Result.defaultValue 0L
             | TurnBlock.Call c -> tokens c.id + tokens c.name + tokens c.args + 6L
 
         let message =
@@ -225,16 +303,28 @@ module Providers =
 
         tokens ctx.systemPrefix
         + tokens (defaultArg ctx.summary "")
-        + List.sumBy (fun (t: ToolSpec) -> tokens t.name + tokens t.schema + 8L) tools
-        + List.sumBy (fun m -> message m + 4L) ctx.messages
+        + List.sumBy (fun (t: ToolSpec) -> tokens t.name + tokens t.description + tokens t.schema + 8L) tools
+        + List.sumBy
+            (fun m ->
+                let cost = message m
 
-    let infer (dispatcher: ProviderDispatcher) opts ctx tools ct =
-        dispatcher.Dispatch opts false None ctx tools ct
+                match m with
+                | Message.Model _ when cost = 0L -> 0L
+                | Message.Model _
+                | Message.Prompt _
+                | Message.ToolResults _ -> cost + 4L)
+            ctx.messages
 
     let internal inferWithGate (dispatcher: ProviderDispatcher) gate opts ctx tools ct =
-        dispatcher.Dispatch opts false (Some gate) ctx tools ct
+        task {
+            let! result = dispatcher.Dispatch opts false gate ctx tools ct
+            return result |> Result.map (fun (value, _, _, _) -> value)
+        }
 
-    let summarize (dispatcher: ProviderDispatcher) opts recordSpend ctx tools ct =
+    let infer dispatcher opts ctx tools ct =
+        inferWithGate dispatcher None opts ctx tools ct
+
+    let summarize (dispatcher: ProviderDispatcher) opts ctx tools ct =
         task {
             let prompt =
                 "Summarize for continuation in four sections. Preserve the latest successful note.\nGoal & Verbatim Constraints\nLocked Decisions & Rejected Dead Ends\nModified Files / Git Anchors / Verified Test Refs\nNext Concrete Step"
@@ -248,10 +338,10 @@ module Providers =
 
             return
                 result
-                |> Result.bind (fun (turn, usage) ->
+                |> Result.bind (fun ((turn, usage), _, _, _) ->
                     // Successful summaries return usage to the loop for accounting.
                     let failed reason =
-                        Option.iter (defaultArg recordSpend ignore) usage
+                        Option.iter (defaultArg opts.onPartialUsage ignore) usage
                         Error(InferError.Other reason)
 
                     match turn with

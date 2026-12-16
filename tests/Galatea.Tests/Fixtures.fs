@@ -46,6 +46,7 @@ let usage =
     {
         input = 11L
         cachedInput = 6L
+        cacheWrite = 0L
         output = 2L
     }
 
@@ -70,7 +71,12 @@ let opaque =
 let tool name mode invoke =
     bind
         {
-            spec = { name = name; schema = "{}" }
+            spec =
+                {
+                    name = name
+                    description = name
+                    schema = "{}"
+                }
             concurrency = mode
             decode = Ok
         }
@@ -110,7 +116,7 @@ type Scenario(initial: Event list, turns: TurnContent list) =
 
                     Task.FromResult(Ok(queue.Dequeue(), None))
             summarize = fun _ _ _ -> failtest "Unexpected summary"
-            estimate = fun ctx _ -> int64 ctx.messages.Length
+            estimate = fun _ _ window _ -> int64 window.Length
             append =
                 fun event ->
                     let entry =

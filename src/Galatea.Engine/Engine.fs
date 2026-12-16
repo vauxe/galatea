@@ -529,6 +529,29 @@ type internal Subscriber(local: bool) =
             return next
         }
 
+type internal UsageAnchor =
+    {
+        turnSeq: int64
+        servedScope: ReplayScope
+        summary: string option
+        totalTokens: int64
+    }
+
+module internal UsageAnchor =
+    let estimate anchor scope prefix useAnchor summary (window: Entry list) tools =
+        let replay () =
+            Providers.estimateTokens scope (Context.render prefix summary window) tools
+
+        match anchor with
+        | Some a when useAnchor && Some a.servedScope = scope && a.summary = summary ->
+            match List.skipWhile (fun e -> e.seq > a.turnSeq) window with
+            | entry :: _ when entry.seq = a.turnSeq ->
+                let delta = List.takeWhile (fun e -> e.seq > a.turnSeq) window
+                a.totalTokens + Providers.estimateTokens scope (Context.render "" None delta) []
+            | _ -> replay ()
+        | Some _
+        | None -> replay ()
+
 module private Runtime =
     let get result =
         Result.defaultWith (IOException >> raise) result
@@ -626,10 +649,12 @@ module private Runtime =
         let sharedIds = HashSet<string>()
         let scopedIds = HashSet<string>()
 
-        let mutable questions: Map<string, QuestionRequest * TaskCompletionSource<string>> =
+        let mutable questions: Map<string, QuestionRequest * TaskCompletionSource<Result<string, string>>> =
             Map.empty
 
         let mutable prefix: Lazy<string> option = None
+        // Only the active root run reads or replaces this transient measurement.
+        let anchor: UsageAnchor option ref = ref None
 
         let mutable side: (CancellationTokenSource * TaskCompletionSource<unit>) option =
             None
@@ -638,6 +663,7 @@ module private Runtime =
         let mcp = new McpManager(config, files, home)
         let tracker = ModifiedTracker()
         let dirtyFiles = Agents.cachedGitDirtyFiles tracker hostEnv
+        let gitFiles = Agents.cachedGitFiles tracker hostEnv
         let mutable closing = false
         let mutable lastActivity = tickCount ()
 
@@ -789,6 +815,7 @@ module private Runtime =
         member _.Env = env
         member _.Tracker = tracker
         member _.DirtyFiles = dirtyFiles
+        member _.GitFiles = gitFiles
         member _.Files = files
 
         member _.Active = Sync.withLock gate active
@@ -858,6 +885,8 @@ module private Runtime =
                     meta <- updated
                     prefix <- None
                     CommandReply.Accepted, [ ServerEvent.MetadataChanged meta ])
+
+        member _.Anchor = anchor
 
         member _.Prefix make =
             let pinned =
@@ -1053,12 +1082,12 @@ module private Runtime =
         member _.FindChild id =
             Sync.withLock gate (fun () -> children.TryFind id)
 
-        member _.RequestQuestion(req: QuestionRequest, ct: CancellationToken) =
+        member _.RequestQuestion(req: QuestionRequest, approvalTtl: TimeSpan option, ct: CancellationToken) =
             task {
                 let id = req.questionId
 
                 let reply =
-                    TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    TaskCompletionSource<Result<string, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                 let admitted =
                     change (fun () ->
@@ -1079,17 +1108,25 @@ module private Runtime =
                 if not admitted then
                     return Error "Question unavailable."
                 else
-                    use _cancel =
-                        ct.Register(fun () ->
-                            change (fun () ->
-                                if reply.TrySetCanceled ct then
-                                    questions <- questions.Remove id
-                                    (), [ ServerEvent.QuestionResolved id ]
-                                else
-                                    (), []))
+                    let resolve complete =
+                        change (fun () ->
+                            if complete () then
+                                questions <- questions.Remove id
+                                (), [ ServerEvent.QuestionResolved id ]
+                            else
+                                (), [])
 
-                    let! answer = reply.Task
-                    return Ok answer
+                    let expire _ =
+                        resolve (fun () -> reply.TrySetResult(Error "Unattended question TTL expired."))
+
+                    use _cancel = ct.Register(fun () -> resolve (fun () -> reply.TrySetCanceled ct))
+
+                    use _timer: IDisposable | null =
+                        match approvalTtl with
+                        | Some ttl -> new Timer(expire, (null: objnull), ttl, Timeout.InfiniteTimeSpan)
+                        | None -> null
+
+                    return! reply.Task
             }
 
         member _.AnswerQuestion(id, answer) =
@@ -1099,7 +1136,7 @@ module private Runtime =
                 | Some _ when String.IsNullOrWhiteSpace answer -> CommandReply.Refused "Answer required.", []
                 | Some(_, reply) ->
                     questions <- questions.Remove id
-                    reply.SetResult answer
+                    reply.SetResult(Ok answer)
                     CommandReply.Accepted, [ ServerEvent.QuestionResolved id ])
 
         member _.Approve(id, decision) =
@@ -1287,10 +1324,36 @@ module private Runtime =
         let pinned scope =
             Memory.read home scope |> Result.map _.content |> Result.defaultValue ""
 
-        let instructions dir =
-            Workspace.readText dir "AGENTS.md" None None 32768
-            |> Result.map _.text
-            |> Result.defaultValue ""
+        let directories =
+            let project =
+                match Workspace.gitAncestors meta.cwd with
+                | [] -> [ meta.cwd ]
+                | dirs -> dirs
+
+            if List.contains home project then
+                project
+            else
+                home :: project
+
+        // readText already terminates complete lines. Concatenating directly keeps separators
+        // inside the combined byte budget and preserves the outer-to-inner order.
+        let instructions =
+            let mutable remaining = 65536
+            let mutable truncated = false
+            let buffer = StringBuilder()
+
+            for dir in directories do
+                if remaining > 0 && not truncated then
+                    let path = Path.GetRelativePath("/", Path.Combine(dir, "AGENTS.md"))
+
+                    match Workspace.readText "/" path None None remaining with
+                    | Error _ -> ()
+                    | Ok slice ->
+                        remaining <- remaining - Encoding.UTF8.GetByteCount slice.text
+                        truncated <- slice.truncated
+                        buffer.Append slice.text |> ignore
+
+            buffer.ToString()
 
         [
             $"You are Galatea, a coding agent. Workspace: {meta.cwd}. Your session ID: {meta.id}."
@@ -1302,8 +1365,7 @@ module private Runtime =
             "Use agent(op=peers) for online session IDs and paths. agent(op=notify, target, path, summary) takes a session ID or, for root only, @all. Notices appear once at the next inference and never wake agents."
             for path, ro in meta.addDirs do
                 $"Additional directory: {path} (read-only: {ro})"
-            instructions home
-            instructions meta.cwd
+            instructions
             Catalog.renderCatalogIndex catalog
             for t: CatalogEntry in catalog do
                 if t.kind = CatalogKind.Agent && Some t.name = meta.template then
@@ -1399,9 +1461,11 @@ module private Runtime =
                             }
 
                     match! loop.ports.summarize ctx (List.map toolSpec loop.tools) ct with
+                    | Error(InferError.CompactAndRetry _) -> return Outcome.Failed "Cannot compact a summary."
                     | Error(InferError.ContextLimit e | InferError.Other e) -> return Outcome.Failed e
                     | Ok(text, usage) ->
                         Option.iter loop.ports.recordSpend usage
+                        let text = History.carryNote (List.rev path) n text
                         let! _ = loop.ports.append (Event.Compaction(n, text, usage))
                         return Outcome.Finished text
         }
@@ -1413,7 +1477,7 @@ module private Runtime =
             | ContentBlock.Opaque _ -> None)
         |> String.concat ""
 
-    let corrected (loop: LoopConfig) (drainSteerOnly: unit -> Input list) history check ct =
+    let corrected (loop: LoopConfig) (correctionPorts: Ports) (drainSteerOnly: unit -> Input list) history check ct =
         task {
             let mutable needsCorrection = false
 
@@ -1460,7 +1524,10 @@ module private Runtime =
                     { loop with
                         tools = []
                         maxSteps = 1
-                        ports.drainInputs = drain
+                        ports =
+                            { correctionPorts with
+                                drainInputs = drain
+                            }
                     }
 
                 let! final = Loop.run retry (history ()) ct
@@ -1483,12 +1550,16 @@ module private Runtime =
 open Runtime
 
 [<Sealed; NoEquality; NoComparison>]
-type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount, ?createProcesses, ?idleTtl) =
+type SessionEngine
+    internal (home: string, config: AppConfig, fetch, ?tickCount, ?createProcesses, ?idleTtl, ?sandboxProbe) =
     do UnixFileStatus.raiseOpenFileLimit ()
 
 
+    let sandbox = defaultArg sandboxProbe Process.sandboxProbe
+    do sandbox.Force() |> ignore
+
     let createProcesses =
-        defaultArg createProcesses (fun changed -> new ProcessTable(onChanged = changed))
+        defaultArg createProcesses (fun changed -> new ProcessTable(onChanged = changed, config = config))
 
     let home = HostPaths.resolveRealPath home |> get
 
@@ -1755,9 +1826,9 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
         Interlocked.Add(&spent, n) |> ignore
         n
 
-    let exhausted () =
+    let globalBudgetAllows pending =
         config.budgetTokens
-        |> Option.exists (fun limit -> Interlocked.Read(&spent) >= limit)
+        |> Option.forall (fun limit -> pending < limit - Interlocked.Read(&spent))
 
     let start (s: Session) turn approvalTtl cleanupProcessesOnExit (ct: CancellationToken) =
         let input, headless =
@@ -1802,11 +1873,12 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
 
         let maxTokens = headless |> Option.bind _.maxTokens
 
+        let canContinue pending =
+            globalBudgetAllows pending
+            && maxTokens |> Option.forall (fun cap -> pending < cap - Interlocked.Read(&cost))
+
         let budget () =
-            if
-                exhausted ()
-                || maxTokens |> Option.exists (fun cap -> Interlocked.Read(&cost) >= cap)
-            then
+            if not (canContinue 0L) then
                 BudgetStatus.Exhausted
             else
                 BudgetStatus.Ok
@@ -1841,7 +1913,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
         // A struct tuple keeps the recursive callback a single argument after F# optimization.
         let rec drive
             struct (depth: int, meta: SessionMeta, writer: SessionWriter, procs: ProcessTable,
-                    discovered: McpToolInfo list, control: ChildControl option, ct: CancellationToken)
+                    control: ChildControl option, ct: CancellationToken)
             : Task<Outcome> =
             task {
                 let files = Path.Combine(writer.SessionDir, "files")
@@ -1883,10 +1955,10 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                                 addDirs = m.addDirs
                             }
 
-                        let p = new ProcessTable()
+                        let p = new ProcessTable(config = config)
                         use _p = p :> IAsyncDisposable
 
-                        return! drive struct (depth + 1, childMeta, w, p, discovered, Some childControl, childToken)
+                        return! drive struct (depth + 1, childMeta, w, p, Some childControl, childToken)
                     }
 
                 let agents =
@@ -1910,7 +1982,10 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
 
                 let opts =
                     { Providers.options files with
+                        onPartialUsage = Some record
+                        canContinue = Some canContinue
                         model = Some meta.model
+                        sessionId = Some meta.id
                         emitDelta = emit
                         fallbackModels = headless |> Option.map _.fallbackModels |> Option.defaultValue []
                         jsonSchema = if depth = 0 then schema else None
@@ -1929,6 +2004,28 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                         peers = s.Peers
                         notify = s.Notify meta.id
                         approve = s.Ask run meta
+                        searchCandidates = s.GitFiles token
+                        askUser =
+                            fun _ prompt options ct ->
+                                task {
+                                    if depth > 0 then
+                                        return Tools.error "Root-only tool."
+                                    elif not run.interactive then
+                                        return ToolExecution.NeedsUser prompt
+                                    else
+                                        let req =
+                                            {
+                                                questionId = Guid.NewGuid().ToString "N"
+                                                sessionId = meta.id
+                                                agentName = name
+                                                prompt = prompt
+                                                options = options
+                                            }
+
+                                        let! response = s.RequestQuestion(req, run.approvalTtl, ct)
+                                        ct.ThrowIfCancellationRequested()
+                                        return Tools.result response
+                                }
                         fetch = fetch
                         spill = fun id data -> task { let! _ = writer.WriteFileAtomic id data in return id }
                         review =
@@ -1950,30 +2047,178 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                                     { config with
                                         defaultModel = Some meta.model
                                     }
+                                sandbox = sandbox.Value
+                                ptySafe = Sandbox.checkPty
                                 reviewSemaphore = reviewer
                                 dispatcher = dispatcher
                                 recordSpend = record
+                                canContinue = canContinue
                             }
+                    }
+
+                let anchor = if depth = 0 then s.Anchor else ref None
+                let mutable served = None
+                let tools = Tools.build bindings
+
+                // Only a server call replayed by the next request can block queued prompts.
+                let anthropicScope =
+                    lazy
+                        (dispatcher.TargetScope opts prefix (List.map toolSpec tools)
+                         |> Option.filter (fun scope ->
+                             config.providers
+                             |> List.exists (fun p -> p.name = scope.provider && p.kind = ProviderKind.Anthropic)))
+
+                let mutable waiting =
+                    lazy (Anthropic.hasPendingServerTool anthropicScope.Value (history ()))
+
+                let mutable deferred = false
+
+                let drainInputs mode =
+                    match mode with
+                    | DrainMode.Continue when waiting.Value ->
+                        deferred <- true
+                        []
+                    | DrainMode.FinishIfEmpty when deferred ->
+                        deferred <- false
+
+                        match s.DrainNotices meta.id with
+                        | [] -> drain meta.id control false mode
+                        | notices -> drain meta.id control false DrainMode.Continue @ notices
+                    | DrainMode.Continue
+                    | DrainMode.FinishIfEmpty ->
+                        deferred <- false
+                        drain meta.id control true mode
+
+                let append event =
+                    task {
+                        let! entry = if depth = 0 then s.Append event else writer.Append event
+
+                        match event with
+                        | Event.ModelTurn _ ->
+                            waiting <- lazy (Anthropic.hasPendingServerTool anthropicScope.Value [ entry ])
+
+                            anchor.Value <-
+                                served
+                                |> Option.map (fun (scope, summary, tokens) ->
+                                    {
+                                        turnSeq = entry.seq
+                                        servedScope = scope
+                                        summary = summary
+                                        totalTokens = tokens
+                                    })
+
+                            served <- None
+                        | Event.Compaction _
+                        | Event.Rewind _ ->
+                            waiting <- lazy false
+                            anchor.Value <- None
+                        | Event.Input _ -> waiting <- lazy false
+                        | Event.ToolResult _ -> ()
+
+                        return entry
+                    }
+
+                let makePorts (defaults: InferenceOptions) =
+                    // The remaining candidates belong to this step, including its summary and drop retries.
+                    let mutable active = defaults
+                    let mutable uncheckedFallback = false
+
+                    let select (model: ModelConfig) rest =
+                        active <-
+                            { defaults with
+                                model = Some model.name
+                                fallbackModels = rest
+                            }
+
+                    let infer (context: Context) tools token =
+                        task {
+                            let checkThreshold name scope =
+                                let threshold = Config.compactThreshold config name
+
+                                if Providers.estimateTokens scope context tools > threshold then
+                                    Some threshold
+                                else
+                                    None
+
+                            let fallback model rest scope =
+                                select model rest
+                                checkThreshold model.name (Some scope)
+
+                            // A fallback chosen for a summary has only seen the settled prefix.
+                            let preflight =
+                                if uncheckedFallback then
+                                    uncheckedFallback <- false
+
+                                    checkThreshold
+                                        (defaultArg active.model meta.model)
+                                        (dispatcher.TargetScope active prefix tools)
+                                else
+                                    None
+
+                            let! response =
+                                match preflight with
+                                | Some threshold -> Task.FromResult(Error(InferError.CompactAndRetry threshold))
+                                | None ->
+                                    dispatcher.Dispatch
+                                        { active with
+                                            onFallback = Some fallback
+                                        }
+                                        false
+                                        None
+                                        context
+                                        tools
+                                        token
+
+                            match response with
+                            | Ok(value, scope, _, tokens) ->
+                                active <- defaults
+                                served <- tokens |> Option.map (fun total -> scope, context.summary, total)
+                                return Ok value
+                            | Error(InferError.Other _ as error) ->
+                                active <- defaults
+                                return Error error
+                            | Error(InferError.CompactAndRetry _ | InferError.ContextLimit _ as error) ->
+                                return Error error
+                        }
+
+                    let summarize context tools token =
+                        let fallback model rest _ =
+                            select model rest
+                            uncheckedFallback <- true
+                            None
+
+                        Providers.summarize
+                            dispatcher
+                            { active with
+                                onFallback = Some fallback
+                            }
+                            context
+                            tools
+                            token
+
+                    let estimate useAnchor summary window tools =
+                        let scope = dispatcher.TargetScope active prefix tools
+                        UsageAnchor.estimate anchor.Value scope prefix useAnchor summary window tools
+
+                    {
+                        infer = infer
+                        summarize = summarize
+                        estimate = estimate
+                        append = append
+                        drainInputs = drainInputs
+                        budgetStatus = budget
+                        recordSpend = record
+                        emitToolEvent = fun e -> s.Emit(ServerEvent.ToolEvent(run.runId, meta.id, name, e))
                     }
 
                 let loop =
                     {
                         systemPrefix = prefix
-                        compactAtTokens = config.compactAtTokens
+                        compactAtTokens = Config.compactThreshold config meta.model
                         allowParallelTools = true
                         maxSteps = config.maxSteps
-                        tools = Tools.build bindings discovered
-                        ports =
-                            {
-                                infer = Providers.infer dispatcher opts
-                                summarize = Providers.summarize dispatcher opts (Some record)
-                                estimate = Providers.estimateTokens
-                                append = if depth = 0 then s.Append else writer.Append
-                                drainInputs = drain meta.id control true
-                                budgetStatus = budget
-                                recordSpend = record
-                                emitToolEvent = fun e -> s.Emit(ServerEvent.ToolEvent(run.runId, meta.id, name, e))
-                            }
+                        tools = tools
+                        ports = makePorts opts
                     }
 
                 match control with
@@ -1992,7 +2237,13 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                         match Option.bind Result.toOption validation with
                         | Some check ->
                             return!
-                                corrected loop (fun () -> drain meta.id None false DrainMode.Continue) history check ct
+                                corrected
+                                    loop
+                                    (makePorts { opts with webSearch = Some false })
+                                    (fun () -> drain meta.id None false DrainMode.Continue)
+                                    history
+                                    check
+                                    ct
                         | None -> return! Loop.run loop (history ()) ct
             }
 
@@ -2012,10 +2263,9 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                         match! Agents.resume home root hostEnv token with
                         | Error reason -> return Outcome.Failed reason
                         | Ok() ->
-                            let! discovered = s.Mcp.Discover token
                             token.ThrowIfCancellationRequested()
                             let processes = defaultArg run.scopedProcesses s.Processes
-                            return! drive struct (0, root, s.Writer, processes, get discovered, None, token)
+                            return! drive struct (0, root, s.Writer, processes, None, token)
                 with
                 | :? OperationCanceledException when token.IsCancellationRequested -> return Outcome.Cancelled
                 // boundary: complete the session even on a failed journal, tool or provider.
@@ -2060,7 +2310,10 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
 
             let opts =
                 { Providers.options s.Files with
+                    onPartialUsage = Some(charged >> ignore)
+                    canContinue = Some globalBudgetAllows
                     model = Some m.model
+                    sessionId = Some m.id
                 }
 
             let! response =
@@ -2074,6 +2327,8 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                     ct
 
             match response with
+            | Error(InferError.CompactAndRetry _) ->
+                return CommandReply.Refused "Question exceeds the fallback context."
             | Error(InferError.ContextLimit e | InferError.Other e) -> return CommandReply.Refused e
             | Ok(turn, usage) ->
                 usage |> Option.iter (charged >> ignore)
@@ -2176,7 +2431,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
                         | Outcome.Cancelled -> CommandReply.Refused "Cancelled"
                 })
         | SessionCommand.Btw text ->
-            if exhausted () then
+            if not (globalBudgetAllows 0L) then
                 refuse "Exhausted"
             else
                 s.Side(ct, question s text)
@@ -2497,7 +2752,7 @@ type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount,
     member internal _.LocalEvents(id, afterSeq, ct) = subscribe id afterSeq true ct
 
     member internal _.RequestQuestion(request: QuestionRequest, ct: CancellationToken) =
-        withSession request.sessionId ct true (fun s -> s.RequestQuestion(request, ct))
+        withSession request.sessionId ct true (fun s -> s.RequestQuestion(request, None, ct))
 
     member _.SendCommand(id, command, ct: CancellationToken) =
         task {

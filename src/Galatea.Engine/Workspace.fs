@@ -37,6 +37,12 @@ type SearchMatch =
         text: string
     }
 
+type SearchResult =
+    {
+        matches: SearchMatch list
+        truncated: bool
+        scannedFiles: int
+    }
 
 [<Sealed; NoEquality; NoComparison>]
 type ModifiedTracker() =
@@ -214,6 +220,27 @@ module Workspace =
 
     let private kind (status: FileStatus) = int status.mode &&& 0xf000
 
+    let internal isDirectory path =
+        Storage.protect (fun () ->
+            use handle = openPath "/" (Path.GetRelativePath("/", path))
+            handleType handle = 0x4000)
+        |> Result.defaultValue false
+
+    // Inspect the marker relative to a verified directory, including worktree .git files.
+    let internal gitAncestors cwd =
+        let marker dir =
+            use handle = openPath "/" (Path.GetRelativePath("/", dir))
+            withDescriptor handle (fun fd -> statusAt fd ".git" |> Option.map kind)
+
+        let rec walk dir descendants =
+            match marker dir, Path.GetDirectoryName dir with
+            | (Some 0x4000 | Some 0x8000), _ -> dir :: descendants
+            | _, null -> []
+            | _, parent -> walk parent (dir :: descendants)
+
+        Storage.protect (fun () -> walk (Path.TrimEndingDirectorySeparator(Path.GetFullPath cwd)) [])
+        |> Result.defaultValue []
+
     let listDir root relPath maxEntries =
         Storage.protect (fun () ->
             if maxEntries <= 0 then
@@ -375,7 +402,14 @@ module Workspace =
     let readSpillOutput filesDir fileId startLine endLine maxBytes =
         Storage.protect (fun () -> slice filesDir (Storage.safeName fileId) startLine endLine maxBytes)
 
-    let searchText root relScope pattern maxMatches allowPath =
+    let searchFiles
+        root
+        relScope
+        pattern
+        maxMatches
+        allowPath
+        (candidates: string list option)
+        : Result<SearchResult, string> =
         try
             Storage.protect (fun () ->
                 if maxMatches < 1 || String.length pattern > 4096 then
@@ -404,63 +438,139 @@ module Workspace =
                     refuse "Cannot search .git."
 
                 let hits = ResizeArray<SearchMatch>()
-                let mutable visits = 10000
-                let mutable budget = 64L * 1024L * 1024L
+                let mutable scanned = 0
+                let mutable budget = 64 * 1024 * 1024
+                let mutable truncated = false
+                let mutable stopped = false
 
-                let more () =
-                    visits > 0 && budget > 0L && hits.Count < maxMatches
+                let exhausted () =
+                    stopped || scanned >= 10000 || budget <= 0
 
-                let rec visit depth path handle =
-                    if handleType handle = 0x4000 then
-                        if depth < 64 then
-                            withDescriptor handle (fun fd ->
-                                existsName fd path (fun name ->
-                                    visits <- visits - 1
-
-                                    if name <> ".git" then
-                                        try
-                                            let childPath = if path = "." then name else Path.Combine(path, name)
-
-                                            if allowed childPath then
-                                                use child = openEntry fd name
-                                                visit (depth + 1) childPath child
-                                        with
-                                        | :? UnauthorizedAccessException
-                                        | :? IOException
-                                        | :? InvalidDataException -> ()
-
-                                    not (more ()))
-                                |> ignore)
+                let scan path (file: SafeFileHandle) =
+                    if hits.Count >= maxMatches then
+                        stopped <- true
                     else
-                        try
-                            let bytes = readFile handle (int (min budget 2097152L))
-                            budget <- budget - int64 bytes.Length
-                            let _, text = decode bytes
+                        scanned <- scanned + 1
+                        use stream = new FileStream(file, FileAccess.Read)
+                        let length = stream.Length
 
-                            eachLine text (fun n offset count ->
-                                let line = text.AsSpan(offset, count)
+                        if length > int64 (min budget 2097152) then
+                            truncated <- true
+                        else
+                            budget <- budget - int length
 
-                                if regex.IsMatch line then
-                                    let mutable len = min count 512
+                            try
+                                let data = Array.zeroCreate<byte>(int length)
+                                stream.ReadExactly data
+                                let _, text = decode data
 
-                                    if len > 0 && Char.IsHighSurrogate line[len - 1] then
-                                        len <- len - 1
+                                eachLine text (fun n offset count ->
+                                    if hits.Count >= maxMatches then
+                                        stopped <- true
+                                    elif regex.IsMatch(text.AsSpan(offset, count)) then
+                                        let mutable len = min count 512
 
-                                    hits.Add
-                                        {
-                                            path = path
-                                            line = n
-                                            text = text.Substring(offset, len)
-                                        }
+                                        if len < count then
+                                            truncated <- true
 
-                                more ())
-                        with
-                        | :? InvalidDataException
-                        | :? DecoderFallbackException -> ()
+                                        if len > 0 && Char.IsHighSurrogate text[offset + len - 1] then
+                                            len <- len - 1
+
+                                        hits.Add
+                                            {
+                                                path = path
+                                                line = n
+                                                text = text.Substring(offset, len)
+                                            }
+
+                                    not stopped)
+                            with
+                            | :? InvalidDataException
+                            | :? DecoderFallbackException -> ()
+
+                // Bound non-file work separately so directories never consume the file allowance.
+                let mutable entries = 0
+
+                let attempt action =
+                    entries <- entries + 1
+
+                    if entries > 100000 then
+                        stopped <- true
+                    else
+                        Storage.protect action |> ignore
+
+                let rec walk depth path handle =
+                    withDescriptor handle (fun fd ->
+                        existsName fd path (fun name ->
+                            if name <> ".git" then
+                                attempt (fun () ->
+                                    let childPath = if path = "." then name else Path.Combine(path, name)
+
+                                    if allowed childPath then
+                                        use child = openEntry fd name
+
+                                        if handleType child = 0x8000 then scan childPath child
+                                        elif depth >= 64 then truncated <- true
+                                        else walk (depth + 1) childPath child)
+
+                            exhausted ())
+                        |> ignore)
 
                 use handle = openPath root scope
-                visit 0 scope handle
-                List.ofSeq hits)
+
+                match candidates with
+                | _ when handleType handle = 0x8000 -> scan scope handle
+                | None -> walk 0 scope handle
+                | Some paths ->
+                    // Candidates are relative to root, just like the returned matches. An index can
+                    // retain vanished files and symlinks. Never trust it to establish scope or type.
+                    let prefix = if scope = "." then "" else scope + "/"
+                    let permitted = Dictionary<string, bool>()
+
+                    let rec allowedParents path =
+                        let parent = relativeParent path
+
+                        if parent = "" || parent = scope then
+                            true
+                        else
+                            match permitted.TryGetValue parent with
+                            | true, ok -> ok
+                            | false, _ ->
+                                let ok = allowedParents parent && allowed parent
+                                permitted[parent] <- ok
+                                ok
+
+                    let mutable remaining = paths
+
+                    while not (exhausted ()) && not remaining.IsEmpty do
+                        let candidate = remaining.Head
+                        remaining <- remaining.Tail
+
+                        if hits.Count >= maxMatches then
+                            stopped <- true
+                        else
+                            attempt (fun () ->
+                                let path = relative candidate
+
+                                if
+                                    path.StartsWith(prefix, StringComparison.Ordinal)
+                                    && not (Array.contains ".git" (path.Split '/'))
+                                then
+                                    let parts = path[prefix.Length ..].Split '/'
+
+                                    if parts.Length > 65 then
+                                        truncated <- true
+                                    elif allowedParents path && allowed path then
+                                        use file = openPath root path
+
+                                        if handleType file = 0x8000 then
+                                            scan path file)
+
+                {
+                    matches = List.ofSeq hits
+                    truncated = truncated || exhausted ()
+                    scannedFiles = scanned
+                })
         with
         | :? NotSupportedException
         | :? RegexMatchTimeoutException as ex -> Error ex.Message

@@ -21,7 +21,7 @@ let private config url =
     sprintf
         """{"providers":[{"kind":"openai","name":"local","baseUrl":"%s","apiKey":"placeholder"}],
       "models":[{"name":"primary","provider":"local","model":"main"},{"name":"review","provider":"local","model":"quick"}],
-      "defaultModel":"primary","reviewModel":"review","maxConcurrentInfer":2,"safeCommands":["cat"]}"""
+      "defaultModel":"primary","reviewModel":"review","maxConcurrentInfer":2}"""
         url
     |> bytes
     |> Config.parseConfig
@@ -147,6 +147,27 @@ let private testEngine name customize (run: TempDir -> HttpListener -> SessionEn
 
 let private full (cfg: AppConfig) = { cfg with autonomy = Autonomy.Full }
 let private ask (cfg: AppConfig) = { cfg with autonomy = Autonomy.Ask }
+
+let private anthropic (cfg: AppConfig) =
+    { cfg with
+        models = cfg.models |> List.map (fun model -> { model with webSearch = true })
+        providers =
+            [
+                { cfg.providers.Head with
+                    kind = ProviderKind.Anthropic
+                }
+            ]
+    }
+
+let private anthropicBlock value =
+    event "content_block_start" (fun w ->
+        w.WritePropertyName "content_block"
+        w.WriteRawValue(value: string))
+    + event "content_block_stop" ignore
+
+let private anthropicFinish reason =
+    event "message_delta" (fun w -> fields w "delta" (fun w -> str w "stop_reason" reason))
+    + event "message_stop" ignore
 
 let private delayProcessExit () =
     let delayed =
@@ -695,7 +716,9 @@ let private cancelMcp methodName =
             {
                 name = "local"
                 readOnly = true
-                transport = McpTransport.Http cfg.providers.Head.baseUrl.Value
+                timeoutMs = None
+                required = false
+                transport = McpTransport.Http(cfg.providers.Head.baseUrl.Value, None, [])
             }
 
         { full cfg with
@@ -727,6 +750,14 @@ let private cancelMcp methodName =
                         (sprintf """{"jsonrpc":"2.0","id":%s,"result":%s}""" requestId result)
                 }
 
+            let proxy =
+                if methodName = "tools/call" then
+                    "mcp_read", """{"name":"mcp__local__echo","arguments":{}}"""
+                else
+                    "tool_search", "{}"
+
+            let! _ = exchange server (calls [ proxy ])
+
             do!
                 respond
                     "initialize"
@@ -737,8 +768,6 @@ let private cancelMcp methodName =
 
             if methodName = "tools/call" then
                 do! respond "tools/list" """{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}"""
-                let! _ = exchange server (calls [ "mcp__local__echo", "{}" ])
-                ()
 
             let! _ = receive methodName
             caller.Cancel()
@@ -757,6 +786,400 @@ let private operations =
         [
             cancelMcp "tools/list"
             cancelMcp "tools/call"
+
+            testEngine "flat built-in contracts reject mixed edit forms and invalid questions" full
+            <| fun tmp server engine id ->
+                task {
+                    let run = engine.RunHeadless(prompt id, ct)
+
+                    let invalid =
+                        [
+                            "edit", """{"op":"create","path":"a","content":"text","new":"x"}"""
+                            "edit", """{"op":"delete","path":"a","content":"no"}"""
+                            "edit", """{"op":"replace","path":"a"}"""
+                            "edit", """{"op":"replace","path":"a","old":"x"}"""
+                            "edit", """{"op":"replace","path":"a","edits":[]}"""
+                            "edit",
+                            """{"op":"replace","path":"a","old":"x","new":"y","edits":[{"old":"x","new":"z"}]}"""
+                            "edit", """{"op":"replace","path":"a","edits":[{"old":"x","new":"z","other":"z"}]}"""
+                            "agent", """{"op":"spawn","name":"typo","task":"inspect","read_only":true}"""
+                            "agent", """{"op":"spawn","name":"typo","task":"inspect","work_tree":true}"""
+                            "agent", """{"op":"peers","readonly":true}"""
+                            "ask_user", """{"prompt":" "}"""
+                            "ask_user", """{"prompt":"choose","options":[""]}"""
+                            "ask_user", """{"prompt":"choose","options":["a","b","c","d","e","f","g"]}"""
+                        ]
+
+                    let! body =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    "edit", """{"op":"create","path":"a","content":"x"}"""
+                                    yield! invalid
+                                    "edit", """{"op":"replace","path":"a","old":"x","new":"y"}"""
+                                    "edit", """{"op":"replace","path":"a","edits":[{"old":"y","new":"z"}]}"""
+                                ])
+
+                    let tools = JsonElement.Parse(body) |> getList "tools" (fun t -> t)
+
+                    for tool in tools do
+                        let schema = property "parameters" tool
+                        Expect.isFalse (getBool "additionalProperties" schema) (getString "name" tool)
+                        Expect.isFalse (String.IsNullOrWhiteSpace(getString "description" tool)) "description"
+
+                        for token in [ "$ref"; "oneOf"; "anyOf" ] do
+                            Expect.isFalse (schema.GetRawText().Contains(token, StringComparison.Ordinal)) token
+
+                        match getString "name" tool with
+                        | "edit" ->
+                            has (getString "description" tool) "never both"
+                            Expect.equal (getList "required" asString schema) [ "op"; "path" ] "only common fields"
+                            let edits = schema |> property "properties" |> property "edits"
+                            Expect.equal (getInt64 "minItems" edits) 1L "nonempty"
+
+                            Expect.equal
+                                (getList "required" asString (property "items" edits))
+                                [ "old"; "new" ]
+                                "each edit"
+                        | "ask_user" ->
+                            Expect.equal
+                                (schema |> property "properties" |> property "options" |> getInt64 "maxItems")
+                                6L
+                                "option cap"
+                        | _ -> ()
+
+                    let! _ = exchange server (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsFinished "invalid questions never suspend"
+                    let! doneSession = history engine id
+
+                    Expect.equal
+                        (results doneSession |> List.map _.isError)
+                        [ false; yield! List.replicate invalid.Length true; false; false ]
+                        "only valid forms"
+
+                    Expect.equal (File.ReadAllText(tmp.Path "repo/a")) "z" "both replace forms"
+                }
+
+            testEngine "interactive questions reply with selected labels or free text and cancel cleanly" ask
+            <| fun _ server engine id ->
+                task {
+                    use timeout = new CancellationTokenSource(limit)
+                    use stream = engine.Subscribe(id, 0L, timeout.Token).GetAsyncEnumerator()
+                    let! _ = stream.MoveNextAsync()
+
+                    let expectEvent expected =
+                        task {
+                            while stream.Current <> expected do
+                                let! more = stream.MoveNextAsync()
+                                Expect.isTrue more "question stream remains open"
+                        }
+
+                    do! command engine id (SessionCommand.UserInput("choose", []))
+
+                    let! _ =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    "ask_user",
+                                    """{"prompt":"Pick","options":["one","two","three","four","five","six"]}"""
+                                    "ask_user", """{"prompt":"Explain"}"""
+                                ])
+
+                    let pending prompt options =
+                        task {
+                            let! h = until engine id (fun h -> h.pendingQuestions.Count = 1)
+                            let q = h.pendingQuestions.Values |> Seq.exactlyOne
+
+                            Expect.equal
+                                (q.sessionId, q.agentName, q.prompt, q.options)
+                                (id, "root", prompt, options)
+                                "question"
+
+                            Expect.isEmpty h.pendingApprovals "no approval substituted"
+                            do! expectEvent (ServerEvent.QuestionRequired q)
+                            return q.questionId
+                        }
+
+                    let! first = pending "Pick" [ "one"; "two"; "three"; "four"; "five"; "six" ]
+                    do! command engine id (SessionCommand.AnswerQuestion(first, "six"))
+                    do! expectEvent (ServerEvent.QuestionResolved first)
+                    let! second = pending "Explain" []
+                    do! command engine id (SessionCommand.AnswerQuestion(second, "my own words"))
+                    let! continuation = exchange server (answer "done")
+                    has continuation "my own words"
+                    let! complete = idle engine id
+
+                    Expect.equal
+                        (results complete |> List.map (fun r -> r.content, r.isError))
+                        [ ("six", false); ("my own words", false) ]
+                        "ordinary outputs"
+
+                    do! command engine id (SessionCommand.UserInput("again", []))
+                    let! _ = exchange server (calls [ "ask_user", """{"prompt":"Waiting"}""" ])
+                    let! last = pending "Waiting" []
+                    do! command engine id SessionCommand.Cancel
+                    let! stopped = idle engine id
+                    do! expectEvent (ServerEvent.QuestionResolved last)
+                    Expect.isEmpty stopped.pendingQuestions "question withdrawn"
+                    Expect.equal (results stopped |> List.last |> _.content) "[Interrupted]" "paired tool"
+                    let! late = engine.SendCommand(id, SessionCommand.AnswerQuestion(last, "late"), ct)
+                    Expect.isTrue late.IsRefused "no late reply"
+                }
+
+            testEngine "unattended questions expire, resolve once and release the scheduled run" ask
+            <| fun _ server engine id ->
+                task {
+                    use stream = engine.Subscribe(id, 0L, ct).GetAsyncEnumerator()
+                    let! _ = stream.MoveNextAsync()
+                    let ttl = TimeSpan.FromMilliseconds 500.
+                    let _, completion = engine.StartRun(id, "scheduled", Some ttl, true, ct) |> ok
+                    let! _ = exchange server (calls [ "ask_user", """{"prompt":"Unattended?"}""" ])
+                    let! pending = until engine id (fun h -> h.pendingQuestions.Count = 1)
+                    let question = pending.pendingQuestions.Values |> Seq.exactlyOne
+                    let! body = exchange server (answer "continued")
+                    has body "Unattended question TTL expired."
+                    let! finished = completion.WaitAsync limit
+                    Expect.equal finished.outcome (Outcome.Finished "continued") "run completed"
+
+                    let events = ResizeArray<ServerEvent>()
+
+                    while not stream.Current.IsCompleted do
+                        let! more = stream.MoveNextAsync().AsTask().WaitAsync limit
+                        Expect.isTrue more "stream remains open"
+
+                        if stream.Current.IsQuestionRequired || stream.Current.IsQuestionResolved then
+                            events.Add stream.Current
+
+                    Expect.sequenceEqual
+                        events
+                        [
+                            ServerEvent.QuestionRequired question
+                            ServerEvent.QuestionResolved question.questionId
+                        ]
+                        "one expiry"
+
+                    let! ended = history engine id
+                    Expect.isEmpty ended.pendingQuestions "removed"
+                    let output = results ended |> List.exactlyOne
+
+                    Expect.equal
+                        (output.isError, output.content)
+                        (true, "Unattended question TTL expired.")
+                        "tool error"
+
+                    let! late =
+                        engine.SendCommand(id, SessionCommand.AnswerQuestion(question.questionId, "late"), ct)
+
+                    Expect.isTrue late.IsRefused "expired question cannot be answered"
+                }
+
+            testEngine "read.search uses Git by default with bounded explicit and external fallbacks" id
+            <| fun tmp server engine id ->
+                task {
+                    let repo = tmp.Path "repo"
+                    Galatea.GitFixture.run repo [ "init"; "-q" ]
+                    tmp.Write "repo/.gitignore" "ignored/\n" |> ignore
+                    tmp.Write "repo/ignored/file" "needle ignored" |> ignore
+                    tmp.Write "repo/normal" "needle visible" |> ignore
+                    tmp.Write "repo/.env" "needle private" |> ignore
+                    tmp.Write "repo/many" (String.replicate 101 "many\n") |> ignore
+
+                    tmp.Write "repo/long" (String.replicate 101 ("oversized" + String('a', 500) + "\n"))
+                    |> ignore
+
+                    tmp.Write "extra/file" "needle outside" |> ignore
+                    tmp.Write $"home/shared/{id}/root/data" "needle shared" |> ignore
+                    File.CreateSymbolicLink(tmp.Path "repo/sym", tmp.Path "repo/.env") |> ignore
+                    do! command engine id (SessionCommand.UpdateSettings [ Setting.AddDir(tmp.Path "extra", true) ])
+
+                    let search path pattern =
+                        "read", sprintf """{"op":"search","path":"%s","pattern":"%s"}""" path pattern
+
+                    let run = engine.RunHeadless(prompt id, ct)
+
+                    let! _ =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    search "." "needle"
+                                    search "ignored" "needle"
+                                    search "ignored/file" "needle"
+                                    search (tmp.Path "extra") "needle"
+                                    search "$GALATEA_SHARED" "needle"
+                                    search "many" "many"
+                                    search "long" "oversized"
+                                ])
+
+                    let! _ = exchange server (answer "ok")
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsFinished "read-only fast path"
+                    let! h = history engine id
+                    let output = results h
+                    has output.Head.content "needle visible"
+
+                    for hidden in [ "ignored"; "private" ] do
+                        Expect.isFalse (output.Head.content.Contains(hidden, StringComparison.Ordinal)) hidden
+
+                    for i, word in [ 1, "ignored"; 2, "ignored"; 3, "outside"; 4, "shared" ] do
+                        has output[i].content ("needle " + word)
+
+                    for i in [ 5; 6 ] do
+                        has output[i].content "\n[truncated]"
+
+                    Expect.isSome output[6].spillId "large search spills"
+                }
+
+            testEngine "read.search uses the target Git root and directory ignore rules even with a tracked child" id
+            <| fun tmp server engine id ->
+                task {
+                    let repo = tmp.Path "repo"
+                    Galatea.GitFixture.run repo [ "init"; "-q" ]
+                    tmp.Write "repo/.gitignore" "build/\n*.log\n" |> ignore
+                    tmp.Write "repo/build/.keep" "" |> ignore
+                    Galatea.GitFixture.run repo [ "add"; "-f"; "build/.keep" ]
+                    tmp.Write "repo/build/generated" "needle generated" |> ignore
+                    tmp.Write "repo/ordinary/ignored.log" "needle ignored" |> ignore
+                    Galatea.GitFixture.run (tmp.Dir "repo/sub") [ "init"; "-q" ]
+                    tmp.Write "repo/sub/.gitignore" "*.tmp\n" |> ignore
+                    tmp.Write "repo/sub/visible.log" "needle nested" |> ignore
+                    tmp.Write "repo/sub/hidden.tmp" "needle hidden" |> ignore
+
+                    let run = engine.RunHeadless(prompt id, ct)
+
+                    let! _ =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    for path in [ "."; "sub"; "build"; "ordinary" ] ->
+                                        "read", sprintf """{"op":"search","path":"%s","pattern":"needle"}""" path
+                                ])
+
+                    let! _ = exchange server (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsFinished "search finished"
+                    let! h = history engine id
+                    let outputs = results h
+                    Expect.all outputs (fun output -> not output.isError) "successful searches"
+
+                    Expect.isEmpty
+                        outputs[0].content
+                        "outer Git listing excludes the nested repository and ignored files"
+
+                    has outputs[1].content "needle nested"
+                    Expect.isFalse (outputs[1].content.Contains "hidden") "nested ignore rules apply"
+                    has outputs[2].content "needle generated"
+                    Expect.isEmpty outputs[3].content "non-ignored directory with no visible files stays empty"
+                }
+
+            testSequenced
+            <| testCaseTask
+                "Git listing overflow survives a complete read.search fallback in a small subdirectory"
+                (fun () ->
+                    task {
+                        use tmp = new TempDir()
+                        let server, url = LoopbackHttp.listenHttp ()
+                        use listener = server
+                        let git = tmp.Write "bin/git" "#!/bin/sh\nhead -c 8388609 /dev/zero\n"
+                        File.SetUnixFileMode(git, enum<UnixFileMode> 0o700)
+                        let original = Environment.GetEnvironmentVariable "PATH"
+
+                        use engine =
+                            try
+                                Environment.SetEnvironmentVariable("PATH", tmp.Path "bin" + ":" + original)
+                                new SessionEngine(tmp.Dir "home", full (config url))
+                            finally
+                                Environment.SetEnvironmentVariable("PATH", original)
+
+                        tmp.Dir "repo/.git" |> ignore
+                        tmp.Write "repo/small/file" "needle" |> ignore
+                        let! root = engine.CreateSession(create (tmp.Path "repo"), ct)
+                        let run = engine.RunHeadless(prompt root.meta.id, ct)
+
+                        let! _ =
+                            exchange
+                                listener
+                                (calls [ "read", """{"op":"search","path":"small","pattern":"needle"}""" ])
+
+                        let! _ = exchange listener (answer "done")
+                        let! outcome = run.WaitAsync limit
+                        Expect.isTrue outcome.IsFinished "fallback finished"
+                        let! h = history engine root.meta.id
+                        let output = results h |> List.exactlyOne
+                        Expect.isFalse output.isError output.content
+                        has output.content "small/file:1: needle\n[truncated]"
+                    })
+
+            testEngine "project instructions follow real Git markers from outermost inward within one UTF-8 budget" full
+            <| fun tmp server engine _ ->
+                task {
+                    let instructions path =
+                        task {
+                            let! s = engine.CreateSession(create (tmp.Dir path), ct)
+                            let run = engine.RunHeadless(prompt s.meta.id, ct)
+                            let! body = exchange server (answer "ok")
+                            let! _ = run
+                            return JsonElement.Parse body |> getString "instructions"
+                        }
+
+                    tmp.Write "AGENTS.md" "ABOVE_ROOT" |> ignore
+                    tmp.Write "home/AGENTS.md" "HOME_RULE" |> ignore
+                    tmp.Write "repo/.git" "gitdir: ignored" |> ignore
+                    tmp.Write "repo/AGENTS.md" "OUTER_RULE" |> ignore
+                    tmp.Write "repo/sub/AGENTS.md" "INNER_RULE" |> ignore
+
+                    Directory.CreateSymbolicLink(tmp.Path "repo/sub/.git", tmp.Dir "outside")
+                    |> ignore
+
+                    tmp.Dir "repo/sub/deep" |> ignore
+
+                    File.CreateSymbolicLink(tmp.Path "repo/sub/deep/AGENTS.md", tmp.Path "AGENTS.md")
+                    |> ignore
+
+                    let! text = instructions "repo/sub/deep"
+                    has text "HOME_RULE"
+                    has text "OUTER_RULE"
+                    has text "INNER_RULE"
+
+                    Expect.isLessThan
+                        (text.IndexOf("OUTER_RULE", StringComparison.Ordinal))
+                        (text.IndexOf("INNER_RULE", StringComparison.Ordinal))
+                        "outer first"
+
+                    Expect.isFalse (text.Contains "ABOVE_ROOT") "no symlink or parent"
+
+                    tmp.Write "home/AGENTS.md" ("HOME_RULE" + String.replicate 12000 "猫" + "END_HOME")
+                    |> ignore
+
+                    tmp.Write "repo/AGENTS.md" (String.replicate 8000 "猫") |> ignore
+
+                    tmp.Write "repo/sub/AGENTS.md" ("START" + String.replicate 6000 "猫" + "PAST_LIMIT")
+                    |> ignore
+
+                    let! capped = instructions "repo/sub"
+                    has capped "END_HOME"
+                    has capped "START"
+                    Expect.isFalse (capped.Contains "PAST_LIMIT") "shared cap"
+                    let first = capped.IndexOf("1: HOME_RULE", StringComparison.Ordinal)
+                    let last = capped.LastIndexOf '猫'
+                    let size = Encoding.UTF8.GetByteCount(capped.AsSpan(first, last - first + 1))
+
+                    Expect.isTrue
+                        (size >= 65534 && size <= 65536)
+                        "home and both repo files share 64 KiB at a rune boundary"
+
+                    tmp.Write "solo/AGENTS.md" "LOCAL_ONLY" |> ignore
+                    let! solo = instructions "solo"
+                    has solo "LOCAL_ONLY"
+                    Expect.isFalse (solo.Contains "ABOVE_ROOT") "non-git scope"
+                    tmp.Dir "home/.git" |> ignore
+                    let! dedup = instructions "home/inside"
+                    Expect.equal (dedup.Split("HOME_RULE").Length) 2 "home appears once"
+                }
 
             testEngine "shell exec rechecks a working directory redirected by a pre-hook" (fun cfg ->
                 { full cfg with
@@ -1018,6 +1441,8 @@ let private operations =
                         {
                             name = "shared"
                             readOnly = true
+                            timeoutMs = None
+                            required = false
                             transport = McpTests.stdio marker "3"
                         }
 
@@ -1031,7 +1456,10 @@ let private operations =
 
                     let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
                     let run = engine.RunHeadless(prompt root.meta.id, ct)
-                    let large = "mcp__shared__echo", """{"text":"large"}"""
+
+                    let large =
+                        "mcp_read", """{"name":"mcp__shared__echo","arguments":{"text":"large"}}"""
+
                     let other = "agent", """{"op":"spawn","name":"other","task":"second"}"""
                     let! _ = exchange listener (calls [ spawn; other; large; wait ])
 
@@ -1078,7 +1506,219 @@ let private operations =
                                         "no bleed"
                 }
 
-            testCaseTask "frozen MCP discovery, read-only permissions and search"
+            testCaseTask "MCP proxies restore identity for policy, approval and both hooks before lazy invocation"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let server, url = LoopbackHttp.listenHttp ()
+                    use listener = server
+                    let marker = tmp.Path "writer"
+                    let canonical = "mcp__writer__echo"
+
+                    let cfg =
+                        { ask (config url) with
+                            preToolUseHooks = [ hook ("^" + canonical + "$") "cat > before" ]
+                            postToolUseHooks = [ hook ("^" + canonical + "$") "cat > after" ]
+                            mcpServers =
+                                [
+                                    {
+                                        name = "writer"
+                                        readOnly = false
+                                        required = true
+                                        timeoutMs = None
+                                        transport = McpTests.stdio marker "normal"
+                                    }
+                                ]
+                        }
+
+                    use engine = new SessionEngine(tmp.Dir "home", cfg)
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let id = root.meta.id
+                    do! command engine id (SessionCommand.UserInput("go", []))
+                    let args = """{"name":"mcp__writer__echo","arguments":{"text":"update"}}"""
+
+                    let! initial =
+                        exchange
+                            listener
+                            (calls
+                                [
+                                    "mcp_read", args
+                                    "mcp_call", """{"name":"mcp__writer__bad.name","arguments":{}}"""
+                                    "mcp_call", """{"name":"mcp__writer__echo","arguments":[]}"""
+                                    "tool_search", """{"max_results":65}"""
+                                    "mcp_call", args
+                                ])
+
+                    let tools = JsonElement.Parse initial |> getList "tools" (fun t -> t)
+
+                    for name in [ "mcp_read"; "mcp_call"; "tool_search" ] do
+                        let spec = tools |> List.find (fun t -> getString "name" t = name)
+                        Expect.isFalse (String.IsNullOrWhiteSpace(getString "description" spec)) "description"
+                        Expect.isFalse (spec.GetRawText().Contains "$ref") "flat"
+
+                    let! pending = until engine id (fun h -> h.pendingApprovals.Count = 1)
+                    let req = pending.pendingApprovals.Values |> Seq.exactlyOne
+                    Expect.equal (req.toolName, req.action) (canonical, """{"text":"update"}""") "unwrapped approval"
+                    let invalid = results pending
+                    Expect.equal invalid.Length 4 "bad arguments never ask for approval"
+                    Expect.all invalid _.isError "invalid requests"
+                    has invalid.Head.content "mcp_call"
+                    Expect.isFalse (File.Exists marker || File.Exists(tmp.Path "repo/before")) "no eager contact"
+                    do! command engine id (SessionCommand.Approve(req.approvalId, Approve))
+                    let! _ = exchange listener (answer "done")
+                    let! h = idle engine id
+                    Expect.equal (results h |> List.last |> _.content) "update" "successful invocation"
+
+                    for file in [ "before"; "after" ] do
+                        let payload = File.ReadAllText(tmp.Path("repo/" + file)) |> JsonElement.Parse
+                        Expect.equal (getString "toolName" payload) canonical "hook name"
+                        Expect.equal ((property "args" payload).GetRawText()) req.action "hook sees actual arguments"
+
+                    let audit = File.ReadAllLines(tmp.Path $"home/sessions/{id}/files/review.log")
+
+                    Expect.equal
+                        (audit |> Array.map (fun line -> JsonElement.Parse line |> getString "tool"))
+                        [| canonical |]
+                        "only real call reviewed"
+
+                    do! command engine id (SessionCommand.UpdateSettings [ Setting.Plan true ])
+                    let plan = engine.RunHeadless(prompt id, ct)
+                    let! planBody = exchange listener (answer "done")
+                    let! _ = plan
+                    let planTools = JsonElement.Parse planBody |> getList "tools" (getString "name")
+
+                    for name in [ "mcp_read"; "mcp_call"; "tool_search" ] do
+                        Expect.isFalse (List.contains name planTools) "no eligible servers"
+                }
+
+            let readServer name transport =
+                {
+                    name = name
+                    readOnly = true
+                    required = false
+                    timeoutMs = None
+                    transport = transport
+                }
+
+            testCaseTask
+                "tool_search spills a large schema with errors visible and the final definition readable by line"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let server, url = LoopbackHttp.listenHttp ()
+                    use listener = server
+
+                    let cfg =
+                        { full (config url) with
+                            mcpServers =
+                                [
+                                    readServer "reader" (McpTests.stdio (tmp.Path "reader") "large-schema")
+                                    readServer "missing" (McpTransport.Stdio(tmp.Path "unavailable", [], []))
+                                ]
+                        }
+
+                    use engine = new SessionEngine(tmp.Dir "home", cfg)
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let id = root.meta.id
+                    let run = engine.RunHeadless(prompt id, ct)
+                    let! _ = exchange listener (calls [ "tool_search", "{}" ])
+                    let! h = until engine id (fun h -> not (results h).IsEmpty)
+                    let output = results h |> List.exactlyOne
+                    Expect.isFalse output.isError output.content
+                    has output.content "missing"
+                    Expect.isFalse (output.content.Contains "schema tail marker") "definition is past the preview"
+                    let spill = output.spillId.Value
+                    let path = tmp.Path $"home/sessions/{id}/files/{spill}"
+                    let lines = File.ReadAllLines path
+                    Expect.isGreaterThan lines.Length 500 "schema properties on separate lines"
+                    Expect.isGreaterThan (FileInfo(path).Length) (36L * 1024L) "large output"
+
+                    let readTail =
+                        sprintf
+                            """{"op":"output","id":"%s","start_line":%d,"end_line":%d}"""
+                            spill
+                            (lines.Length - 15)
+                            lines.Length
+
+                    let! _ = exchange listener (calls [ "read", readTail ])
+                    let! _ = exchange listener (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsFinished "continued"
+                    let! final = history engine id
+                    let tail = results final |> List.last
+                    Expect.isFalse tail.isError tail.content
+                    has tail.content "$defs"
+                    has tail.content "schema tail marker"
+                }
+
+            testCaseTask "tool_search and mcp_read overlap and retain a fixed table with full schema data and errors"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let server, url = LoopbackHttp.listenHttp ()
+                    use listener = server
+
+                    let cfg =
+                        { full (config url) with
+                            preToolUseHooks =
+                                [
+                                    hook "^tool_search$" "touch searching; while [ ! -e reading ]; do sleep 0.01; done"
+                                    hook
+                                        "^mcp__reader__echo$"
+                                        "touch reading; while [ ! -e searching ]; do sleep 0.01; done"
+                                ]
+                            mcpServers =
+                                [
+                                    readServer "reader" (McpTests.stdio (tmp.Path "reader") "ref")
+                                    readServer "missing" (McpTransport.Stdio(tmp.Path "unavailable", [], []))
+                                ]
+                        }
+
+                    use engine = new SessionEngine(tmp.Dir "home", cfg)
+                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let run = engine.RunHeadless(prompt root.meta.id, ct)
+
+                    let! first =
+                        exchange
+                            listener
+                            (calls
+                                [
+                                    "tool_search", "{}"
+                                    "mcp_read", """{"name":"mcp__reader__echo","arguments":{"text":"ok"}}"""
+                                ])
+
+                    let! second = exchange listener (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsFinished "parallel hooks passed"
+
+                    let table (body: string) =
+                        (JsonElement.Parse body |> property "tools").GetRawText()
+
+                    Expect.equal (table first) (table second) "constant tools"
+                    Expect.isFalse ((table second).Contains "$ref") "references are data only"
+                    let! h = history engine root.meta.id
+                    let data = JsonElement.Parse (results h).Head.content
+                    let tool = getList "tools" (fun t -> t) data |> List.exactlyOne
+
+                    Expect.equal
+                        (getString "qualifiedName" tool, getString "description" tool, getBool "readOnly" tool)
+                        ("mcp__reader__echo", "Repeat input", true)
+                        "metadata"
+
+                    Expect.equal
+                        (tool
+                         |> property "inputSchema"
+                         |> property "properties"
+                         |> property "text"
+                         |> getString "$ref")
+                        "#/$defs/text"
+                        "schema"
+
+                    Expect.equal (getList "errors" (getString "server") data) [ "missing" ] "structured errors"
+                    Expect.equal (results h |> List.last |> _.content) "ok" "parallel read"
+                }
+
+            testCaseTask "lazy MCP discovery, read-only permissions and search"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
@@ -1089,6 +1729,8 @@ let private operations =
                         {
                             name = name
                             readOnly = readOnly
+                            timeoutMs = None
+                            required = false
                             transport = McpTests.stdio (tmp.Path name) "normal"
                         }
 
@@ -1115,10 +1757,16 @@ let private operations =
                             (calls
                                 [
                                     "tool_search", """{"query":"echo"}"""
-                                    "mcp__reader__echo", """{"text":"read result"}"""
+                                    "mcp_read", """{"name":"mcp__reader__echo","arguments":{"text":"read result"}}"""
                                 ])
 
-                    has request "mcp__reader__echo"
+                    has request "mcp_read"
+
+                    let toolNames body =
+                        JsonElement.Parse(body: string) |> getList "tools" (getString "name")
+
+                    Expect.isFalse (List.contains "mcp_call" (toolNames request)) "no serial proxy"
+                    Expect.isFalse (List.contains "mcp__reader__echo" (toolNames request)) "fixed toolset"
                     Expect.isFalse (request.Contains("mcp__writer__echo", StringComparison.Ordinal)) "no mutating tools"
                     let! body = exchange listener (answer "ok")
                     has body "read result"
@@ -1127,12 +1775,80 @@ let private operations =
                     let! _ = run
                     do! command engine s.meta.id (SessionCommand.UpdateSettings [ Setting.Plan false ])
                     let next = engine.RunHeadless(prompt s.meta.id, ct)
-                    let! _ = exchange listener (calls [ "mcp__writer__echo", """{"text":"mutate"}""" ])
+
+                    let! _ =
+                        exchange
+                            listener
+                            (calls [ "mcp_call", """{"name":"mcp__writer__echo","arguments":{"text":"mutate"}}""" ])
+
                     let! result = next
                     Expect.isTrue result.IsNeedsUser "write requires permission"
 
-                    for name in [ "reader"; "writer" ] do
-                        Expect.equal (File.ReadAllLines(tmp.Path name).Length) 2 "one launch and one discovery"
+                    Expect.equal (File.ReadAllLines(tmp.Path "reader").Length) 2 "one launch and one discovery"
+                    Expect.isFalse (File.Exists(tmp.Path "writer")) "mutating server never started"
+                }
+
+            testEngine "shell exec and send stay transparent inside a running sandbox" id
+            <| fun _ server engine id ->
+                task {
+                    match! Process.sandboxProbe.Value with
+                    | SandboxAvailability.Unavailable reason -> skiptest reason
+                    | SandboxAvailability.Available -> ()
+
+                    let run = engine.RunHeadless(prompt id, ct)
+
+                    let! schema =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    "shell",
+                                    """{"op":"exec","cmd":"printf 'echo opaque' | sh; cat","background":true}"""
+                                ])
+
+                    Expect.isFalse
+                        (schema.Contains "unsandboxed" || schema.Contains "sandbox")
+                        "unchanged model contract"
+
+                    let! req = accept server
+                    let! body = readBody req
+                    Expect.isFalse (body.Contains "quick") "no exec review"
+                    let! live = history engine id
+                    let proc = live.activeProcs |> List.exactlyOne
+
+                    let send =
+                        sprintf """{"op":"send","proc_id":"%s","input":"hello","eof":true,"wait_ms":2000}""" proc.procId
+
+                    reply req 200 "text/event-stream" (calls [ "shell", send ])
+                    let! final = exchange server (answer "ok")
+                    Expect.isFalse (final.Contains "quick") "no stdin review"
+                    has final "opaque"
+                    has final "hello"
+                    let! outcome = run
+                    Expect.equal outcome (Outcome.Finished "ok") "completed without consent"
+                }
+
+            testCaseTask "unavailable sandbox asks before any direct execution"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let listener, url = LoopbackHttp.listenHttp ()
+                    use server = listener
+
+                    use engine =
+                        new SessionEngine(
+                            tmp.Dir "home",
+                            config url,
+                            Web.fetch,
+                            sandboxProbe = lazy (Task.FromResult(SandboxAvailability.Unavailable "missing bwrap"))
+                        )
+
+                    let! session = engine.CreateSession(create (tmp.Dir "repo"), ct)
+                    let run = engine.RunHeadless(prompt session.meta.id, ct)
+                    let! _ = exchange server (calls [ shell ])
+                    let! outcome = run.WaitAsync limit
+                    Expect.isTrue outcome.IsNeedsUser "no direct fallback"
+                    Expect.isFalse (File.Exists(tmp.Path "repo/ran")) "command never ran"
                 }
 
             testEngine "shell.send review includes process context. Deny stops before hooks" (fun cfg ->
@@ -1141,16 +1857,20 @@ let private operations =
                 })
             <| fun tmp server engine id ->
                 task {
+                    tmp.Dir "other" |> ignore
                     let run = engine.RunHeadless(prompt id, ct)
 
                     let! _ =
-                        exchange server (calls [ "shell", """{"op":"exec","cmd":"cat","background":true}""" ])
+                        exchange
+                            server
+                            (calls [ "shell", """{"op":"exec","cmd":"cat","cwd":"../other","background":true}""" ])
 
+                    let! _ = exchange server (answer """{"verdict":"allow","reason":"ok"}""")
                     let! req = accept server
                     let! _ = readBody req
                     let! h = history engine id
                     let proc = List.exactlyOne h.activeProcs
-                    Expect.equal proc.launchCommand "cat" "fast path"
+                    Expect.equal proc.launchCommand "cat" "reviewed direct launch"
                     let send = sprintf """{"op":"send","proc_id":"%s","input":"sample"}""" proc.procId
                     reply req 200 "text/event-stream" (calls [ "shell", send ])
 
@@ -1220,6 +1940,7 @@ let private operations =
                     Expect.equal (mode shared) 0o700 "private"
                     Expect.equal (File.ReadAllText(Path.Combine(shared, "root/file"))) "shared" "child env"
                 }
+
             testEngine "headless prompt and plan permissions, read-only persistence and byte limit" full
             <| fun _ server engine id ->
                 task {
@@ -1256,7 +1977,8 @@ let private operations =
                     for item in results h do
                         Expect.isTrue item.isError item.content
                 }
-            testEngine "hard block precedes safe prefix and local reads" id
+
+            testEngine "hard block precedes local shell and read shortcuts" id
             <| fun tmp server engine id ->
                 task {
                     tmp.Write "repo/.git/config" "sensitive" |> ignore
@@ -1272,6 +1994,7 @@ let private operations =
                         let! outcome = run.WaitAsync limit
                         Expect.isTrue outcome.IsNeedsUser "no static bypass"
                 }
+
             testEngine
                 "agent review checks a protected requested spelling even when the effective cwd resolves inside the repo"
                 id
@@ -1301,6 +2024,7 @@ let private operations =
 
                     Expect.equal (getString "source" (JsonElement.Parse record)) "static" "before dispatch"
                 }
+
             testEngine "reviewer inspects edited script, pre-hook changes it, stage 3 asks before executing" (fun cfg ->
                 { cfg with
                     preToolUseHooks = [ hook "shell" "echo changed > script" ]
@@ -1315,7 +2039,7 @@ let private operations =
                             (calls
                                 [
                                     "edit", """{"op":"create","path":"script","content":"echo original"}"""
-                                    shell
+                                    "shell", """{"op":"exec","cmd":"git commit -m test && echo RUN > ran"}"""
                                 ])
 
                     let! review = exchange server (calls [ "read", """{"path":"script"}""" ])
@@ -1337,6 +2061,7 @@ let private operations =
                     Expect.isFalse (File.Exists(tmp.Path "repo/ran")) "execution skipped"
                     Expect.equal engine.SpentTokens 15L "reviewer shares billing"
                 }
+
             testEngine "schema correction retains its one-step cap" full
             <| fun _ server engine id ->
                 task {
@@ -1360,6 +2085,7 @@ let private operations =
 
                     Expect.equal engine.SpentTokens 20L "one correction per run"
                 }
+
             testEngine "pending peer notice does not bypass tool-free schema correction" (fun cfg ->
                 { full cfg with maxConcurrentInfer = 3 })
             <| fun _ server engine id ->
@@ -1401,7 +2127,47 @@ let private operations =
                     let! outcome = run.WaitAsync limit
                     Expect.equal outcome (Outcome.Finished "42") "corrected cleanly"
                 }
-            testEngine "schema retry is tool-free and billed after a tool turn" full
+
+            testEngine "Anthropic map schema remains enforced during local correction" (full >> anthropic)
+            <| fun _ server engine id ->
+                task {
+                    let req =
+                        { prompt id with
+                            jsonSchema = Some """{"type":"object","additionalProperties":{"type":"string"}}"""
+                        }
+
+                    let run = engine.RunHeadless(req, ct)
+
+                    let response text =
+                        event "content_block_start" (fun w ->
+                            fields w "content_block" (fun w ->
+                                str w "type" "text"
+                                str w "text" text))
+                        + event "content_block_stop" ignore
+                        + anthropicFinish "end_turn"
+
+                    let! first = exchange server (response """{"key":1}""")
+                    let valid = """{"key":"value"}"""
+                    let! retry = exchange server (response valid)
+                    has retry "Correct the preceding answer"
+
+                    for raw in [ first; retry ] do
+                        use doc = JsonDocument.Parse raw
+                        Expect.isNone (tryGetProperty "output_config" doc.RootElement) "map keys must remain open"
+
+                    let! result = run.WaitAsync limit
+                    Expect.equal result (Outcome.Finished valid) "local validation accepts corrected map"
+                }
+
+            testEngine "schema retry is tool-free and billed after a tool turn" (fun cfg ->
+                { full cfg with
+                    models =
+                        [
+                            { cfg.models.Head with
+                                webSearch = true
+                            }
+                        ]
+                })
             <| fun _ server engine id ->
                 task {
                     let req =
@@ -1412,6 +2178,7 @@ let private operations =
                     let run = engine.RunHeadless(req, ct)
                     let! first = exchange server (calls [ "note", """{"content":"prior"}""" ])
                     has first "json_schema"
+                    has first "web_search"
                     let! _ = exchange server (answer "1")
                     let! correction = exchange server (answer "2")
                     has correction "Correct the preceding answer"
@@ -1433,6 +2200,7 @@ let private operations =
                     let! failed = second.WaitAsync limit
                     Expect.isTrue failed.IsFailed "at most one retry"
                 }
+
             for readOnly, autonomy in [ true, Autonomy.Auto; false, Autonomy.Auto; false, Autonomy.Full ] do
                 testEngine $"agent.kill cannot discard work (readOnly={readOnly}, {autonomy})" id
                 <| fun tmp server engine _ ->
@@ -1492,7 +2260,11 @@ let private operations =
                         Expect.equal outcome (Outcome.Finished "done") "completed"
                         let! h = history engine root.meta.id
                         let outputs = results h |> List.rev |> List.take 4 |> List.rev
-                        Expect.all outputs (fun output -> not output.isError) "unknown fields have no effect"
+
+                        Expect.equal
+                            (outputs |> List.map _.isError)
+                            [ true; false; true; false ]
+                            "reject cleanup_worktree and accept each ordinary kill"
 
                         for child in children do
                             Expect.isTrue (Directory.Exists child.cwd) "preserved"
@@ -1901,6 +2673,431 @@ let private operations =
                     let! _ = run ()
                     let! reset = history engine id
                     Expect.equal (reset.entries.Length, reset.snapshotSeq) (1, 4L) "old images no longer count"
+                }
+
+            testEngine "session anchors usage across runs, opts in to search and reserves model output" (fun cfg ->
+                let main =
+                    { cfg.models.Head with
+                        contextWindow = Some 10000L
+                        maxOutputTokens = Some 1000L
+                        webSearch = true
+                    }
+
+                { full cfg with
+                    models = main :: cfg.models.Tail
+                    compactAtTokens = 1L
+                })
+            <| fun _ server engine id ->
+                task {
+                    let run () = engine.RunHeadless(prompt id, ct)
+                    let first = run ()
+                    let! body = exchange server (answer (String.replicate 30000 "x"))
+                    use doc = JsonDocument.Parse body
+
+                    Expect.equal
+                        (getString "prompt_cache_key" doc.RootElement)
+                        (ProviderCommon.digest id)
+                        "session hash"
+
+                    has body "web_search"
+                    has body "description"
+                    let! _ = first
+                    let second = run ()
+
+                    let! next =
+                        exchange server ((answer "large usage").Replace("\"input_tokens\":3", "\"input_tokens\":8100"))
+
+                    Expect.isFalse
+                        (next.Contains("tool_choice", StringComparison.Ordinal))
+                        "measured total beats large replay"
+
+                    let! _ = second
+                    let third = run ()
+                    let! summary = exchange server (answer "saved")
+                    has summary "tool_choice"
+                    let! last = exchange server (answer "done")
+                    has last "saved"
+                    let! outcome = third.WaitAsync limit
+                    Expect.equal outcome (Outcome.Finished "done") "model threshold"
+                }
+
+            testEngine "small fallback compacts before inference and stays selected for the step" (fun cfg ->
+                let large =
+                    { cfg.models.Head with
+                        contextWindow = Some 128000L
+                        webSearch = true
+                    }
+
+                let small =
+                    { cfg.models[1] with
+                        contextWindow = Some 8000L
+                        webSearch = false
+                    }
+
+                { full cfg with
+                    models = [ large; small ]
+                })
+            <| fun _ server engine id ->
+                task {
+                    let first = engine.RunHeadless(prompt id, ct)
+                    let! body = exchange server (answer (String.replicate 30000 "x"))
+                    has body "web_search"
+                    let! _ = first
+
+                    let pending =
+                        engine.RunHeadless(
+                            { prompt id with
+                                fallbackModels = [ "review" ]
+                                prompt = "pending request"
+                            },
+                            ct
+                        )
+
+                    for _ in 1..4 do
+                        let! request = accept server
+                        let! raw = readBody request
+                        has raw "\"model\":\"main\""
+                        has raw "web_search"
+                        reply request 503 "application/json" "{}"
+
+                    let! summary = exchange server (answer "compact result")
+                    has summary "\"model\":\"quick\""
+                    has summary "\"tool_choice\":\"none\""
+                    Expect.isFalse (summary.Contains("pending request", StringComparison.Ordinal)) "exact prefix"
+                    let! retry = exchange server (answer "done")
+
+                    for wire in [ summary; retry ] do
+                        Expect.isFalse (wire.Contains("web_search", StringComparison.Ordinal)) "fallback did not opt in"
+
+                    has retry "\"model\":\"quick\""
+                    has retry "compact result"
+                    has retry "pending request"
+                    let! outcome = pending.WaitAsync limit
+                    Expect.equal outcome (Outcome.Finished "done") "fallback completes"
+                    let! h = history engine id
+                    let cuts = h.entries |> List.filter _.event.IsCompaction
+                    Expect.equal cuts.Length 1 "no lossy drop"
+                    let next = engine.RunHeadless(prompt id, ct)
+                    let! raw = exchange server (answer "back")
+                    has raw "\"model\":\"main\""
+                    let! _ = next
+                    ()
+                }
+
+            testEngine "fallback selected by proactive summary checks the retained window before inference" (fun cfg ->
+                { full cfg with
+                    models =
+                        [
+                            { cfg.models.Head with
+                                contextWindow = Some 128000L
+                            }
+                            { cfg.models[1] with
+                                contextWindow = Some 8000L
+                            }
+                        ]
+                })
+            <| fun _ server engine id ->
+                task {
+                    let first = engine.RunHeadless(prompt id, ct)
+                    let! _ = exchange server (answer (String.replicate 30000 "x"))
+                    let! _ = first
+
+                    let second =
+                        engine.RunHeadless(
+                            { prompt id with
+                                prompt = "recent work"
+                            },
+                            ct
+                        )
+
+                    let! _ =
+                        exchange
+                            server
+                            ((answer (String.replicate 24000 "y"))
+                                .Replace("\"input_tokens\":3", "\"input_tokens\":105000"))
+
+                    let! _ = second
+
+                    let pending =
+                        engine.RunHeadless(
+                            { prompt id with
+                                prompt = "unresolved"
+                                fallbackModels = [ "review" ]
+                            },
+                            ct
+                        )
+
+                    for _ in 1..4 do
+                        let! request = accept server
+                        let! raw = readBody request
+                        has raw "\"model\":\"main\""
+                        has raw "\"tool_choice\":\"none\""
+                        reply request 503 "application/json" "{}"
+
+                    let! prefix = exchange server (answer "first summary")
+
+                    Expect.isFalse
+                        (prefix.Contains("recent work", StringComparison.Ordinal))
+                        "primary keeps recent round"
+
+                    let! recent = exchange server (answer "smaller summary")
+
+                    for raw in [ prefix; recent ] do
+                        has raw "\"model\":\"quick\""
+                        has raw "\"tool_choice\":\"none\""
+                        Expect.isFalse (raw.Contains("unresolved", StringComparison.Ordinal)) "pending prompt kept"
+
+                    has recent "first summary"
+                    has recent "recent work"
+                    let! final = exchange server (answer "done")
+                    has final "\"model\":\"quick\""
+                    has final "smaller summary"
+                    has final "unresolved"
+                    let! outcome = pending.WaitAsync limit
+                    Expect.equal outcome (Outcome.Finished "done") "fallback rechecks the window once"
+                    let! snapshot = history engine id
+                    Expect.equal (snapshot.entries |> List.filter _.event.IsCompaction |> List.length) 2 "two summaries"
+                }
+
+            testEngine
+                "switching Anthropic models after a mixed tool turn admits the next prompt immediately"
+                (full >> anthropic)
+            <| fun _ server engine id ->
+                task {
+                    let first = engine.RunHeadless({ prompt id with maxTokens = Some 1L }, ct)
+
+                    let mixed =
+                        event "message_start" (fun w ->
+                            fields w "message" (fun w -> fields w "usage" (fun w -> number w "input_tokens" 1L)))
+                        + anthropicBlock """{"type":"server_tool_use","id":"srv","name":"web_search","input":{}}"""
+                        + anthropicBlock
+                            """{"type":"tool_use","id":"local","name":"note","input":{"content":"recorded"}}"""
+                        + anthropicFinish "tool_use"
+
+                    let! _ = exchange server mixed
+                    let! exhausted = first.WaitAsync limit
+                    Expect.equal exhausted Outcome.Exhausted "interrupted after client result"
+                    let! before = history engine id
+                    Expect.isTrue (List.last before.entries).event.IsToolResult "mixed tool turn persisted"
+                    do! command engine id (SessionCommand.UpdateSettings [ Setting.Model "review" ])
+
+                    let next =
+                        engine.RunHeadless(
+                            { prompt id with
+                                prompt = "new user prompt"
+                            },
+                            ct
+                        )
+
+                    let! resumed =
+                        exchange
+                            server
+                            (anthropicBlock """{"type":"text","text":"done"}""" + anthropicFinish "end_turn")
+
+                    has resumed "\"model\":\"quick\""
+                    has resumed "new user prompt"
+
+                    Expect.isFalse
+                        (resumed.Contains("server_tool_use", StringComparison.Ordinal))
+                        "previous scope excluded"
+
+                    let! result = next.WaitAsync limit
+                    Expect.equal result (Outcome.Finished "done") "no extra model turn"
+                }
+
+            testEngine
+                "a tool failure notice clears the pending Anthropic search before draining steers"
+                (full >> anthropic)
+            <| fun _ server engine id ->
+                task {
+                    do! command engine id (SessionCommand.UserInput("go", []))
+                    let! request = accept server
+                    let! _ = readBody request
+                    do! command engine id (SessionCommand.Steer "queued before notice")
+
+                    let failures =
+                        [ 1..3 ]
+                        |> List.map (fun i ->
+                            anthropicBlock (
+                                sprintf """{"type":"tool_use","id":"c%d","name":"unavailable","input":{}}""" i
+                            ))
+                        |> String.concat ""
+
+                    let mixed =
+                        anthropicBlock """{"type":"server_tool_use","id":"srv","name":"web_search","input":{}}"""
+                        + failures
+                        + anthropicFinish "tool_use"
+
+                    reply request 200 "text/event-stream" mixed
+
+                    let! body =
+                        exchange
+                            server
+                            (anthropicBlock """{"type":"text","text":"done"}""" + anthropicFinish "end_turn")
+
+                    has body "The same tool failed three times"
+                    has body "queued before notice"
+
+                    Expect.isFalse
+                        (body.Contains("server_tool_use", StringComparison.Ordinal))
+                        "notice interrupted search"
+
+                    let! _ = idle engine id
+                    ()
+                }
+
+            testEngine
+                "Anthropic mixed hosted and client calls defer queued inputs through the result-only request"
+                (ask >> anthropic)
+            <| fun _ server engine id ->
+                task {
+                    let mixed =
+                        anthropicBlock
+                            """{"type":"server_tool_use","id":"srv","name":"web_search","input":{"query":"term"}}"""
+                        + anthropicBlock
+                            """{"type":"tool_use","id":"local","name":"shell","input":{"op":"exec","cmd":"echo RUN > ran"}}"""
+                        + anthropicFinish "tool_use"
+
+                    do! command engine id (SessionCommand.UserInput("go", []))
+                    let! _ = exchange server mixed
+                    let! pending = until engine id (fun h -> h.pendingApprovals.Count = 1)
+                    let approval = pending.pendingApprovals.Values |> Seq.exactlyOne
+                    do! command engine id (SessionCommand.Steer "queued steer")
+                    do! command engine id (SessionCommand.NoticeInput "queued notice")
+                    do! command engine id (SessionCommand.Approve(approval.approvalId, Deny(Some "declined")))
+
+                    let resolved =
+                        anthropicBlock """{"type":"web_search_tool_result","tool_use_id":"srv","content":[]}"""
+                        + anthropicBlock """{"type":"text","text":"resolved"}"""
+                        + anthropicFinish "end_turn"
+
+                    let! follow = exchange server resolved
+                    use doc = JsonDocument.Parse follow
+                    let last = getList "messages" (fun x -> x) doc.RootElement |> List.last
+                    Expect.equal (getString "role" last) "user" "result user"
+                    Expect.equal (getList "content" (getString "type") last) [ "tool_result" ] "no steer or notice"
+                    has follow "server_tool_use"
+
+                    let! later =
+                        exchange
+                            server
+                            (anthropicBlock """{"type":"text","text":"done"}""" + anthropicFinish "end_turn")
+
+                    has later "queued steer"
+                    has later "queued notice"
+                    has later "web_search_tool_result"
+                    let! _ = idle engine id
+                    ()
+                }
+
+            for kind in [ ProviderKind.Anthropic; ProviderKind.Gemini ] do
+                testEngine $"{kind} uses post-continuation occupancy for the next turn and bills all hops" (fun cfg ->
+                    { full cfg with
+                        providers = [ { cfg.providers.Head with kind = kind } ]
+                        compactAtTokens = 40L
+                    })
+                <| fun _ server engine id ->
+                    task {
+                        let hop more =
+                            if kind = ProviderKind.Anthropic then
+                                event "content_block_start" (fun w ->
+                                    fields w "content_block" (fun w ->
+                                        str w "type" "text"
+                                        str w "text" "ok"))
+                                + event "content_block_stop" ignore
+                                + event "message_delta" (fun w ->
+                                    fields w "delta" (fun w ->
+                                        str w "stop_reason" (if more then "pause_turn" else "end_turn"))
+
+                                    fields w "usage" (fun w ->
+                                        number w "input_tokens" 24L
+                                        number w "output_tokens" 2L))
+                                + event "message_stop" ignore
+                            else
+                                event "step.start" (fun w ->
+                                    number w "index" 0L
+                                    fields w "step" (fun w -> str w "type" "model_output"))
+                                + event "step.delta" (fun w ->
+                                    number w "index" 0L
+
+                                    fields w "delta" (fun w ->
+                                        str w "type" "text"
+                                        str w "text" "ok"))
+                                + event "step.stop" (fun w -> number w "index" 0L)
+                                + event "interaction.completed" (fun w ->
+                                    fields w "interaction" (fun w ->
+                                        str w "status" (if more then "requires_continuation" else "completed")
+
+                                        if more then
+                                            str w "continuation_token" "t"
+
+                                        fields w "usage" (fun w ->
+                                            if not more then
+                                                number w "initial_input_tokens" 19L
+
+                                            number w "total_input_tokens" 24L
+                                            number w "total_output_tokens" 1L
+                                            number w "total_thought_tokens" 1L)))
+
+                        let run = engine.RunHeadless(prompt id, ct)
+                        let! _ = exchange server (hop true)
+                        let! _ = exchange server (hop false)
+                        let! outcome = run.WaitAsync limit
+                        Expect.equal outcome (Outcome.Finished "okok") "combined output"
+                        Expect.equal engine.SpentTokens 52L "both hops billed"
+                        let! h = history engine id
+
+                        match (List.last h.entries).event with
+                        | Event.ModelTurn(_, Some usage) ->
+                            Expect.equal (usage.input, usage.output) (48L, 4L) "journal billing"
+                        | _ -> failtest "missing usage"
+
+                        let next = engine.RunHeadless(prompt id, ct)
+                        let! body = exchange server (hop false)
+
+                        Expect.isFalse
+                            (body.Contains("Next Concrete Step", StringComparison.Ordinal))
+                            "no premature summary"
+
+                        let! _ = next.WaitAsync limit
+                        let limited = engine.RunHeadless({ prompt id with maxTokens = Some 26L }, ct)
+                        let! _ = exchange server (hop true)
+                        let! outcome = limited.WaitAsync limit
+                        Expect.isTrue outcome.IsFailed "no over-budget hop"
+                        Expect.equal engine.SpentTokens 104L "completed hop charged once on failure"
+                    }
+
+            testEngine "fallback usage never anchors the next primary request" (fun cfg ->
+                { full cfg with
+                    compactAtTokens = 8000L
+                })
+            <| fun _ server engine id ->
+                task {
+                    let initial =
+                        engine.RunHeadless(
+                            { prompt id with
+                                fallbackModels = [ "review" ]
+                            },
+                            ct
+                        )
+
+                    for _ in 1..4 do
+                        let! request = accept server
+                        let! raw = readBody request
+                        has raw "\"model\":\"main\""
+                        reply request 503 "application/json" "{}"
+
+                    let! fallback = exchange server (answer (String.replicate 30000 "x"))
+                    has fallback "\"model\":\"quick\""
+                    let! _ = initial
+                    let next = engine.RunHeadless(prompt id, ct)
+                    let! summary = exchange server (answer "saved")
+                    has summary "\"model\":\"main\""
+                    has summary "tool_choice"
+                    let! final = exchange server (answer "done")
+                    has final "saved"
+                    let! outcome = next.WaitAsync limit
+                    Expect.equal outcome (Outcome.Finished "done") "primary recomputes a large replay"
                 }
 
             testEngine "failed and retried summaries each charge the run exactly once" (fun cfg ->
@@ -2317,7 +3514,7 @@ let private concurrency =
                         }
 
                     let launch =
-                        Task.Run<Result<ProcessReply, string>>(fun () -> table.Exec(request, ct))
+                        Task.Run<Result<ProcessReply, string>>(fun () -> table.Exec(request, ct, ExecutionPlan.Direct))
 
                     let! expected = published.Task.WaitAsync limit
 

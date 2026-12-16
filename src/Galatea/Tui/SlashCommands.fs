@@ -390,7 +390,7 @@ module internal SlashCommands =
     let private context (h: HistorySnapshot) =
         let ctx = Context.project "" h.entries
         let turns = h.entries |> List.sumBy (fun e -> if e.event.IsModelTurn then 1 else 0)
-        let tokens = Providers.estimateTokens ctx []
+        let tokens = Providers.estimateTokens None ctx []
         let note = defaultArg h.latestNote "—"
         $"{turns} model turns · summary {ctx.summary.IsSome} · ~{tokens} transcript tokens\nNote  {note}"
 

@@ -248,7 +248,7 @@ module internal TuiState =
                             yield
                                 item
                                     $"question-{id}"
-                                    TranscriptKind.Notice
+                                    TranscriptKind.PendingQuestion
                                     $"{q.agentName} · Question"
                                     body
                                     ItemState.Complete

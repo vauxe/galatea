@@ -16,6 +16,7 @@ open Galatea.Engine.JsonPrimitives
 
 type ResolvedModel =
     {
+        config: ModelConfig
         kind: ProviderKind
         baseUrl: string
         key: string option
@@ -29,6 +30,9 @@ type ProviderRequest =
         context: Context
         tools: ToolSpec list
         toolChoiceNone: bool
+        promptCacheKey: string option
+        disableCache: bool
+        continuationToken: string option
         webSearch: bool
         jsonSchema: string option
         image: MediaRef -> string
@@ -47,15 +51,34 @@ type ProviderRuntime =
 type SseEvent = { event: string; data: string }
 
 [<NoEquality; NoComparison>]
+type Decoded =
+    | Finished of TurnContent
+    | Continue of parts: TurnBlock list * resume: (ProviderRequest -> ProviderRequest)
+    | Failed of string
+    | ContextLimit of string
+
+type ContextMeasure =
+    | CurrentWindow of int64 option
+    | GeminiInput of initialInput: int64 option * hostedToolUse: bool
+
+let measured step usage =
+    step, usage, CurrentWindow(usage |> Option.map (fun u -> u.input + u.output))
+
+[<NoEquality; NoComparison>]
 type Decoder =
     {
         receive: string -> JsonElement -> bool
-        finish: unit -> TurnContent * Usage option
+        finish: unit -> Decoded * Usage option * ContextMeasure
     }
 
-type Attempt =
-    | Complete of Result<TurnContent * Usage option, InferError>
-    | Transient of TimeSpan
+[<NoEquality; NoComparison>]
+type private Attempt =
+    | Complete of Result<Decoded * Usage option * ContextMeasure, InferError>
+    | Transient of TimeSpan * InferError
+
+let headersTimeout = TimeSpan.FromSeconds 120.
+let streamIdleTimeout = TimeSpan.FromSeconds 180.
+let totalTimeout = TimeSpan.FromMinutes 15.
 
 let createClient (custom: HttpMessageHandler option) =
     let rec configure (handler: HttpMessageHandler) =
@@ -201,6 +224,10 @@ let schema w name (tool: ToolSpec) =
             invalid "Tool schemas must be $ref-free."
 
     str w "name" tool.name
+
+    if not (String.IsNullOrWhiteSpace tool.description) then
+        str w "description" tool.description
+
     w.WritePropertyName(name: string)
     w.WriteRawValue(tool.schema, skipInputValidation = true)
 
@@ -219,7 +246,7 @@ type private UserGroup =
     | EmptyPrompt
     | WritingUser
 
-// Messages and generateContent require a single user turn after each model response.
+// Anthropic Messages requires a single user turn after each model response.
 let grouped (w: Utf8JsonWriter) field modelRole req writeModel writeResult writePrompt =
     let mutable group = NoUser
 
@@ -317,7 +344,7 @@ let completed blocks =
     else
         TurnContent.FinalText(content blocks)
 
-let classify status (body: string) =
+let private classify status (body: string) detail =
     let has (s: string) =
         body.Contains(s, StringComparison.OrdinalIgnoreCase)
 
@@ -353,15 +380,14 @@ let classify status (body: string) =
         status = 413
         || ((status = 400 || status = 200) && (explicit || (oversized && not outputLimit)))
     then
-        InferError.ContextLimit "Provider context limit exceeded."
-    elif status = 200 then
-        InferError.Other "Provider returned a stream error."
+        InferError.ContextLimit $"Provider context limit exceeded (HTTP {status}).{detail}"
     else
-        InferError.Other $"Provider request failed (HTTP {status})."
+        InferError.Other $"Provider request failed (HTTP {status}).{detail}"
 
 // Scan bytes before decoding so even a single unterminated line cannot exceed the cap.
 let readSseEvents (stream: Stream) receive (ct: CancellationToken) =
     task {
+        use idle = CancellationTokenSource.CreateLinkedTokenSource ct
         use line = new MemoryStream()
         let utf8 = UTF8Encoding(false, true)
         let buffer = Array.zeroCreate<byte> 8192
@@ -405,7 +431,8 @@ let readSseEvents (stream: Stream) receive (ct: CancellationToken) =
                     data.Append(value).Append('\n') |> ignore
 
         while reading do
-            let! n = stream.ReadAsync(buffer.AsMemory(), ct)
+            idle.CancelAfter streamIdleTimeout
+            let! n = stream.ReadAsync(buffer.AsMemory(), idle.Token)
 
             if n = 0 then
                 if line.Length > 0L then
@@ -434,7 +461,82 @@ let readSseEvents (stream: Stream) receive (ct: CancellationToken) =
                             line.WriteByte buffer[i]
     }
 
-let private streamResult response started decoder ct =
+let private requestId (response: HttpResponseMessage) =
+    [ "request-id"; "x-request-id"; "openai-request-id"; "anthropic-request-id" ]
+    |> List.tryPick (fun key ->
+        match response.Headers.TryGetValues key with
+        | true, NonNull values -> Seq.tryHead values
+        | _ -> None)
+
+// Only expose bounded diagnostic fields. Never echo arbitrary request data or a raw error body.
+let private diagnostic status id key (body: string) =
+    let decode root =
+        let err = tryGetProperty "error" root |> Option.defaultValue root
+
+        let code =
+            match tryGetProperty "code" err with
+            | Some c when c.ValueKind = JsonValueKind.Number -> Some(c.GetRawText())
+            | Some c when c.ValueKind = JsonValueKind.String -> Some(asString c)
+            | _ -> tryGetString "type" err
+
+        code, tryGetString "message" err, tryGetString "request_id" root
+
+    let code, message, serverId =
+        parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes body)) decode
+        |> Result.defaultValue (None, None, None)
+
+    let redact isMessage (s: string) =
+        let clean =
+            match key with
+            | Some k -> s.Replace(k, "[redacted]", StringComparison.Ordinal)
+            | None -> s
+
+        let sensitive =
+            [
+                "bearer "
+                "sk-"
+                "AIza"
+                "eyJ"
+                "secret"
+                "password"
+                "authorization"
+                if isMessage then
+                    "api key"
+                    "api_key"
+                    "api-key"
+                    "token="
+                    "token:"
+                    "token "
+                    "data:"
+                    "https://"
+                    "http://"
+                    "@"
+            ]
+
+        let mutable stop = min 180 clean.Length
+
+        for marker in sensitive do
+            let i = clean.IndexOf(marker, StringComparison.OrdinalIgnoreCase)
+
+            if i >= 0 then
+                stop <- min i stop
+
+        String(Array.init stop (fun i -> if Char.IsControl clean[i] then ' ' else clean[i]))
+        + (if stop < clean.Length then "[redacted]" else "")
+
+    let field label value =
+        value
+        |> Option.map (fun s -> " " + label + redact (label = "") s)
+        |> Option.defaultValue ""
+
+    let detail =
+        field "code=" code
+        + field "" message
+        + field "request_id=" (Option.orElse serverId id)
+
+    code, classify status body detail
+
+let private streamResult response started decoder id key ct =
     task {
         let mutable failure = None
 
@@ -443,23 +545,19 @@ let private streamResult response started decoder ct =
                 JsonDocument.Parse(frame.data, JsonDocumentOptions(AllowDuplicateProperties = false))
 
             let root = doc.RootElement
-            let kind = tryGetString "type" root |> Option.defaultValue frame.event
+
+            let kind =
+                tryGetString "type" root
+                |> Option.orElseWith (fun () -> tryGetString "event_type" root)
+                |> Option.defaultValue frame.event
 
             if
                 kind = "error"
                 || kind = "response.failed"
                 || (tryGetProperty "error" root).IsSome
             then
-                let response = tryGetProperty "response" root |> Option.defaultValue root
-                let error = tryGetProperty "error" response |> Option.defaultValue response
-
-                let code =
-                    if error.ValueKind <> JsonValueKind.Object then
-                        None
-                    else
-                        match tryGetProperty "code" error with
-                        | Some c when c.ValueKind = JsonValueKind.String -> Some(asString c)
-                        | _ -> tryGetString "type" error
+                let payload = tryGetProperty "response" root |> Option.defaultValue root
+                let code, error = diagnostic 200 id key (payload.GetRawText())
 
                 failure <-
                     Some(
@@ -467,8 +565,8 @@ let private streamResult response started decoder ct =
                         | Some("rate_limit_exceeded" | "rate_limit_error" | "server_error" | "overloaded_error") when
                             not (started ())
                             ->
-                            Transient TimeSpan.Zero
-                        | _ -> Complete(Error(classify 200 (error.GetRawText())))
+                            Transient(TimeSpan.Zero, error)
+                        | _ -> Complete(Error error)
                     )
 
                 true
@@ -476,96 +574,189 @@ let private streamResult response started decoder ct =
                 decoder.receive kind root
 
         do! readSseEvents response receive ct
-        return failure |> Option.defaultWith (fun () -> Complete(validate (decoder.finish ())))
+        return failure |> Option.defaultWith (fun () -> Complete(Ok(decoder.finish ())))
     }
 
-let private send runtime (request: HttpRequestMessage) started decoder (ct: CancellationToken) =
+let private send runtime (request: HttpRequestMessage) started decoder key (ct: CancellationToken) =
     task {
         use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
-        deadline.CancelAfter(TimeSpan.FromMinutes 5.)
-        let token = deadline.Token
+        deadline.CancelAfter headersTimeout
 
         use! response =
-            runtime.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+            runtime.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
 
+        deadline.CancelAfter streamIdleTimeout
         let status = int response.StatusCode
+        let id = requestId response
+        use! stream = response.Content.ReadAsStreamAsync deadline.Token
 
-        if status = 429 || status >= 500 then
-            let delay =
-                match response.Headers.RetryAfter with
-                | null -> TimeSpan.Zero
-                | value -> value.Delta.GetValueOrDefault(value.Date.GetValueOrDefault() - DateTimeOffset.UtcNow)
-
-            return Transient delay
+        if response.IsSuccessStatusCode then
+            deadline.CancelAfter Timeout.InfiniteTimeSpan
+            return! streamResult stream started decoder id key ct
         else
-            use! stream = response.Content.ReadAsStreamAsync token
+            let buffer = Array.zeroCreate<byte> 65536
 
-            if response.IsSuccessStatusCode then
-                return! streamResult stream started decoder token
+            let! n =
+                stream.ReadAtLeastAsync(buffer.AsMemory(), buffer.Length, false, deadline.Token)
+
+            let _, error = diagnostic status id key (Encoding.UTF8.GetString(buffer, 0, n))
+
+            if status = 429 || (status >= 500 && status <= 599) then
+                let delay =
+                    match response.Headers.RetryAfter with
+                    | null -> TimeSpan.Zero
+                    | value -> value.Delta.GetValueOrDefault(value.Date.GetValueOrDefault() - DateTimeOffset.UtcNow)
+
+                return Transient(delay, error)
             else
-                let buffer = Array.zeroCreate<byte> 65536
-                let! n = stream.ReadAtLeastAsync(buffer.AsMemory(), buffer.Length, false, token)
-                return Complete(Error(classify status (Encoding.UTF8.GetString(buffer, 0, n))))
+                return Complete(Error error)
     }
 
-let private execute runtime resolve prepare model (ct: CancellationToken) =
+let private execute runtime prepare (req: ProviderRequest) started (ct: CancellationToken) =
     task {
-        let mutable started = false
+        do! runtime.gate.WaitAsync ct
 
         try
-            let! resolved = resolve model (fun () -> started <- true)
+            let path, headers, body, decoder = prepare req
+            use message = new HttpRequestMessage(HttpMethod.Post, req.model.baseUrl + path)
+            message.Content <- new ByteArrayContent(body)
+            (nonNull message.Content).Headers.ContentType <- Headers.MediaTypeHeaderValue "application/json"
+            message.Headers.Accept.Add(Headers.MediaTypeWithQualityHeaderValue "text/event-stream")
 
-            match resolved with
-            | Error msg -> return Complete(Error(InferError.Other msg))
-            | Ok(req: ProviderRequest) ->
-                do! runtime.gate.WaitAsync ct
+            for (name: string), (value: string) in headers do
+                message.Headers.Add(name, value)
 
-                try
-                    let path, headers, body, decoder = prepare req
-                    use message = new HttpRequestMessage(HttpMethod.Post, req.model.baseUrl + path)
-                    message.Content <- new ByteArrayContent(body)
-                    (nonNull message.Content).Headers.ContentType <- Headers.MediaTypeHeaderValue "application/json"
-                    message.Headers.Accept.Add(Headers.MediaTypeWithQualityHeaderValue "text/event-stream")
+            return! send runtime message started decoder req.model.key ct
+        finally
+            runtime.gate.Release() |> ignore
+    }
 
-                    for (name: string), (value: string) in headers do
-                        message.Headers.Add(name, value)
+let private combine prior current =
+    match prior, current with
+    | None, usage
+    | usage, None -> usage
+    | Some a, Some b ->
+        Some
+            {
+                input = a.input + b.input
+                cachedInput = a.cachedInput + b.cachedInput
+                cacheWrite = a.cacheWrite + b.cacheWrite
+                output = a.output + b.output
+            }
 
-                    return! send runtime message (fun () -> started) decoder ct
-                finally
-                    runtime.gate.Release() |> ignore
+let private prepend previous turn =
+    match turn with
+    | TurnContent.FinalText parts -> TurnContent.FinalText(content previous @ parts)
+    | TurnContent.Truncated parts -> TurnContent.Truncated(content previous @ parts)
+    | TurnContent.ToolCalls parts -> TurnContent.ToolCalls(previous @ parts)
+    | TurnContent.Refused _ -> turn
+
+// Pin the authorized model during continuations. A retry builds a fresh body only after admission.
+let run runtime resolve prepare candidates onPartialUsage canContinue (ct: CancellationToken) =
+    // Transfer billing to the caller only on a validated success. Any other exit
+    // (including cancellation while waiting for a slot) settles completed hops here.
+    let mutable pending: Usage option = None
+    let mutable firstInput = None
+    let mutable allReported = true
+
+    let occupancy hops measure =
+        match measure, pending with
+        | CurrentWindow total, _ -> total
+        | GeminiInput(initial, hostedToolUse), Some usage when allReported ->
+            if hops = 0 && not hostedToolUse then
+                Some(defaultArg initial usage.input + usage.output)
+            else
+                // Hosted tools can already have accumulated input within a single response.
+                firstInput
+                |> Option.orElse initial
+                |> Option.map (fun input -> input + usage.output)
+        | GeminiInput _, _ -> None
+
+    let withinBudget () =
+        let tokens =
+            pending |> Option.map (fun u -> u.input + u.output) |> Option.defaultValue 0L
+
+        canContinue |> Option.forall (fun allowed -> allowed tokens)
+
+    let rec candidate (token: CancellationToken) names =
+        task {
+            match names with
+            | [] -> return Error(InferError.Other "No model configured.")
+            | model :: rest ->
+                let! resolved = resolve model rest token
+
+                match resolved with
+                | Error err -> return Error err
+                | Ok make -> return! attempt token make rest 0 [] id 0
+        }
+
+    and attempt (token: CancellationToken) make rest hops prior continuation retries =
+        task {
+            token.ThrowIfCancellationRequested()
+            let mutable started = false
+            let req: ProviderRequest = make (fun () -> started <- true) |> continuation
+
+            match! execute runtime prepare req (fun () -> started) token with
+            | Complete(Error e) -> return Error e
+            | Complete(Ok(step, spend, measure)) ->
+                pending <- combine pending spend
+                allReported <- allReported && spend.IsSome
+
+                match measure with
+                | GeminiInput(initial, _) when hops = 0 -> firstInput <- initial
+                | GeminiInput _
+                | CurrentWindow _ -> ()
+
+                match step with
+                | Finished turn ->
+                    return
+                        validate (prepend prior turn, pending)
+                        |> Result.map (fun value -> value, req.model.scope, req.model.config, occupancy hops measure)
+                | Failed msg -> return Error(InferError.Other msg)
+                | ContextLimit msg -> return Error(InferError.ContextLimit msg)
+                | Continue _ when hops >= 5 -> return Error(InferError.Other "Provider continuation limit exceeded.")
+                | Continue _ when not (withinBudget ()) ->
+                    return Error(InferError.Other "Token budget exhausted before continuation.")
+                | Continue(parts, resume) -> return! attempt token make rest (hops + 1) (prior @ parts) resume 0
+            | Transient(delay, _) when retries < 3 ->
+                let ms =
+                    max delay.TotalMilliseconds (float (200 <<< retries))
+                    + Random.Shared.NextDouble() * 100.
+
+                do! Task.Delay(TimeSpan.FromMilliseconds(min totalTimeout.TotalMilliseconds ms), token)
+                return! attempt token make rest hops prior continuation (retries + 1)
+            | Transient(_, error) ->
+                if hops = 0 && not rest.IsEmpty then
+                    return! candidate token rest
+                else
+                    return Error error
+        }
+
+    task {
+        use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
+        deadline.CancelAfter totalTimeout
+        let token = deadline.Token
+
+        try
+            try
+                let! result = candidate token candidates
+
+                if Result.isOk result then
+                    pending <- None
+
+                return result
+            finally
+                Option.iter (defaultArg onPartialUsage ignore) pending
         with
-        | :? ImageWindowExceeded as ex -> return Complete(Error(InferError.ContextLimit ex.Message))
+        | :? ImageWindowExceeded as ex -> return Error(InferError.ContextLimit ex.Message)
         | :? OperationCanceledException when not ct.IsCancellationRequested ->
-            return Complete(Error(InferError.Other "Provider request timed out."))
+            return Error(InferError.Other "Provider request timed out.")
         | :? JsonException
         | :? FormatException
         | :? InvalidOperationException
-        | :? ArgumentException -> return Complete(Error(InferError.Other "Malformed provider request or stream."))
+        | :? ArgumentException -> return Error(InferError.Other "Malformed provider request or stream.")
         | :? HttpRequestException
         | :? IOException
         | :? InvalidDataException
-        | :? UnauthorizedAccessException as ex -> return Complete(Error(InferError.Other ex.Message))
+        | :? UnauthorizedAccessException as ex -> return Error(InferError.Other ex.Message)
     }
-
-// Only HTTP failures before streaming and explicit pre-generation errors produce Transient.
-let run runtime resolve prepare candidates (ct: CancellationToken) =
-    let rec attempt model rest index =
-        task {
-            ct.ThrowIfCancellationRequested()
-            let! result = execute runtime resolve prepare model ct
-
-            match result with
-            | Complete value -> return value
-            | Transient delay when index < 2 ->
-                let ms = min 5000. (max delay.TotalMilliseconds (float (200 <<< index)))
-                do! Task.Delay(int ms, ct)
-                return! attempt model rest (index + 1)
-            | Transient _ ->
-                match rest with
-                | next :: tail -> return! attempt next tail 0
-                | [] -> return Error(InferError.Other "Provider unavailable or rate limited.")
-        }
-
-    match candidates with
-    | head :: tail -> attempt head tail 0
-    | [] -> Task.FromResult(Error(InferError.Other "No model configured."))

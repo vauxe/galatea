@@ -151,6 +151,7 @@ module Entry =
             fields w "usage" (fun w ->
                 number w "input" u.input
                 number w "cachedInput" u.cachedInput
+                number w "cacheWrite" u.cacheWrite
                 number w "output" u.output))
 
     let private usage item =
@@ -159,6 +160,7 @@ module Entry =
             {
                 input = getInt64 "input" u
                 cachedInput = getInt64 "cachedInput" u
+                cacheWrite = getInt64 "cacheWrite" u
                 output = getInt64 "output" u
             })
 
@@ -458,37 +460,7 @@ module Journal =
 
     let readEntries sessionDir = readAfterSeq sessionDir 0L
 
-    let internal latestNoteOnPath (path: Entry list) =
-        // Walk backwards so call order wins over completion order. IDs may recur in a later turn.
-        let successes = HashSet<string>()
-        let mutable cutoff = None
-        let mutable result = None
-
-        let note =
-            function
-            | TurnBlock.Call call when call.name = "note" && successes.Contains call.id ->
-                let json = Text.Encoding.UTF8.GetBytes call.args
-                parseObject (ReadOnlyMemory json) (getString "content") |> Result.toOption
-            | TurnBlock.Call _
-            | TurnBlock.Content _ -> None
-
-        for entry in List.rev path do
-            if result.IsNone && entry.seq > defaultArg cutoff 0L then
-                match entry.event with
-                | Event.Compaction(upto, _, _) ->
-                    if cutoff.IsNone then
-                        cutoff <- Some upto
-                | Event.ToolResult r ->
-                    if not r.output.isError then
-                        successes.Add r.callId |> ignore
-                | Event.ModelTurn(TurnContent.ToolCalls blocks, _) ->
-                    result <- List.rev blocks |> List.tryPick note
-                    successes.Clear()
-                | Event.ModelTurn((TurnContent.FinalText _ | TurnContent.Truncated _ | TurnContent.Refused _), _)
-                | Event.Input _
-                | Event.Rewind _ -> successes.Clear()
-
-        result
+    let internal latestNoteOnPath path = History.latestNote (List.rev path)
 
     let latestNote entries =
         History.activePath entries |> latestNoteOnPath

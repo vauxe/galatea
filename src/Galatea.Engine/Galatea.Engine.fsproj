@@ -18,6 +18,7 @@
     <Compile Include="Workspace.fs" />
     <Compile Include="Memory.fs" />
     <Compile Include="Catalog.fs" />
+    <Compile Include="Sandbox.fs" />
     <Compile Include="Process.fs" />
     <Compile Include="Hooks.fs" />
     <Compile Include="Web.fs" />

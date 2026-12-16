@@ -6,7 +6,9 @@ open Expecto
 open Galatea.Engine
 open Galatea.Tests.EngineFixture
 
-let private parse = Catalog.parseFrontmatter CatalogKind.Agent
+let private parse repo name =
+    Catalog.parseFrontmatter CatalogKind.Agent repo name ("/agents/" + name + ".md")
+
 let private front fields = "---\n" + fields + "\n---\nbody\n"
 
 let private unitCases =
@@ -23,6 +25,7 @@ let private unitCases =
                     entry
                     {
                         name = "docs"
+                        path = "/agents/docs.md"
                         description = "why: now"
                         kind = CatalogKind.Agent
                         model = Some "review"
@@ -117,6 +120,38 @@ let private files =
                 Expect.stringContains index "testing" "descriptions"
                 Expect.isFalse (index.Contains("body", StringComparison.Ordinal)) "no prompt"
                 Expect.isFalse (index.Contains("preferred", StringComparison.Ordinal)) "no model"
+            }
+            test "skill extensions skip their indented values without weakening known fields or agent validation" {
+                use tmp = new TempDir()
+
+                let metadata =
+                    "metadata:\n  tags:\n    - build\n    - docs\n  model: ignore\nallowed-tools: |\n  first\n  second\ndescription: Example\nreadonly: true"
+
+                let skill = tmp.Write "home/skills/demo/SKILL.md" (front metadata)
+                let agent = tmp.Write "home/agents/demo.md" "body"
+                let entries = Catalog.load (tmp.Path "home") None
+                Expect.equal (entries |> List.map _.path) [ skill; agent ] "canonical paths"
+                Expect.isTrue entries.Head.readOnly "known key after nested data"
+
+                Expect.stringContains
+                    (Catalog.renderCatalogIndex entries)
+                    $"- skill `demo` ({skill}) — Example"
+                    "usable skill path"
+
+                Expect.isError (parse false "demo" (front metadata)) "agent is strict"
+
+                for key in
+                    [
+                        "name: wrong"
+                        "readonly: maybe"
+                        "worktree: false"
+                        "model: forbidden"
+                        "description: 'unclosed"
+                        "description: text\n  nested"
+                    ] do
+                    Expect.isError
+                        (Catalog.parseFrontmatter CatalogKind.Skill true "demo" skill (front ("extra:\n  - x\n" + key)))
+                        key
             }
             test "a malformed user document does not transfer its name to a repo entry" {
                 use tmp = new TempDir()

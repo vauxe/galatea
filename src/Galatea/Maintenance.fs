@@ -90,6 +90,10 @@ let setupWith
                 {
                     name = model
                     provider = source.name
+                    contextWindow = None
+                    maxOutputTokens = None
+                    reasoningEffort = None
+                    webSearch = false
                     model = model
                 }
 

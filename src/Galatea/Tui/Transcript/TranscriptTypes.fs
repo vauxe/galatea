@@ -42,7 +42,20 @@ type TranscriptKind =
     | Tool
     | Reasoning
     | Notice
+    | PendingQuestion
     | Compacted
+
+    member internal this.IsLiteral =
+        match this with
+        | UserMessage
+        | Shell
+        | PendingQuestion -> true
+        | Message
+        | AssistantMessage
+        | Tool
+        | Reasoning
+        | Notice
+        | Compacted -> false
 
 type SummaryRole =
     | StatusPart

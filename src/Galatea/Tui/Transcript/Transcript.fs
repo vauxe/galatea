@@ -1475,7 +1475,7 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
         match position with
         | Some(TranscriptPosition.Text position) ->
             this.Entry position.entryId
-            |> Option.filter (fun entry -> entry.kind <> UserMessage && entry.kind <> Shell)
+            |> Option.filter (fun entry -> not entry.kind.IsLiteral)
             |> Option.bind (fun entry ->
                 let parsed = TranscriptMarkdown.parse entry.text
 

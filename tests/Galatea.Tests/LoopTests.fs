@@ -241,6 +241,158 @@ let private compaction =
     testList
         "unit.compaction"
         [
+            testTask "anchor triggers only the threshold, summary preserves the exact prefix, note and recent rounds" {
+                let note =
+                    { call "note" "n" with
+                        args = """{"content":"keep this exact note"}"""
+                    }
+
+                let older = [ input "old"; model (calls [ note ]); reply "n"; input "more"; answer ]
+
+                let recent =
+                    [
+                        for i in 1..3 do
+                            model (calls [ read (string i) ])
+                            reply (string i)
+                    ]
+
+                let log = older @ recent @ [ input "now" ]
+                let s = Scenario(log, [ doneTurn ])
+                let mutable anchors = 0
+
+                let estimate anchored (summary: string option) (window: Entry list) _ =
+                    if anchored then
+                        anchors <- anchors + 1
+                        101L
+                    elif summary.IsSome then
+                        150L
+                    else
+                        200L + int64 window.Length
+
+                let summarize ctx _ _ =
+                    Expect.equal ctx (Context.project "system" (entries older)) "unmodified resolved prefix"
+                    Task.FromResult(Ok("summary", None))
+
+                let! outcome =
+                    s.Run(
+                        { s.Ports with
+                            summarize = summarize
+                            estimate = estimate
+                        },
+                        threshold = 100L
+                    )
+
+                Expect.equal outcome (Outcome.Finished "done") "done"
+                Expect.equal anchors 1 "anchor only for threshold"
+
+                Expect.equal
+                    s.Requests.Head.messages
+                    (Context.project "system" (entries (recent @ [ input "now" ]))).messages
+                    "three recent rounds"
+
+                Expect.stringContains s.Requests.Head.summary.Value "keep this exact note" "successful note"
+
+                Expect.equal
+                    (Context.project "system" (entries (log @ [ s.Events.Head ])))
+                    s.Requests.Head
+                    "durable cut"
+            }
+            testTask "context limits allow three progressively smaller retries in a single step" {
+                for succeeds in [ true; false ] do
+                    let rounds =
+                        [
+                            for i in 1..10 do
+                                input (string i)
+                                answer
+                        ]
+
+                    let s = Scenario(rounds @ [ input "pending" ], [])
+                    let sizes = ResizeArray<int>()
+
+                    let infer (ctx: Context) _ _ =
+                        sizes.Add ctx.messages.Length
+                        Expect.equal (List.last ctx.messages) (Message.Prompt(User, "pending", [])) "pending preserved"
+
+                        if succeeds && sizes.Count = 4 then
+                            Task.FromResult(Ok(doneTurn, None))
+                        else
+                            Task.FromResult(limit (string sizes.Count))
+
+                    let! outcome = s.Run({ s.Ports with infer = infer }, maxSteps = 1)
+
+                    Expect.equal
+                        outcome
+                        (if succeeds then
+                             Outcome.Finished "done"
+                         else
+                             Outcome.Failed "4")
+                        "bounded retries"
+
+                    Expect.sequenceEqual sizes [ 21; 11; 5; 1 ] "progressive cuts"
+                    Expect.equal (s.Events |> List.filter _.IsCompaction |> List.length) 3 "three durable drops"
+            }
+            testTask "fallback with no settled cuts tries pinned candidates with the original window" {
+                for log in
+                    [
+                        [ input "first" ]
+                        [ input "old"; answer; Event.Compaction(2L, "saved", None); input "pending" ]
+                    ] do
+                    let s = Scenario(log, [ doneTurn ])
+                    let expected = Context.project "system" (entries log)
+                    let mutable attempts = 0
+
+                    let infer ctx tools ct =
+                        Expect.equal ctx expected "no prompt or summary lost"
+                        attempts <- attempts + 1
+
+                        if attempts < 3 then
+                            Task.FromResult(Error(InferError.CompactAndRetry 1L))
+                        else
+                            s.Ports.infer ctx tools ct
+
+                    let! outcome = s.Run({ s.Ports with infer = infer }, maxSteps = 1)
+                    Expect.equal outcome (Outcome.Finished "done") "later fallback can still succeed"
+                    Expect.equal s.Events [ answer ] "no empty compaction"
+            }
+            testTask "fallback compaction drops only after a window error or a non-shrinking summary" {
+                for reply, expected in
+                    [
+                        limit "overflow", Outcome.Finished "done"
+                        Ok("too large", Some usage), Outcome.Finished "done"
+                        Error(InferError.Other "summary failed"), Outcome.Failed "summary failed"
+                    ] do
+                    let s = Scenario(past, [ doneTurn ])
+                    let mutable first = true
+
+                    let infer ctx tools ct =
+                        if first then
+                            first <- false
+                            Task.FromResult(Error(InferError.CompactAndRetry 2L))
+                        else
+                            s.Ports.infer ctx tools ct
+
+                    let summarize ctx _ _ =
+                        Expect.equal ctx (Context.project "system" (entries [ input "old"; answer ])) "settled prefix"
+                        Task.FromResult reply
+
+                    let ports =
+                        { s.Ports with
+                            infer = infer
+                            summarize = summarize
+                            estimate = fun _ _ _ _ -> 3L
+                        }
+
+                    let! outcome = s.Run(ports, maxSteps = 1)
+                    Expect.equal outcome expected "fallback within original step"
+                    Expect.equal s.Spend (if Result.isOk reply then [ usage ] else []) "discarded summary charged once"
+
+                    if expected.IsFailed then
+                        Expect.isEmpty s.Events "terminal summary error preserves history"
+                    else
+                        let retry = List.exactlyOne s.Requests
+                        Expect.equal retry.messages [ Message.Prompt(User, "now", []) ] "pending input preserved"
+                        Expect.stringContains retry.summary.Value "omitted" "lossy drop"
+            }
             testTask "proactive summary spend can exhaust the budget before inference" {
                 for shrinks in [ true; false ] do
                     let s = Scenario(past, [ doneTurn ])
@@ -248,7 +400,7 @@ let private compaction =
                     let ports =
                         { s.Ports with
                             summarize = fun _ _ _ -> Task.FromResult(Ok("saved", Some usage))
-                            estimate = fun ctx _ -> if shrinks && ctx.summary.IsSome then 1L else 3L
+                            estimate = fun _ summary _ _ -> if shrinks && summary.IsSome then 1L else 3L
                             budgetStatus =
                                 fun () ->
                                     if s.Spend.IsEmpty then
@@ -419,8 +571,8 @@ let private compaction =
                 for extra in [ 0L; 1L ] do
                     let s = Scenario(past, [ doneTurn ])
 
-                    let estimate (ctx: Context) _ =
-                        if ctx.summary.IsSome then 3L + extra else 3L
+                    let estimate _ (summary: string option) _ _ =
+                        if summary.IsSome then 3L + extra else 3L
 
                     let summarize _ _ _ = Task.FromResult(Ok("long", Some usage))
 
@@ -448,7 +600,7 @@ let private compaction =
                     let! _ = s.Run(threshold = threshold)
                     Expect.equal s.Events [ answer ] "no summarize"
             }
-            testTask "proactive context limit falls back once and drops at most two oldest halves" {
+            testTask "summary overflow drops the oldest half and keeps the prompt" {
                 let pastTurns =
                     [
                         for i in 1..8 do
@@ -469,8 +621,8 @@ let private compaction =
 
                 Expect.equal
                     s.Requests.Head.messages
-                    (Context.project "system" (entries ((List.skip 12 pastTurns) @ [ input "new" ]))).messages
-                    "keep last quarter and prompt"
+                    (Context.project "system" (entries ((List.skip 8 pastTurns) @ [ input "new" ]))).messages
+                    "keep last half and prompt"
 
                 Expect.equal s.Events.Length 2 "one compaction"
                 Expect.isEmpty s.Spend "no reported usage"
@@ -504,7 +656,7 @@ let private compaction =
                 Expect.equal attempts 2 "exactly once"
                 Expect.equal s.Spend [ usage ] "retry usage"
             }
-            testTask "a failed retry is terminal even with further available cutpoints" {
+            testTask "stop retrying as soon as all cutpoints have been used" {
                 let s = Scenario([ input "a"; answer; input "b"; answer; input "c" ], [])
                 let mutable attempts = 0
 
@@ -513,8 +665,8 @@ let private compaction =
                     Task.FromResult(limit (string attempts))
 
                 let! outcome = s.Run({ s.Ports with infer = infer })
-                Expect.equal outcome (Outcome.Failed "2") "retry error"
-                Expect.equal s.Events.Length 1 "one fallback"
+                Expect.equal outcome (Outcome.Failed "3") "retry error"
+                Expect.equal s.Events.Length 2 "both settled cuts"
             }
             testTask "cannot advance past the last compaction or discard an unresolved prompt" {
                 for log in

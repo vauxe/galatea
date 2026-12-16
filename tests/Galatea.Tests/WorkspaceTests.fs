@@ -73,7 +73,7 @@ let private paths =
                         Expect.isError (Workspace.openNoFollowUnderRoot root path) path
                         Expect.isError (Workspace.resolveNoFollowUnderRoot root path) path
                         Expect.isError (Workspace.readText root path None None 100) path
-                        Expect.isError (Workspace.searchText root path "secret" 1 None) path
+                        Expect.isError (Workspace.searchFiles root path "secret" 1 None None) path
                         let! result = edit (EditRequest.Create(path, "created"))
                         Expect.isError result path
                         let! result = edit (EditRequest.Replace(path, [ change "secret" "edited" ]))
@@ -85,8 +85,14 @@ let private paths =
                     Expect.isError result "no mkdir through link"
                     Expect.isFalse (Directory.Exists(tmp.Path "outside/new")) "no outside directories"
                     Expect.isError (Workspace.listDir root "docs/link" 10) "cannot enumerate"
-                    Expect.isError (Workspace.searchText root "docs/link" "secret" 10 None) "scope cannot be a link"
-                    Expect.equal (Workspace.searchText root "." "secret" 10 None) (Ok []) "recursive search skips links"
+
+                    Expect.isError
+                        (Workspace.searchFiles root "docs/link" "secret" 10 None None)
+                        "scope cannot be a link"
+
+                    Expect.isEmpty
+                        (Workspace.searchFiles root "." "secret" 10 None None |> ok).matches
+                        "recursive search skips links"
 
                     for path in [ "image"; "docs/link/image" ] do
                         Expect.isError (Workspace.readImage root path files 8) path
@@ -171,7 +177,8 @@ let private reads =
                 File.WriteAllBytes(tmp.Path "a/bad", [| 255uy |])
 
                 let search pattern limit =
-                    Workspace.searchText tmp.Root "a" pattern limit None
+                    Workspace.searchFiles tmp.Root "a" pattern limit None None
+                    |> Result.map _.matches
 
                 let hits = search "^nee[a-z]+" 8 |> ok
 
@@ -200,7 +207,8 @@ let private reads =
                     path <> tmp.Path "private" && path <> log
 
                 let search path =
-                    Workspace.searchText (tmp.Root + "///") path "needle" 10 (Some allow)
+                    Workspace.searchFiles (tmp.Root + "///") path "needle" 10 (Some allow) None
+                    |> Result.map _.matches
 
                 Expect.equal (search "." |> ok |> List.map _.path) [ "public/data" ] "single visible hit"
                 Expect.equal visited[0] tmp.Root "scope has no trailing separator"
@@ -211,7 +219,7 @@ let private reads =
                     Expect.equal path "/" "root keeps its slash"
                     false
 
-                Expect.isError (Workspace.searchText "/" "." "needle" 1 (Some refuseRoot)) "root refused"
+                Expect.isError (Workspace.searchFiles "/" "." "needle" 1 (Some refuseRoot) None) "root refused"
             }
             test "search continues past unreadable files and directories and oversized files" {
                 use tmp = new TempDir()
@@ -224,11 +232,91 @@ let private reads =
                 try
                     File.SetUnixFileMode(file, UnixFileMode.None)
                     File.SetUnixFileMode(folder, UnixFileMode.None)
-                    let hits = Workspace.searchText tmp.Root "." "needle" 10 None |> ok
+
+                    let hits =
+                        Workspace.searchFiles tmp.Root "." "needle" 10 None None |> ok |> _.matches
+
                     Expect.equal (hits |> List.map _.path) [ "visible" ] "readable match survives"
                 finally
                     File.SetUnixFileMode(folder, enum<UnixFileMode> 0o700)
                     File.SetUnixFileMode(file, enum<UnixFileMode> 0o600)
+            }
+            test "indexed search refuses escapes, links, protected ancestors and stale names" {
+                use tmp = new TempDir()
+                let outside = tmp.Write "sibling" "needle"
+                tmp.Write "scope/visible" "needle" |> ignore
+                tmp.Write "scope/hidden/data" "needle" |> ignore
+                tmp.Write "scope/.git/config" "needle" |> ignore
+                File.CreateSymbolicLink(tmp.Path "scope/link", outside) |> ignore
+                Directory.CreateSymbolicLink(tmp.Path "scope/alias", tmp.Root) |> ignore
+                let allow path = path <> tmp.Path "scope/hidden"
+
+                let candidates =
+                    [
+                        "scope/vanished"
+                        "sibling"
+                        "scope/../sibling"
+                        outside
+                        "scope/alias/sibling"
+                        "scope/link"
+                        "scope/.git/config"
+                        "scope/hidden/data"
+                        "scope/visible"
+                    ]
+
+                let r =
+                    Workspace.searchFiles tmp.Root "scope" "needle" 1 (Some allow) (Some candidates)
+                    |> ok
+
+                Expect.equal (r.matches |> List.map _.path) [ "scope/visible" ] "safe candidate"
+                Expect.equal (r.truncated, r.scannedFiles) (false, 1) "exactly one result at EOF"
+                Expect.isError (Workspace.searchFiles tmp.Root "scope/.git" "needle" 1 None (Some [])) "git scope"
+            }
+            test "clipping the only matching line marks a search incomplete even at EOF" {
+                use tmp = new TempDir()
+
+                for length in [ 512; 513 ] do
+                    tmp.Write "one" (String('x', length - 1) + "!") |> ignore
+
+                    for paths in [ None; Some [ "one" ] ] do
+                        let r = Workspace.searchFiles tmp.Root "." "!" 1 None paths |> ok
+                        Expect.equal r.matches.Head.text.Length 512 "preview length"
+                        Expect.equal r.truncated (length > 512) "clipped match past preview"
+            }
+            test "file, byte, match and depth limits report incomplete searches" {
+                use tmp = new TempDir()
+                let file = tmp.Write "match" "needle\nneedle\n"
+
+                for paths in [ None; Some [ "match" ] ] do
+                    let r = Workspace.searchFiles tmp.Root "." "needle" 1 None paths |> ok
+                    Expect.equal (r.matches.Length, r.truncated) (1, true) "another line"
+
+                let scan files =
+                    Workspace.searchFiles tmp.Root "." "absent" 10 None (Some files) |> ok
+
+                File.WriteAllText(file, "")
+                let cap = scan (List.replicate 10001 "match")
+                Expect.equal (cap.scannedFiles, cap.truncated) (10000, true) "file cap"
+                File.WriteAllBytes(file, Array.zeroCreate 2097152)
+                let budget = scan (List.replicate 33 "match")
+                Expect.equal (budget.scannedFiles, budget.truncated) (32, true) "64 MiB"
+                tmp.Write (String.replicate 65 "d/" + "item") "needle" |> ignore
+                let deep = Workspace.searchFiles tmp.Root "." "needle" 100 None None |> ok
+                Expect.isTrue deep.truncated "omitted subtree"
+            }
+            test "directories do not consume the regular file limit" {
+                use tmp = new TempDir()
+
+                for i in 1..10001 do
+                    tmp.Dir $"dir{i}" |> ignore
+
+                tmp.Write "visible" "needle" |> ignore
+                let result = Workspace.searchFiles tmp.Root "." "needle" 2 None None |> ok
+
+                Expect.equal
+                    (result.scannedFiles, result.matches.Length, result.truncated)
+                    (1, 1, false)
+                    "complete walk"
             }
             test "spill reads reject traversal, symlinks and directory components" {
                 use tmp = new TempDir()

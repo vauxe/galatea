@@ -5,16 +5,15 @@ open System.Collections.Generic
 open System.Text
 open System.Text.Json
 open Galatea.Core
+open Galatea.Engine
 open Galatea.Engine.JsonPrimitives
 open Galatea.Engine.ProviderCommon
 
-let private prompt req compat w text images =
-    str w "role" "user"
-
+let private parts req compat (w: Utf8JsonWriter) (field: string) text images =
     if compat && List.isEmpty images then
         str w "content" text
     else
-        w.WriteStartArray "content"
+        w.WriteStartArray field
 
         if text <> "" || List.isEmpty images then
             item w (fun w ->
@@ -33,6 +32,10 @@ let private prompt req compat w text images =
                     str w "image_url" url)
 
         w.WriteEndArray()
+
+let private prompt req compat w text images =
+    str w "role" "user"
+    parts req compat w "content" text images
 
 let private responseModel req (w: Utf8JsonWriter) blocks =
     // Each native message/call is followed by its neutral representation for other scopes.
@@ -107,6 +110,23 @@ let private body req compat =
     writeBytes (fun w ->
         str w "model" req.model.scope.model
         flag w "stream" true
+        optStr w "prompt_cache_key" req.promptCacheKey
+
+        req.model.config.reasoningEffort
+        |> Option.iter (fun e ->
+            let effort =
+                if e = ReasoningEffort.Off then
+                    "none"
+                else
+                    Config.effortName e
+
+            if compat then
+                str w "reasoning_effort" effort
+            else
+                fields w "reasoning" (fun w -> str w "effort" effort))
+
+        if req.model.kind = ProviderKind.OpenAI then
+            Option.iter (number w "max_output_tokens") req.model.config.maxOutputTokens
 
         if compat then
             fields w "stream_options" (fun w -> flag w "include_usage" true)
@@ -139,12 +159,17 @@ let private body req compat =
                         else
                             str w "type" "function_call_output"
                             str w "call_id" r.callId
-                            str w "output" r.output.content)
 
-                let images = results |> List.collect _.output.images
+                            if r.output.images.IsEmpty then
+                                str w "output" r.output.content
+                            else
+                                parts req false w "output" r.output.content r.output.images)
 
-                if not images.IsEmpty then
-                    item w (fun w -> prompt req compat w "" images)
+                if compat then
+                    let images = results |> List.collect _.output.images
+
+                    if not images.IsEmpty then
+                        item w (fun w -> prompt req true w "" images)
 
         w.WriteEndArray()
         let search = req.webSearch && not compat
@@ -192,13 +217,16 @@ let private usage compat root =
         else
             "input_tokens", "output_tokens"
 
+    let detail name =
+        tryGetProperty (input + "_details") root
+        |> Option.map (count name)
+        |> Option.defaultValue 0L
+
     {
         input = count input root
         output = count output root
-        cachedInput =
-            tryGetProperty (input + "_details") root
-            |> Option.map (count "cached_tokens")
-            |> Option.defaultValue 0L
+        cachedInput = detail "cached_tokens"
+        cacheWrite = detail "cache_write_tokens"
     }
 
 let private responses req =
@@ -291,7 +319,26 @@ let private responses req =
                 )
 
             spend <- tryGetProperty "usage" response |> Option.map (usage false)
-            tryGetProperty "output" response |> Option.iter reconcile
+
+            if terminal = Some true then
+                let reason =
+                    tryGetProperty "incomplete_details" response
+                    |> Option.bind (tryGetString "reason")
+
+                if reason = Some "content_filter" && refusal.Length = 0 then
+                    refusal.Append("Content filter") |> ignore
+
+                tryGetProperty "output" response
+                |> Option.iter (fun values ->
+                    let mutable i = 0
+
+                    for value in values.EnumerateArray() do
+                        if getString "type" value <> "function_call" then
+                            output[i] <- value.Clone()
+
+                        i <- i + 1)
+            else
+                tryGetProperty "output" response |> Option.iter reconcile
         | "response.cancelled" -> invalid "Cancelled response."
         | _ -> ()
 
@@ -300,7 +347,7 @@ let private responses req =
     let finish () =
         let truncated = required "response.completed" terminal
 
-        if partial.Count > 0 then
+        if not truncated && partial.Count > 0 then
             invalid "Incomplete tool call."
 
         let blocks = ResizeArray<TurnBlock>()
@@ -314,6 +361,7 @@ let private responses req =
             match getString "type" value with
             | "reasoning"
             | "web_search_call" -> native ()
+            | "function_call" when truncated -> ()
             | "function_call" ->
                 requireCompleteCall value
                 native ()
@@ -345,16 +393,17 @@ let private responses req =
         if not hasText && text.Length > 0 then
             blocks.Insert(0, TurnBlock.Content(ContentBlock.Text(text.ToString())))
 
-        let turn = completed (List.ofSeq blocks)
+        let parts = List.ofSeq blocks
 
-        match turn with
-        | _ when refusal.Length > 0 -> TurnContent.Refused(refusal.ToString()), spend
-        | TurnContent.ToolCalls _ when truncated -> invalid "Truncated tool calls."
-        | TurnContent.FinalText parts when truncated -> TurnContent.Truncated parts, spend
-        | TurnContent.FinalText _
-        | TurnContent.ToolCalls _
-        | TurnContent.Truncated _
-        | TurnContent.Refused _ -> turn, spend
+        let turn =
+            if refusal.Length > 0 then
+                TurnContent.Refused(refusal.ToString())
+            elif truncated then
+                TurnContent.Truncated(content parts)
+            else
+                completed parts
+
+        measured (Finished turn) spend
 
     { receive = receive; finish = finish }
 
@@ -435,7 +484,7 @@ let private chat req =
                     ]
             | _ -> invalid "Unexpected finish reason or incomplete calls."
 
-        turn, spend
+        measured (Finished turn) spend
 
     { receive = receive; finish = finish }
 

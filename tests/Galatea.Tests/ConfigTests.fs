@@ -26,6 +26,44 @@ let tests =
                                 (string parent)
                     }
 
+                    test "all reasoning levels, optional limits and web search round trip" {
+
+                        let parse extra =
+                            sprintf """{"models":[{"name":"x","provider":"p","model":"m",%s}]}""" extra
+                            |> bytes
+                            |> Config.parseConfig
+
+                        for level in [ "off"; "low"; "medium"; "high"; "xhigh"; "max" ] do
+                            let cfg =
+                                parse (
+                                    sprintf
+                                        """ "webSearch":true,"contextWindow":100000,"maxOutputTokens":5000,"reasoningEffort":"%s" """
+                                        level
+                                )
+                                |> ok
+
+                            Expect.equal
+                                (cfg.models.Head.reasoningEffort |> Option.map Config.effortName)
+                                (Some level)
+                                "effort"
+
+                            Expect.isTrue cfg.models.Head.webSearch "model opted in"
+                            Expect.equal (Config.compactThreshold cfg "x") 85000L "window less margin and output"
+                            Expect.equal (Config.parseConfig (Config.serializeConfig cfg)) (Ok cfg) "round trip"
+
+                        let globalCfg = parse """ "reasoningEffort":"off" """ |> ok
+                        Expect.isFalse globalCfg.models.Head.webSearch "search is opt-in"
+                        Expect.equal (Config.compactThreshold globalCfg "x") defaults.compactAtTokens "global threshold"
+
+                        for bad in
+                            [
+                                """ "reasoningEffort":"disabled" """
+                                """ "contextWindow":0 """
+                                """ "maxOutputTokens":-1 """
+                            ] do
+                            Expect.isError (parse bad) "invalid settings"
+                    }
+
                     test "only key_file selects a provider key file" {
                         let config =
                             Config.parseConfig """{"providers":[{"name":"test","kind":"openai","keyFile":"old"}]}"""B
@@ -70,13 +108,17 @@ let tests =
                                             {
                                                 name = "main"
                                                 provider = "ChatGpt"
+                                                contextWindow = Some 200000L
+                                                maxOutputTokens = Some 16384L
+                                                webSearch = true
+                                                reasoningEffort = Some ReasoningEffort.XHigh
                                                 model = "m"
                                             }
                                         ]
                                     defaultModel = Some "main"
                                     reviewModel = Some "review"
                                     autonomy = autonomy
-                                    safeCommands = [ "git status" ]
+                                    shellPassEnv = [ "MY_BUILD_MODE" ]
                                     webFetchAllowlist = [ "example.org" ]
                                     preToolUseHooks = [ hook ]
                                     postToolUseHooks = [ { hook with matcher = None } ]
@@ -84,12 +126,16 @@ let tests =
                                         [
                                             {
                                                 name = "local"
-                                                transport = McpTransport.Stdio("runner", [ "--local" ])
+                                                timeoutMs = None
+                                                required = false
+                                                transport = McpTransport.Stdio("runner", [ "--local" ], [])
                                                 readOnly = true
                                             }
                                             {
                                                 name = "remote"
-                                                transport = McpTransport.Http "https://localhost"
+                                                timeoutMs = None
+                                                required = false
+                                                transport = McpTransport.Http("https://localhost", None, [])
                                                 readOnly = false
                                             }
                                         ]
@@ -113,7 +159,9 @@ let tests =
                                 |> List.map (fun name ->
                                     {
                                         name = name
-                                        transport = McpTransport.Stdio("test", [])
+                                        timeoutMs = None
+                                        required = false
+                                        transport = McpTransport.Stdio("test", [], [])
                                         readOnly = false
                                     })
 
@@ -125,6 +173,78 @@ let tests =
 
                         Expect.isOk (parse [ "a"; "a_b-2"; "_A" ]) "unambiguous names"
                     }
+                    test "MCP configuration round trips explicit permissions, deadlines and header sources" {
+                        let parse server =
+                            Config.parseConfig (bytes (sprintf """{"mcpServers":[%s]}""" server))
+
+                        let local =
+                            parse
+                                """{"name":"x","transport":"stdio","command":"tool","env":["CLIENT_TOKEN","_VAR2"],"required":true,"timeout_ms":1200}"""
+                            |> ok
+
+                        let server = local.mcpServers.Head
+                        Expect.equal (server.timeoutMs, server.required) (Some 1200, true) "overrides"
+
+                        Expect.equal
+                            server.transport
+                            (McpTransport.Stdio("tool", [], [ "CLIENT_TOKEN"; "_VAR2" ]))
+                            "explicit variables"
+
+                        Expect.equal (Config.serializeConfig local |> Config.parseConfig) (Ok local) "round trip"
+
+                        let remote =
+                            (parse """{"name":"x","transport":"http","url":"https://localhost"}""" |> ok)
+                                .mcpServers.Head
+
+                        Expect.equal (remote.required, remote.timeoutMs) (false, None) "optional defaults"
+
+                        for value in [ "0"; "-1"; "1.5"; "2147483648" ] do
+                            Expect.isError
+                                (parse (
+                                    sprintf
+                                        """{"name":"x","transport":"stdio","command":"tool","timeout_ms":%s}"""
+                                        value
+                                ))
+                                value
+
+                        for name in
+                            [
+                                "LD_PRELOAD"
+                                "LD_LIBRARY_PATH"
+                                "DYLD_INSERT_LIBRARIES"
+                                "BASH_ENV"
+                                "ENV"
+                                "PROMPT_COMMAND"
+                                "IFS"
+                                "NODE_OPTIONS"
+                                "A=B"
+                                "1K"
+                                ""
+                                "X-Y"
+                            ] do
+                            Expect.isError
+                                (parse (
+                                    sprintf """{"name":"x","transport":"stdio","command":"tool","env":["%s"]}""" name
+                                ))
+                                name
+
+                        for header in
+                            [
+                                """{"name":"Host","value":"x"}"""
+                                """{"name":"X-A","value":"bad\r\nvalue"}"""
+                                """{"name":"X-A","value":"é"}"""
+                                """{"name":"X-A","value":"x","env":"K"}"""
+                                """{"name":"X-A","key_file":"key","value":"x"}"""
+                                """{"name":"X-A","value":"one"},{"name":"x-a","value":"two"}"""
+                            ] do
+                            Expect.isError
+                                (parse (
+                                    sprintf
+                                        """{"name":"x","transport":"http","url":"https://localhost","headers":[%s]}"""
+                                        header
+                                ))
+                                header
+                    }
                     test "malformed or ambiguous settings fail" {
                         for raw in
                             [
@@ -134,7 +254,7 @@ let tests =
                                 """{"maxSteps":0}"""
                                 """{"reviewConcurrency":2147483648}"""
                                 """{"autonomy":"auto","autonomy":"full"}"""
-                                """{"safeCommands":{}}"""
+                                """{"shellPassEnv":{}}"""
                                 """{"providers":[{"name":null,"kind":"openai"}]}"""
                                 """{"mcpServers":[{"transport":"bad"}]}"""
                             ] do
@@ -236,7 +356,7 @@ let tests =
                             tmp.Write
                                 "config.json"
                                 """{"defaultModel":null,"reviewModel":null,"autonomy":null,"maxSteps":null,
-                                "budgetTokens":null,"safeCommands":null,
+                                "budgetTokens":null,"shellPassEnv":null,
                                 "providers":[{"name":"p","kind":"openai","baseUrl":null,"key_file":null,"auth_file":null}],
                                 "mcpServers":[{"name":"s","transport":"stdio","command":"cmd","read_only":null}]}"""
 

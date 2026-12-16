@@ -151,9 +151,12 @@ module internal TuiView =
                     | Math
                     | TableDivider
                     | Table ->
-                        if cell.role = CellRole.UserBeam then p.Accent
-                        elif row.kind = TranscriptKind.Notice then p.Info
-                        else p.Foreground
+                        if cell.role = CellRole.UserBeam then
+                            p.Accent
+                        elif row.kind = TranscriptKind.Notice || row.kind = TranscriptKind.PendingQuestion then
+                            p.Info
+                        else
+                            p.Foreground
             // TokenKind is a byte enum. Reject unnamed values.
             | unknown -> invalidArg (nameof cell) $"Unknown token kind {byte unknown}."
 

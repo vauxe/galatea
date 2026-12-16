@@ -104,6 +104,10 @@ let private fake (tmp: TempDir) =
                                 name = "primary"
                                 model = "main"
                                 provider = "test"
+                                contextWindow = None
+                                maxOutputTokens = None
+                                reasoningEffort = None
+                                webSearch = false
                             }
                         ]
             listSessions = fun _ -> Task.FromResult [ session ]
@@ -185,6 +189,42 @@ let private commands =
     testList
         "unit.commands"
         [
+            test "pending questions preserve literal punctuation and wrap the full answer command" {
+                use tmp = new TempDir()
+                let _, _, s, _, _ = fake tmp
+                let id = Guid.NewGuid().ToString "N"
+
+                let q =
+                    {
+                        questionId = id
+                        sessionId = s.meta.id
+                        agentName = "root"
+                        prompt = "Pick _one_:\n```"
+                        options = [ "_v1_"; "*.log"; "**exact**" ]
+                    }
+
+                let live = TuiState.advance (ServerEvent.QuestionRequired q) s
+
+                for width in [ 9; 80 ] do
+                    let rows =
+                        live.transcript.Layout(width, 60).Rows
+                        |> Array.filter (fun row -> row.entryId = $"question-{id}" && row.sourceStart >= 0)
+
+                    let body = StringBuilder()
+
+                    for row in rows do
+                        Expect.isFalse row.horizontal "no horizontal scrolling"
+                        Expect.isLessThanOrEqual row.DisplayWidth width "fits at current width"
+                        body.Append row.text |> ignore
+
+                        if row.hardBreakAfter then
+                            body.Append '\n' |> ignore
+
+                    Expect.equal
+                        (body.ToString())
+                        $"Pick _one_:\n```\n_v1_\n*.log\n**exact**\n/answer {id} <answer>"
+                        "no markup or clipping"
+            }
             testCaseTask "pending questions survive reconnect and /answer waits for resolution"
             <| fun () ->
                 task {
