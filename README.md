@@ -11,11 +11,16 @@
 
 </div>
 
-Galatea is a single-user terminal coding agent built in F#/.NET 11 NativeAOT for Linux, WSL2, and macOS. It pairs a reflection-free JSONL session engine, a thin local HTTP+SSE daemon, task-based sub-agent trees with a persistent session blackboard, and an interactive terminal UI with optional 2D companion and 3D PMX avatar backdrops.
+Galatea is a single-user terminal coding agent built in F#/.NET 11 NativeAOT for Linux, WSL2, and macOS. It pairs a reflection-free JSONL session engine, a thin local HTTP+SSE daemon, task-based sub-agent trees with a persistent session blackboard, and an interactive terminal UI with optional 2D companion and 3D PMX/VRM avatar backdrops.
 
 ## Quick start
 
-Prerequisites: Linux, WSL2, or macOS, the .NET 11 SDK ([global.json](global.json)), and a C compiler with `ar` (`cc`, `ar`) for the native spawn shim. Optional: `wl-clipboard` or `xclip` on Linux for clipboard/image paste; `cmake` (and a C++17 compiler on Linux) for the 3D `wgpu-native` avatar renderer; `clang`, `lld`, and `zlib1g-dev` on Linux for NativeAOT (`publish-aot`).
+Prerequisites: Linux, WSL2, or macOS, the .NET 11 SDK ([global.json](global.json)), and a C compiler with `ar` (`cc`, `ar`) for the native spawn shim.
+
+Optional toolchains:
+- **Linux clipboard/image paste**: `wl-clipboard` or `xclip`.
+- **3D `wgpu-native` avatar renderer (`avatar-native`)**: `cmake` (plus a C++17 compiler on Linux; downloads a pinned `wgpu-native` archive on first build).
+- **NativeAOT (`publish-aot`)**: includes `avatar-native`, plus `clang`, `zlib1g-dev`, `binutils` (`readelf`), and `lld` (recommended) on Linux.
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -38,44 +43,40 @@ To build and smoke-test a standalone NativeAOT executable (`artifacts/publish-ao
 dotnet run --project tools/Build -- --target publish-aot aot-smoke
 ```
 
-## CLI overview
+## CLI and TUI
 
 ```sh
-# Interactive TUI (auto-starts local Unix-socket server; --no-daemon runs in-process)
-galatea [--session ID] [--agent NAME] [--cwd DIR] [--add-dir [--ro] DIR] \
-        [--model NAME] [--autonomy auto|ask|full] [--readonly] [--no-alt-screen] \
-        [--no-daemon] [--remote URL [--token-file PATH]]
+# Interactive TUI (auto-starts local Unix-socket daemon; --no-daemon runs in-process)
+galatea [--session ID] [--cwd DIR] [--model NAME] [--autonomy auto|ask|full] [--readonly]
 
-# Headless scripting mode (exit: 0 finished, 1 failed, 2 needs-user, 3 busy, 4 cancelled/exhausted)
-galatea -p [session options] [-i|--image PATH] [--fallback-model NAMES] \
-        [--max-tokens N] [--max-time 30s|5m|1h] [--json-schema SCHEMA_OR_PATH] \
-        [--output-format text|json|stream-json] [PROMPT|-]
+# Headless scripting (exit: 0 finished, 1 failed, 2 needs-user, 3 busy, 4 cancelled/exhausted)
+galatea -p [--output-format text|json|stream-json] [--json-schema SCHEMA_OR_PATH] [PROMPT|-]
 
 # Background runs, daemon management, schedules, and maintenance
-galatea --bg [--cwd DIR] [--model NAME] [--agent NAME] [--autonomy MODE] [--worktree] PROMPT
+galatea --bg [--worktree] PROMPT
 galatea attach ID | agents | logs ID [--follow] | stop ID [--delete]
-galatea server start [--foreground] [--listen 127.0.0.1:PORT|[::1]:PORT] [--token-file PATH]
-galatea server status | server stop [--if-idle] | server restart [--listen 127.0.0.1:PORT|[::1]:PORT] [--token-file PATH]
-galatea schedules list | add --id ID (--cron EXPR | --once ISO8601) [options] PROMPT | remove ID | run ID
-galatea setup | auth login|status|logout [AUTH_FILE] | doctor | clean [--all | --session ID]
+galatea server start|status|stop|restart
+galatea schedules list|add|remove|run
+galatea setup | auth login|status|logout | doctor | clean [--all | --session ID]
 ```
 
-Inside the TUI: `Enter` sends or steers mid-turn, `Tab` completes `/` commands and `@path`, `y`/`n` approves or denies prompts (`a`/`d` batch-approves the current tool or denies all pending), `!cmd` runs local shell commands (`Ctrl+S` toggles sharing output), `Ctrl+E` opens `$EDITOR`, `Ctrl+V` pastes text/images, and `/help` lists all slash commands (`/plan`, `/compact`, `/rewind`, `/fork`, `/btw`, `/agents [focus]`, `/board`, `/schedules`, `/avatar`, `/theme`).
+Run `galatea --help` for the full flag reference (additional directories, remote daemon/TCP options, images, model fallbacks, and token/time budgets).
+
+Inside the TUI: `Enter` sends or steers mid-turn, `Tab` completes `/` commands and `@path`, `y`/`n` approves or denies prompts (`a`/`d` batch-approves the current tool type or denies all when multiple prompts are pending), `!cmd` runs local shell commands (`Ctrl+S` toggles sharing output), `Ctrl+E` opens `$VISUAL`/`$EDITOR`, `Ctrl+V` pastes text or images, and `/help` lists all slash commands.
 
 ## Security model
 
-Galatea runs directly with your OS user permissions so native tools, `git worktree`, and interactive PTYs work without bespoke kernel sandboxes:
+Galatea runs directly with your OS user permissions and does not ship an OS sandbox. Use a container (Docker, Podman, or devcontainer) when working on untrusted or hostile repositories.
 
-- **`Auto` (default)**: runs in-workspace `read`/`edit` immediately after canonical static hard-blocks (which always escalate host credentials such as `~/.ssh`, `~/.aws`, `~/.galatea`, `.git/hooks`, `.git/config`, and shell startup files). Shell commands, out-of-workspace access, `web_fetch` outside `webFetchAllowlist`, and mutating MCP calls pass through a read-only LLM `SafetyReview` with post-hook SHA-256 anti-TOCTOU verification before executing or escalating to `AskUser`.
-- **`Ask`**: prompts directly for mutating edits, shell, out-of-workspace access, and mutating MCP calls.
-- **`Full`**: skips safety review and approval prompts (intended for Docker/Podman containers or trusted overnight runs); `--add-dir --ro` still blocks `edit` targets and `shell.exec` working directories across all modes.
-- **Host & credential hygiene**: child processes, hooks, and stdio MCP servers receive a strict non-secret environment allowlist; project files (`.galatea/agents`, `.galatea/skills`) cannot grant provider or tool authority; the local server listens on a `0600` Unix socket (`server.sock`) by default, and optional loopback TCP (`--listen 127.0.0.1:<port>`) requires a `0600` 256-bit Bearer token and exact `Host` validation.
-- **Untrusted repositories**: run Galatea inside a container (Docker, Podman, or devcontainer) when working on hostile or untrusted third-party code.
+- **`Auto` (default)**: allows in-workspace `read`/`edit`, configured `safeCommands`, and allowlisted `web_fetch` after static hard-blocks on host credentials, git hooks/config, and persistence files. Other shell commands, out-of-workspace access, non-allowlisted `web_fetch`, and mutating MCP calls go through a read-only LLM `SafetyReview` before executing or prompting.
+- **`Ask`**: prompts directly for edits, non-allowlisted shell commands and `web_fetch`, out-of-workspace access, and mutating MCP calls.
+- **`Full`**: skips safety review and approval prompts (intended for containers or trusted unattended runs); `--add-dir --ro` still blocks `edit` targets and `shell.exec` working directories, and `--readonly` / `/plan` restrictions still apply.
+- **Host boundaries**: child processes, hooks, and stdio MCP servers receive a non-secret environment allowlist; repository `.galatea/` files cannot grant provider or tool authority; the local server binds a `0600` Unix socket by default, and optional loopback TCP (`--listen`) requires a `0600` Bearer token. See [Architecture](ARCHITECTURE.md#8-safety-review-and-autonomy) for the full pipeline and server security invariants.
 
 ## Documentation
 
-- [Architecture](ARCHITECTURE.md) — system design, storage/recovery invariants, server API, multi-agent blackboard, safety review, and module layout.
-- [Agent guide](AGENTS.md) — coding rules, compiler/NativeAOT guards, build targets, and verification workflow.
+- [Architecture](ARCHITECTURE.md) — system design, project layering, server API, storage/recovery invariants, multi-agent blackboard, and safety review.
+- [Agent guide](AGENTS.md) — coding rules, compiler/NativeAOT gates, build targets, and verification workflow.
 
 ## License
 
