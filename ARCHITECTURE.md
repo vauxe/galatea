@@ -30,9 +30,9 @@ tests/Galatea.Tests ──▶ src/Galatea ──▶ src/Galatea.Server ──▶
 
 | Project | Role | Entry points |
 |---|---|---|
-| `src/Galatea.Core` | Pure event, history, context, and loop semantics (zero I/O, zero NuGet deps outside `FSharp.Core`) | `Domain.fsi`, `History.fsi`, `Context.fsi`, `Loop.fsi` |
-| `src/Galatea.Engine` | Session runtime, persistence, tools, native spawn shim, providers, multi-agent trees, safety review | `Engine.fsi`, `Journal.fsi`, `Tools.fs`, `SafetyReview.fsi`, `Providers/`, `native/galatea_spawn.c` |
-| `src/Galatea.Server` | Thin Kestrel HTTP+SSE host, scheduler, and HTTP `EngineClient` implementation | `Host.fsi`, `Scheduler.fsi`, `Api.fs`, `Client.fs` |
+| `src/Galatea.Core` | Pure event, history, context, and loop semantics (zero I/O, zero NuGet deps outside `FSharp.Core`) | `Domain.fs`, `History.fs`, `Context.fs`, `Loop.fs` |
+| `src/Galatea.Engine` | Session runtime, persistence, tools, native spawn shim, providers, multi-agent trees, safety review | `Engine.fs`, `Journal.fs`, `Tools.fs`, `SafetyReview.fs`, `Providers/`, `native/galatea_spawn.c` |
+| `src/Galatea.Server` | Thin Kestrel HTTP+SSE host, scheduler, and HTTP `EngineClient` implementation | `Host.fs`, `Scheduler.fs`, `Api.fs`, `Client.fs` |
 | `src/Galatea` | Executable composition root, CLI, terminal engine, TUI, and 2D/3D Avatar | `Program.fs`, `Cli.fs`, `Terminal/`, `Tui/`, `Avatar/` |
 | `src/Shared` | Per-assembly `internal` host utilities (locks, Unix file status, path canonicalization, JSON/image helpers) | Included via `<Compile Include>` |
 | `tools/Build` | Standalone F# build, format, test, local-install, native avatar, and NativeAOT runner | `tools/Build/Program.fs` (`--list`) |
@@ -55,14 +55,14 @@ galatea server (`Galatea.Server`, exclusive server.lock)
     └── Galatea.Core (pure Event/History/Context/Loop semantics)
 ```
 
-### HTTP+SSE API (`src/Galatea.Server/Host.fs`, `Api.fs`, `src/Galatea.Engine/Engine.fsi`)
+### HTTP+SSE API (`src/Galatea.Server/Host.fs`, `Api.fs`, `src/Galatea.Engine/Engine.fs`)
 
 | Endpoints | Contract |
 |---|---|
 | `GET /v1/health`, `GET /v1/models`, `POST /v1/shutdown?ifIdle=true` | Protocol version, binary hash, active session/drain state, configured models, and graceful shutdown (`ifIdle=true` atomically drains under lock or returns `409 Conflict` when busy) |
 | `GET/POST /v1/sessions`, `DELETE /v1/sessions/{id}` | List or create root sessions (stripping client `env` over TCP), or stop and cascade-delete root + children + `shared/` + clean worktrees |
 | `GET /v1/sessions/{id}/history?afterSeq=N`, `GET /v1/sessions/{id}/board?afterSeq=N`, `GET /v1/sessions/{id}/runs/{runId}` | Live snapshot and `activePath` entries after `N`, blackboard posts after `N`, and run state (`Running`, `Completed`, or `Unknown`) |
-| `POST /v1/sessions/{id}/command` | Dispatches `SessionCommand` (`Engine.fsi`); `Steer` and `Cancel` also accept an active child session ID directly |
+| `POST /v1/sessions/{id}/command` | Dispatches `SessionCommand` (`Engine.fs`); `Steer` and `Cancel` also accept an active child session ID directly |
 | `POST /v1/sessions/{id}/media`, `GET /v1/sessions/{id}/media/{fileId}` | Validated image upload/download with a bounded unsettled image window across `Event.Input` and `Event.ToolResult` |
 | `GET /v1/sessions/{id}/events?afterSeq=N` | Snapshot-then-SSE fan-out with per-subscriber `Delta` coalescing and lossless lifecycle/committed events |
 | `GET/POST/DELETE /v1/schedules`, `POST /v1/schedules/{id}/run` | Manage and manually trigger user-owned schedules |

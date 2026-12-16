@@ -191,7 +191,7 @@ module ChatGptAuth =
         | Denied
         | InvalidCallback
 
-    let callback state client (query: string) =
+    let internal callback state client (query: string) =
         let fields = Dictionary<string, string>(StringComparer.Ordinal)
 
         let decodeField (s: string) =

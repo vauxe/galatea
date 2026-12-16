@@ -118,7 +118,7 @@ type ToolDef<'a> =
         decode: string -> Result<'a, string>
     }
 
-[<NoEquality; NoComparison>]
+[<RequireQualifiedAccess; NoEquality; NoComparison>]
 type Tool = private Tool of ToolSpec * Concurrency * (string -> string -> CancellationToken -> Task<ToolExecution>)
 
 [<RequireQualifiedAccess>]
@@ -179,8 +179,8 @@ module ToolOps =
                 | Ok args -> exec callId args ct
                 | Error msg -> Task.FromResult(ToolExecution.Replied(errorOutput msg))
 
-            Tool(def.spec, def.concurrency, invoke))
+            Tool.Tool(def.spec, def.concurrency, invoke))
 
-    let toolSpec (Tool(spec, _, _)) = spec
-    let toolConcurrency (Tool(_, concurrency, _)) = concurrency
-    let invokeTool (Tool(_, _, invoke)) callId rawArgs ct = invoke callId rawArgs ct
+    let toolSpec (Tool.Tool(spec, _, _)) = spec
+    let toolConcurrency (Tool.Tool(_, concurrency, _)) = concurrency
+    let invokeTool (Tool.Tool(_, _, invoke)) callId rawArgs ct = invoke callId rawArgs ct

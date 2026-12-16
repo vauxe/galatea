@@ -14,36 +14,23 @@
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
     <Compile Include="../Shared/JsonPrimitives.fs" Link="JsonPrimitives.fs" />
     <Compile Include="Config.fs" />
-    <Compile Include="Journal.fsi" />
     <Compile Include="Journal.fs" />
-    <Compile Include="Workspace.fsi" />
     <Compile Include="Workspace.fs" />
-    <Compile Include="Memory.fsi" />
     <Compile Include="Memory.fs" />
-    <Compile Include="Catalog.fsi" />
     <Compile Include="Catalog.fs" />
-    <Compile Include="Process.fsi" />
     <Compile Include="Process.fs" />
-    <Compile Include="Hooks.fsi" />
     <Compile Include="Hooks.fs" />
-    <Compile Include="Web.fsi" />
     <Compile Include="Web.fs" />
     <Compile Include="Providers/ProviderCommon.fs" />
-    <Compile Include="Providers/ChatGptAuth.fsi" />
     <Compile Include="Providers/ChatGptAuth.fs" />
     <Compile Include="Providers/OpenAI.fs" />
     <Compile Include="Providers/Anthropic.fs" />
     <Compile Include="Providers/Gemini.fs" />
-    <Compile Include="Providers/Providers.fsi" />
     <Compile Include="Providers/Providers.fs" />
-    <Compile Include="Mcp.fsi" />
     <Compile Include="Mcp.fs" />
-    <Compile Include="Agents.fsi" />
     <Compile Include="Agents.fs" />
-    <Compile Include="SafetyReview.fsi" />
     <Compile Include="SafetyReview.fs" />
     <Compile Include="Tools.fs" />
-    <Compile Include="Engine.fsi" />
     <Compile Include="Engine.fs" />
   </ItemGroup>
   <!-- The SDK establishes the framework and RID suffixes on IntermediateOutputPath. -->
