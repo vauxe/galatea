@@ -873,8 +873,8 @@ let tests =
                 for entry in [ "", bytes; "scene.wgsl", [||]; "studio.bin", Array.zeroCreate 1048577 ] do
                     reject [| entry |] "Invalid GPU asset name, data, or size."
 
-            testCase "character LUT and Kitty glow preserve exact background picking across all outputs"
-            <| fun () ->
+            testSequenced
+            <| test "character LUT and Kitty glow preserve exact background picking across all outputs" {
                 let extension = if OperatingSystem.IsMacOS() then ".dylib" else ".so"
 
                 if not (File.Exists(Path.Combine(AppContext.BaseDirectory, "libgalatea-avatar-gpu" + extension))) then
@@ -1084,9 +1084,10 @@ let tests =
                 Expect.equal monoDefault[edge + 1] 0u "Mono default glow keeps background worldY 0"
 
                 printfn "%s: %d glowing background pixels, no background hits" renderer.Description lit
+            }
 
-            testCase "behind-face hidden brow cannot consume stencil or bleed over visible brow behind fringe"
-            <| fun () ->
+            testSequenced
+            <| test "behind-face hidden brow cannot consume stencil or bleed over visible brow behind fringe" {
                 let extension = if OperatingSystem.IsMacOS() then ".dylib" else ".so"
 
                 if not (File.Exists(Path.Combine(AppContext.BaseDirectory, "libgalatea-avatar-gpu" + extension))) then
@@ -1183,8 +1184,7 @@ let tests =
 
                     let profPath = tmp.Write "i3-overlap.json" json
 
-                    use renderer =
-                        new StageRenderer.Renderer(fixture, gpu = "cpu", materialProfile = profPath)
+                    use renderer = new StageRenderer.Renderer(fixture, materialProfile = profPath)
 
                     let state =
                         { Scene.initial with
@@ -1205,6 +1205,7 @@ let tests =
                 Expect.equal hiddenOnly neither "behind-face hidden brow alone must never bleed"
                 Expect.isGreaterThan g1 (r1 + 35) "visible green brow still bleeds through blue fringe"
                 Expect.isGreaterThan b1 r1 "fringe remains dominant over green bleed"
+            }
 
             test "avatar and companion options parse, validate and round trip" {
                 let avatar =

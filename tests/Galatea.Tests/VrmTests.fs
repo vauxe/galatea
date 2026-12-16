@@ -314,7 +314,7 @@ let private renderWith normal (authoredBlend: float32 option) shadow hairShadow 
       "materials":[{entries}]
     }}"""
 
-    use renderer = new StageRenderer.Renderer(m, gpu = "cpu", materialProfile = profile)
+    use renderer = new StageRenderer.Renderer(m, materialProfile = profile)
     Expect.equal m.Textures[0].Rgba[3] 0uy "GPU preparation preserves the caller's texture"
     use frame = renderer.RenderPixels(state, w, h)
     let pixels = frame.Words.ToArray()
@@ -402,7 +402,7 @@ let private requireGpu () =
 
 let private pixelsOf (model: Model) =
     requireGpu ()
-    use renderer = new StageRenderer.Renderer(model, gpu = "cpu")
+    use renderer = new StageRenderer.Renderer(model)
 
     use frame =
         renderer.RenderPixels(
@@ -465,7 +465,7 @@ let private withMaterial (material: string) (source: string) =
 
 let private expressionFrames (m: Model) =
     requireGpu ()
-    use renderer = new GpuRaster.Renderer(m, gpu = "cpu")
+    use renderer = new GpuRaster.Renderer(m)
 
     let render w =
         let pose = expressionPose m [| m.Rig.Expressions.Happy, w |]
@@ -892,7 +892,8 @@ let private modernTests =
                 Expect.equal (toon material).ShadeTexture material.Texture "albedo map"
                 nearby (toon material).ShadeColor (Vector3(0.25f, 0.5f, 0.f))
             }
-            test "GPU color and shade binds replace linear factors even when the starting channel is zero" {
+            testSequenced
+            <| test "GPU color and shade binds replace linear factors even when the starting channel is zero" {
                 let m =
                     modern
                     |> withMaterial
@@ -921,7 +922,8 @@ let private modernTests =
                 let _, litShade = expressionFrames dark
                 Expect.isGreaterThan (average greenChannel litShade) 180. "shade color applied"
             }
-            test "GPU outline binds update inverted hull ink with fractional lighting and independent picking" {
+            testSequenced
+            <| test "GPU outline binds update inverted hull ink with fractional lighting and independent picking" {
                 let source =
                     modern
                     |> withMaterial
@@ -955,7 +957,8 @@ let private modernTests =
                 Expect.isGreaterThan partial 100 "green outline"
                 Expect.isLessThan partial full "fractional mix darkens ink"
             }
-            test "GPU texture transforms shift the sampled texel and restore the base UV" {
+            testSequenced
+            <| test "GPU texture transforms shift the sampled texel and restore the base UV" {
                 let m =
                     modern
                     |> withMaterial
@@ -990,7 +993,8 @@ let private modernTests =
 
                 Expect.sequenceEqual staticFrame a "initial transform also uploads without any material rules"
             }
-            test "GPU blue shade is independent of red base color for shared, duplicate and absent maps" {
+            testSequenced
+            <| test "GPU blue shade is independent of red base color for shared, duplicate and absent maps" {
                 let renderShade shadeMap expected =
                     let model =
                         modern.Replace(""""bufferView":0,"mimeType":""", """"bufferView":7,"mimeType":""")
@@ -1019,7 +1023,8 @@ let private modernTests =
                 Expect.sequenceEqual (renderShade ""","shadeMultiplyTexture":{"index":0}""" 0) duplicate "shared map"
                 Expect.sequenceEqual (renderShade "" -1) duplicate "white fallback"
             }
-            test "GPU shadeMultiplyTexture replaces albedo on the unlit side and matcap color changes dynamically" {
+            testSequenced
+            <| test "GPU shadeMultiplyTexture replaces albedo on the unlit side and matcap color changes dynamically" {
                 let source =
                     modern.Replace(""""bufferView":0,"mimeType":""", """"bufferView":7,"mimeType":""")
                     |> withMaterial
@@ -1092,7 +1097,8 @@ let private modernTests =
                 Expect.isLessThan (average redChannel dark + average blueChannel dark) 40. "matcap off at rest"
                 Expect.sequenceEqual active b "bind activates a zero-gain matcap"
             }
-            test "GPU applies negative default morph weights to the triangle width" {
+            testSequenced
+            <| test "GPU applies negative default morph weights to the triangle width" {
                 let model = modern |> withNodes """{"mesh":0,"weights":[-1]}""" |> modernModel
                 close (Animator.Evaluator(model).Evaluate Scene.initial).MorphWeights[0] -1.f
 
@@ -1103,7 +1109,8 @@ let private modernTests =
                 let ratio = coverage model / coverage (modernModel modern)
                 Expect.isLessThan (abs (ratio - 0.8)) 0.02 "negative weight reduces area by one fifth"
             }
-            test "GPU normal deltas share a target weight with positions and change lighting without model scaling" {
+            testSequenced
+            <| test "GPU normal deltas share a target weight with positions and change lighting without model scaling" {
                 let data =
                     modern.Replace(""""POSITION":4""", """"POSITION":4,"NORMAL":1""")
                     |> withMaterial """"extensions":{"VRMC_materials_mtoon":{"shadeColorFactor":[0,0,0]}}"""
@@ -1139,7 +1146,8 @@ let private modernTests =
                 nearby (Vector3.Normalize(Vector3.Cross(b.Position - a.Position, c.Position - a.Position))) a.Normal
                 close model.Height 25.f
             }
-            test "GPU culls the back, keeps the reflected front and picks only covered pixels" {
+            testSequenced
+            <| test "GPU culls the back, keeps the reflected front and picks only covered pixels" {
                 for nodes in [ """{"mesh":0}"""; """{"mesh":0,"scale":[-1,1,1]}""" ] do
                     let model = modern |> withNodes nodes |> modernModel
                     let front = pixelsOf model
@@ -1156,7 +1164,8 @@ let private modernTests =
 
                     Expect.isTrue (back |> Array.forall (fun w -> materialId w = 0)) "culled back"
             }
-            test "affine matrix hierarchy, rest bounds, inverse transpose and GPU lighting match baked geometry" {
+            testSequenced
+            <| test "affine matrix hierarchy, rest bounds, inverse transpose and GPU lighting match baked geometry" {
                 let data =
                     modern
                     |> withNodes
@@ -1307,7 +1316,8 @@ let private modernTests =
                         (evaluator.Normal(v, v.Normal))
                         (Vector3.Normalize(Vector3.TransformNormal(v.Normal, Matrix4x4.Transpose inverted)))
             }
-            test "skin slots deduplicate exact pairs and preserve a distinct omitted identity bind" {
+            testSequenced
+            <| test "skin slots deduplicate exact pairs and preserve a distinct omitted identity bind" {
                 let data =
                     modern
                     |> withSkin
@@ -1849,7 +1859,8 @@ let tests =
                     [| struct (1, Vector3(-0.2f, 0.f, 0.f)) |]
                     "pruned and reflected without scaling"
             }
-            test "GPU PMX multiplicative and additive material morphs preserve independent alpha" {
+            testSequenced
+            <| test "GPU PMX multiplicative and additive material morphs preserve independent alpha" {
                 let model = modernModel modern
 
                 let material =
@@ -2521,7 +2532,8 @@ let tests =
                     Matrix4x4.Identity
                     "VMD owns the arms"
             }
-            test "GPU MToon preserves signed shade shifts and the full ramp width" {
+            testSequenced
+            <| test "GPU MToon preserves signed shade shifts and the full ramp width" {
                 // Perpendicular to the fixture's (1, 0, -1) light. Isolate the Studio diffuse ramp.
                 let pixels =
                     renderWith (Vector3(-1.f, 0.f, -1.f)) (Some 0.f) 0 0 (fun quad ->
@@ -2540,7 +2552,8 @@ let tests =
                 Expect.isGreaterThan middle (shade + 40) "inside the [-0.25, 0.25] ramp"
                 Expect.isLessThan middle (lit - 20) "the midpoint has not saturated"
             }
-            test "GPU Studio MToon face and hair keep authored shade color in cast shadows" {
+            testSequenced
+            <| test "GPU Studio MToon face and hair keep authored shade color in cast shadows" {
                 // Isolate the authored side of the Studio blend with a green shadow tint.
                 let pixels =
                     renderWith (-Vector3.UnitZ) (Some 1.f) 1 0 (fun quad ->
@@ -2558,7 +2571,8 @@ let tests =
                     Expect.isLessThan (redChannel shadow) (redChannel lit - 100) "occluded red channel"
                     Expect.isGreaterThan (greenChannel shadow) 180 "authored green shadow"
             }
-            test "GPU policies preserve identity, cutoff, queue order and depth across both blend alpha ranges" {
+            testSequenced
+            <| test "GPU policies preserve identity, cutoff, queue order and depth across both blend alpha ranges" {
                 let pixels =
                     render 0 0 (fun quad ->
                         let tile column row z color texture mode =
@@ -2637,7 +2651,8 @@ let tests =
 
                 Expect.equal (materialId (sample 3 1)) 19 "independent nearest pick with original index"
             }
-            test "GPU Blend overlays cast no shadow-map blockers" {
+            testSequenced
+            <| test "GPU Blend overlays cast no shadow-map blockers" {
                 let image policy =
                     render 1 0 (fun quad ->
                         quad 128.f 64.f 104.f 56.f 0.f Vector4.One -1 (surface AlphaPolicy.Opaque 2000 true) "generic"
@@ -2666,7 +2681,8 @@ let tests =
 
                 Expect.equal (materialId (blend 140 64)) 2 "overlay still visible to picking"
             }
-            test "GPU authored compositing suppresses spatial hair shadows for face, skin and eyes" {
+            testSequenced
+            <| test "GPU authored compositing suppresses spatial hair shadows for face, skin and eyes" {
                 let image authored hairShadow =
                     render 0 hairShadow (fun quad ->
                         let mode = surface AlphaPolicy.Opaque 2000 authored

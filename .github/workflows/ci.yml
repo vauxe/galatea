@@ -65,6 +65,12 @@ jobs:
         with:
           path: artifacts/avatar-native/gpu/linux-x64
           key: avatar-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/Build/AvatarNative.fs', 'src/Galatea/Avatar/Native/**', 'tools/Avatar/studio-assets.c', 'tools/Avatar/studio-environment.h') }}
+      - name: Install software Vulkan driver
+        shell: bash
+        run: |
+          if ! dpkg -s libvulkan1 mesa-vulkan-drivers >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          fi
       - name: Run native ABI, unit, integration, e2e and single-worker terminal lifecycle tests
         run: dotnet run --project tools/Build -- --target avatar-abi test terminal-lifecycle
       - name: Upload test logs on failure

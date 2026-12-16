@@ -979,16 +979,34 @@ API Renderer *avatar_gpu_create_from_assets_v5(const AvatarAsset *assets, int as
     fail(r, "Model allocation failed.");
     goto failed;
   }
+  WGPUInstanceBackend requested_backend = WGPUInstanceBackend_All;
   const char *backend = getenv("GALATEA_GPU_BACKEND");
+  if (backend && strcmp(backend, "auto")) {
+    if (!strcmp(backend, "vulkan"))
+      requested_backend = WGPUInstanceBackend_Vulkan;
+    else if (!strcmp(backend, "gl"))
+      requested_backend = WGPUInstanceBackend_GL;
+    else if (!strcmp(backend, "metal"))
+      requested_backend = WGPUInstanceBackend_Metal;
+    else {
+      fail(r, "GALATEA_GPU_BACKEND must be auto, vulkan, gl, or metal.");
+      goto failed;
+    }
+  }
 #ifdef __linux__
-  if (getenv("WSL_DISTRO_NAME") && access("/dev/dxg", R_OK | W_OK) == 0 &&
-      (!backend || !strcmp(backend, "auto") || !strcmp(backend, "gl")) &&
+  int in_wsl = getenv("WSL_DISTRO_NAME") != NULL;
+  if (in_wsl && access("/dev/dxg", R_OK | W_OK) == 0 &&
+      (requested_backend == WGPUInstanceBackend_All ||
+       requested_backend == WGPUInstanceBackend_GL) &&
       !gpu_keyword(selector, "cpu")) {
-    const char *preferred = gpu_keyword(selector, "auto")
-      ? getenv("MESA_D3D12_DEFAULT_ADAPTER_NAME") : selector;
-    int found = avatar_wsl_choose_gpu(preferred && preferred[0] ? preferred : selector,
-                                      wsl_name, sizeof(wsl_name), &wsl_discrete);
-    if (!found && preferred && gpu_keyword(selector, "auto"))
+    const char *mesa_adapter = gpu_keyword(selector, "auto")
+      ? getenv("MESA_D3D12_DEFAULT_ADAPTER_NAME") : NULL;
+    char preferred_copy[512] = "";
+    if (mesa_adapter && mesa_adapter[0] && strlen(mesa_adapter) < sizeof(preferred_copy))
+      snprintf(preferred_copy, sizeof(preferred_copy), "%s", mesa_adapter);
+    const char *preferred = preferred_copy[0] ? preferred_copy : selector;
+    int found = avatar_wsl_choose_gpu(preferred, wsl_name, sizeof(wsl_name), &wsl_discrete);
+    if (!found && preferred_copy[0])
       found = avatar_wsl_choose_gpu(selector, wsl_name, sizeof(wsl_name), &wsl_discrete);
     if (found && (setenv("EGL_PLATFORM", "surfaceless", 0) ||
                   setenv("GALLIUM_DRIVER", "d3d12", 0) ||
@@ -1001,21 +1019,11 @@ API Renderer *avatar_gpu_create_from_assets_v5(const AvatarAsset *assets, int as
   WGPUInstanceExtras extras = {.chain.sType =
                                    (WGPUSType)WGPUSType_InstanceExtras};
 #ifdef __linux__
-  if (getenv("WSL_DISTRO_NAME") && !wsl_name[0])
+  if (in_wsl && !wsl_name[0])
     extras.backends = WGPUInstanceBackend_Vulkan;
 #endif
-  if (backend && strcmp(backend, "auto")) {
-    if (!strcmp(backend, "vulkan"))
-      extras.backends = WGPUInstanceBackend_Vulkan;
-    else if (!strcmp(backend, "gl"))
-      extras.backends = WGPUInstanceBackend_GL;
-    else if (!strcmp(backend, "metal"))
-      extras.backends = WGPUInstanceBackend_Metal;
-    else {
-      fail(r, "GALATEA_GPU_BACKEND must be auto, vulkan, gl, or metal.");
-      goto failed;
-    }
-  }
+  if (requested_backend != WGPUInstanceBackend_All)
+    extras.backends = requested_backend;
   WGPUInstanceDescriptor instance = WGPU_INSTANCE_DESCRIPTOR_INIT;
   instance.nextInChain = &extras.chain;
   r->instance = wgpuCreateInstance(&instance);
