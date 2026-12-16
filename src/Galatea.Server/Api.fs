@@ -1,7 +1,6 @@
 namespace Galatea.Server
 
 open System
-open System.Buffers
 open System.IO
 open System.IO.Pipelines
 open System.Text
@@ -483,78 +482,39 @@ module internal Api =
         let name, write = eventFields value
         Array.concat [ Encoding.UTF8.GetBytes($"event: {name}\ndata: "); writeBytes write; "\n\n"B ]
 
-    // Retain at most one bounded, unfinished frame. Never ReadLine on an untrusted stream.
-    let private parseFrame (lines: ReadOnlySequence<byte>) =
-        let mutable lines = SequenceReader<byte>(lines)
-        let mutable line = ReadOnlySequence<byte>()
-        let mutable name = ""
-        let data = ArrayBufferWriter<byte>()
-
-        while lines.TryReadTo(&line, 10uy) do
-            let mutable field = SequenceReader<byte>(line)
-
-            if field.IsNext("event:"B, true) then
-                field.IsNext(32uy, true) |> ignore
-                name <- Encoding.UTF8.GetString(field.UnreadSequence.ToArray()).TrimEnd '\r'
-            elif field.IsNext("data:"B, true) then
-                field.IsNext(32uy, true) |> ignore
-                let count = int field.Remaining
-                let target = data.GetSpan(count + 1)
-                field.UnreadSequence.CopyTo target
-                target[count] <- 10uy
-                data.Advance(count + 1)
-
-        if data.WrittenCount = 0 then
-            None
-        else
-            parseObject data.WrittenMemory (event name)
-            |> Result.defaultWith (JsonException >> raise)
-            |> Some
-
-    // Search only newly received bytes, including when a single JSON line spans many reads.
-    let private findEnd (buffer: ReadOnlySequence<byte>) (scanned: int64) start =
-        let mutable reader = SequenceReader<byte>(buffer.Slice scanned)
-        let mutable lineStart = start
-        let mutable found = false
-
-        while not found && reader.TryAdvanceTo(10uy, true) do
-            let next = scanned + reader.Consumed
-            let length = next - lineStart - 1L
-            found <- length = 0L || (length = 1L && buffer.Slice(lineStart).FirstSpan[0] = 13uy)
-            lineStart <- next
-
-        struct (found, lineStart)
-
     let nextEvent limit (pipe: PipeReader) (ct: CancellationToken) =
         task {
+            use frame = new ProviderCommon.SseFramer(ProviderCommon.ServerStream limit)
             let mutable value = None
             let mutable reading = true
-            let mutable scanned = 0L
-            let mutable lineStart = 0L
 
             while reading && value.IsNone do
                 let! result = pipe.ReadAsync ct
                 let buffer = result.Buffer
-                let struct (found, endAt) = findEnd buffer scanned lineStart
+                let mutable position = buffer.Start
+                let mutable segment = ReadOnlyMemory<byte>()
+                let mutable consumed = 0L
 
-                if (if found then endAt else buffer.Length) > int64 limit then
-                    raise (InvalidDataException "SSE frame too large.")
+                try
+                    while not frame.Ready && buffer.TryGet(&position, &segment) do
+                        consumed <- consumed + int64 (frame.Read segment.Span)
+                finally
+                    // Release partial lines as well, so a large frame cannot stall the pipe writer.
+                    pipe.AdvanceTo(buffer.GetPosition consumed)
 
-                if found then
-                    value <- parseFrame (buffer.Slice(0L, endAt))
-                    pipe.AdvanceTo(buffer.GetPosition endAt)
-                    scanned <- 0L
-                    lineStart <- 0L
+                if frame.Ready then
+                    if not frame.Data.IsEmpty then
+                        value <-
+                            parseObject frame.Data (event frame.Name)
+                            |> Result.defaultWith (JsonException >> raise)
+                            |> Some
+
+                    frame.Reset()
                 elif result.IsCompleted then
-                    if not buffer.IsEmpty then
+                    if frame.HasPending then
                         raise (EndOfStreamException "Truncated SSE frame.")
 
                     reading <- false
-                    pipe.AdvanceTo buffer.End
-                else
-                    scanned <- buffer.Length
-                    lineStart <- endAt
-                    pipe.AdvanceTo(buffer.Start, buffer.End)
 
             return value
         }

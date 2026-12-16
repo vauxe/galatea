@@ -1,6 +1,7 @@
 module internal Galatea.Engine.ProviderCommon
 
 open System
+open System.Buffers
 open System.Collections.Generic
 open System.IO
 open System.Net.Http
@@ -384,63 +385,141 @@ let private classify status (body: string) detail =
     else
         InferError.Other $"Provider request failed (HTTP {status}).{detail}"
 
-// Scan bytes before decoding so even a single unterminated line cannot exceed the cap.
+type SseSource =
+    | ProviderStream
+    | ServerStream of limit: int
+
+let private strictUtf8 = UTF8Encoding(false, true)
+let private eventField = "event"B
+let private dataField = "data"B
+
+// The rented buffer contains joined data fields followed by the unfinished line.
+// Count wire bytes separately, including ignored fields, CRLF and the terminating blank line.
+[<Sealed; NoEquality; NoComparison>]
+type SseFramer(source: SseSource) =
+    let limit, provider =
+        match source with
+        | ProviderStream -> 4 * 1024 * 1024, true
+        | ServerStream limit -> limit, false
+
+    let pool = ArrayPool<byte>.Shared
+    let mutable buffer = pool.Rent 1024
+    let mutable size = 0
+    let mutable dataEnd = 0
+    let mutable lineEnd = 0
+    let mutable name = ""
+    let mutable ready = false
+
+    let endLine () =
+        let raw = ReadOnlySpan(buffer, dataEnd, lineEnd - dataEnd)
+        let line = raw.TrimEnd 13uy
+
+        // Providers reject invalid UTF-8 even in comments or unknown fields.
+        if provider then
+            strictUtf8.GetCharCount raw |> ignore
+
+        if line.IsEmpty && (provider || raw.Length <= 1) then
+            ready <- true
+        else
+            let colon = line.IndexOf 58uy
+            let field = if colon < 0 then line else line.Slice(0, colon)
+            let mutable start = if colon < 0 then line.Length else colon + 1
+
+            if start < line.Length && line[start] = 32uy then
+                start <- start + 1
+
+            if provider || colon >= 0 then
+                if field.SequenceEqual eventField then
+                    name <- Encoding.UTF8.GetString(line.Slice start)
+                elif field.SequenceEqual dataField then
+                    let value = if provider then line.Slice start else raw.Slice start
+                    value.CopyTo(buffer.AsSpan dataEnd)
+                    dataEnd <- dataEnd + value.Length
+                    buffer[dataEnd] <- 10uy
+                    dataEnd <- dataEnd + 1
+
+        lineEnd <- dataEnd
+
+    member _.Name = name
+    member _.Ready = ready
+    member _.HasPending = size > 0
+
+    // Borrowed until Reset or Dispose. Providers strip the final separator before dispatch.
+    member _.Data = ReadOnlyMemory(buffer, 0, dataEnd)
+
+    member _.Reset() =
+        size <- 0
+        dataEnd <- 0
+        lineEnd <- 0
+        name <- ""
+        ready <- false
+
+    member _.FinishLine() =
+        if lineEnd > dataEnd then
+            endLine ()
+
+    // Consume only through the first event, leaving subsequent frames with the caller.
+    member _.Read(input: ReadOnlySpan<byte>) =
+        let mutable offset = 0
+
+        while not ready && offset < input.Length do
+            let rest = input.Slice offset
+            let lf = rest.IndexOf 10uy
+            let count = if lf < 0 then rest.Length else lf
+            let consumed = if lf < 0 then count else count + 1
+
+            if consumed > limit - size then
+                match source with
+                | ProviderStream -> invalid "SSE event exceeds 4 MiB."
+                | ServerStream _ -> raise (InvalidDataException "SSE frame too large.")
+
+            if count > buffer.Length - lineEnd then
+                let larger = pool.Rent(lineEnd + count)
+                buffer.AsSpan(0, lineEnd).CopyTo larger
+                pool.Return buffer
+                buffer <- larger
+
+            rest.Slice(0, count).CopyTo(buffer.AsSpan lineEnd)
+            lineEnd <- lineEnd + count
+            offset <- offset + consumed
+            size <- size + consumed
+
+            if lf >= 0 then
+                endLine ()
+
+        offset
+
+    interface IDisposable with
+        member _.Dispose() =
+            pool.Return buffer
+            buffer <- Array.empty
+
 let readSseEvents (stream: Stream) receive (ct: CancellationToken) =
     task {
         use idle = CancellationTokenSource.CreateLinkedTokenSource ct
-        use line = new MemoryStream()
-        let utf8 = UTF8Encoding(false, true)
+        use frame = new SseFramer(ProviderStream)
         let buffer = Array.zeroCreate<byte> 8192
-        let data = StringBuilder()
-        let mutable event = ""
-        let mutable size, total = 0, 0
+        let mutable total = 0
         let mutable reading = true
 
         let dispatch () =
-            if data.Length > 0 then
-                let value = data.ToString(0, data.Length - 1)
+            let data = frame.Data
+
+            if not data.IsEmpty then
+                let value = strictUtf8.GetString(data.Span.Slice(0, data.Length - 1))
 
                 if not (String.IsNullOrWhiteSpace value) then
-                    reading <- value.Trim() <> "[DONE]" && not (receive { event = event; data = value })
+                    reading <- value.Trim() <> "[DONE]" && not (receive { event = frame.Name; data = value })
 
-                data.Clear() |> ignore
-
-            event <- ""
-            size <- 0
-
-        let endLine () =
-            let s = utf8.GetString(line.GetBuffer(), 0, int line.Length).TrimEnd '\r'
-            line.SetLength 0L
-
-            if s = "" then
-                dispatch ()
-            else
-                let i = s.IndexOf ':'
-                let field = if i < 0 then s else s.Substring(0, i)
-                let value = if i < 0 then "" else s.Substring(i + 1)
-
-                let value =
-                    if value.StartsWith(" ", StringComparison.Ordinal) then
-                        value.Substring 1
-                    else
-                        value
-
-                if field = "event" then
-                    event <- value
-                elif field = "data" then
-                    data.Append(value).Append('\n') |> ignore
+            frame.Reset()
 
         while reading do
             idle.CancelAfter streamIdleTimeout
             let! n = stream.ReadAsync(buffer.AsMemory(), idle.Token)
 
             if n = 0 then
-                if line.Length > 0L then
-                    endLine ()
-
-                if reading then
-                    dispatch ()
-
+                frame.FinishLine()
+                dispatch ()
                 reading <- false
             else
                 total <- total + n
@@ -448,17 +527,13 @@ let readSseEvents (stream: Stream) receive (ct: CancellationToken) =
                 if total > 32 * 1024 * 1024 then
                     invalid "Provider stream exceeds 32 MiB."
 
-                for i = 0 to n - 1 do
-                    if reading then
-                        size <- size + 1
+                let mutable offset = 0
 
-                        if size > 4 * 1024 * 1024 then
-                            invalid "SSE event exceeds 4 MiB."
+                while reading && offset < n do
+                    offset <- offset + frame.Read(ReadOnlySpan(buffer, offset, n - offset))
 
-                        if buffer[i] = 10uy then
-                            endLine ()
-                        else
-                            line.WriteByte buffer[i]
+                    if frame.Ready then
+                        dispatch ()
     }
 
 let private requestId (response: HttpResponseMessage) =

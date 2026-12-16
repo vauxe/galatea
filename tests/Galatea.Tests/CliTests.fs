@@ -895,11 +895,11 @@ let private printTests =
                             binaryHash = LocalServer.binaryHash.Value
                         )
 
-                    let workspace = tmp.Dir "repo"
+                    use workspace = new TempDir()
 
                     let execute flags =
                         task {
-                            let args = [ "-p"; "--cwd"; workspace; "--output-format"; "json"; "delegate" ]
+                            let args = [ "-p"; "--cwd"; workspace.Root; "--output-format"; "json"; "delegate" ]
                             let work = run tmp.Root 0 (flags @ args)
 
                             let! _ =
@@ -925,7 +925,7 @@ let private printTests =
 
                     let! session =
                         connection.engine.createSession
-                            { ServerTests.create workspace with
+                            { ServerTests.create workspace.Root with
                                 model = None
                                 autonomy = Some Autonomy.Full
                             }

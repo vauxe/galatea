@@ -1183,6 +1183,27 @@ let private wire =
                     Expect.isNone eof "EOF"
                     do! pipe.CompleteAsync()
                 }
+            testCaseTask "SSE advances a backpressured pipe on each byte through CRLF and UTF-8"
+            <| fun () ->
+                task {
+                    let wire = bytes "event:error\r\ndata: {\r\ndata:\"error\":\"你好🙂\"}\r\n\r\n"
+                    let pipe = Pipe(PipeOptions(pauseWriterThreshold = 1L, resumeWriterThreshold = 1L))
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    let token = deadline.Token
+
+                    try
+                        let next = Api.nextEvent wire.Length pipe.Reader token
+
+                        for i in 0 .. wire.Length - 1 do
+                            let! _ = pipe.Writer.WriteAsync(ReadOnlyMemory(wire, i, 1), token)
+                            ()
+
+                        let! actual = next
+                        Expect.equal actual (Some(ServerEvent.Error "你好🙂")) "exact limit, bytewise delivery"
+                    finally
+                        pipe.Writer.Complete()
+                        pipe.Reader.Complete()
+                }
             testCaseTask "reject unterminated and oversized SSE frames before decoding"
             <| fun () ->
                 task {
@@ -1198,8 +1219,19 @@ let private wire =
                                 pipe.Complete()
                         }
 
-                    do! TestSupport.throwsTask<InvalidDataException> (parse (Array.create 65 65uy)) "bounded before LF"
-                    do! TestSupport.throwsTask<EndOfStreamException> (parse "event: snapshot\ndata: {"B) "truncated"
+                    for raw in [ Array.create 65 65uy; bytes (String('x', 63) + "\n\n") ] do
+                        try
+                            do! parse raw ()
+                            failtest "oversized frame accepted"
+                        with :? InvalidDataException as ex ->
+                            Expect.equal ex.Message "SSE frame too large." "wire limit includes blank line"
+
+                    for raw in [ "event: snapshot\ndata: {"B; "event:error\ndata:{\"error\":\"ok\"}\n"B ] do
+                        try
+                            do! parse raw ()
+                            failtest "partial frame accepted"
+                        with :? EndOfStreamException as ex ->
+                            Expect.equal ex.Message "Truncated SSE frame." "EOF requires a blank line"
                 }
             testCaseTask "SSE accepts optional spaces and multiline data but rejects malformed outcomes"
             <| fun () ->

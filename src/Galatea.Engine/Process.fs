@@ -700,6 +700,8 @@ module internal Spawn =
                                 elif n < 0 then
                                     Closed
                                 else
+                                    // Record successful bytes before reaping can close stdin and freeze the review tail.
+                                    onWrite pos n
                                     Written n)
 
                     match result with
@@ -707,9 +709,7 @@ module internal Spawn =
                         use _cancel = ct.Register(fun () -> PollReactor.interrupt shard ready)
                         do! ready.Task
                     | Closed -> pos <- -1
-                    | Written n ->
-                        onWrite pos n
-                        pos <- pos + n
+                    | Written n -> pos <- pos + n
 
                 if eof || bytes.Length = 0 then
                     Sync.withLock gate (fun () ->
@@ -918,13 +918,49 @@ module Process =
                         return SandboxAvailability.Unavailable "Sandbox probe failed."
             })
 
+type private RingStorage =
+    | Buffer of byte[]
+    | Snapshot of string
+
 type private Ring(capacity: int) =
-    let data = Array.zeroCreate<byte> capacity
+    let mutable storage = Buffer(Array.zeroCreate<byte> capacity)
     let mutable next = 0
     let mutable count = 0
     let mutable dropped = false
 
+    let text () =
+        match storage with
+        | Snapshot value -> value
+        | Buffer data ->
+            let start = (next + capacity - count) % capacity
+            let first = min count (capacity - start)
+
+            if first = count then
+                Process.outputEncoding.GetString(data, start, count)
+            else
+                let bytes = Array.zeroCreate count
+                Buffer.BlockCopy(data, start, bytes, 0, first)
+                Buffer.BlockCopy(data, 0, bytes, first, count - first)
+                Process.outputEncoding.GetString bytes
+
+    member _.BufferBytes =
+        match storage with
+        | Buffer data -> data.Length
+        | Snapshot _ -> 0
+
+    member _.SnapshotLength =
+        match storage with
+        | Buffer _ -> 0
+        | Snapshot value -> value.Length
+
+    member _.Freeze() = storage <- Snapshot(text ())
+
     member _.Add(bytes: byte[], offset, n) =
+        let data =
+            match storage with
+            | Buffer data -> data
+            | Snapshot _ -> invalidOp "Write after process completion."
+
         let size = min capacity n
         let first = min size (capacity - next)
         Buffer.BlockCopy(bytes, offset + n - size, data, next, first)
@@ -934,14 +970,13 @@ type private Ring(capacity: int) =
         count <- min capacity (count + size)
 
     member _.Text(clear) =
-        let start = (next + capacity - count) % capacity
-        let first = min count (capacity - start)
-        let bytes = Array.zeroCreate count
-        Buffer.BlockCopy(data, start, bytes, 0, first)
-        Buffer.BlockCopy(data, 0, bytes, first, count - first)
-        let result = Process.outputEncoding.GetString bytes, dropped
+        let result = text (), dropped
 
         if clear then
+            match storage with
+            | Snapshot _ -> storage <- Snapshot ""
+            | Buffer _ -> ()
+
             count <- 0
             dropped <- false
 
@@ -1040,6 +1075,11 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct, release, plan, shell
                     with :? IOException as ex ->
                         return Error ex.Message
             finally
+                Sync.withLock gate (fun () ->
+                    output.Freeze()
+                    recentStdin.Freeze()
+                    recentOutput.Freeze())
+
                 Storage.protect cleanup |> ignore
                 release ()
         }
@@ -1048,6 +1088,10 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct, release, plan, shell
     member _.Launched = launchedTask
     member _.Finished = completed.IsCompleted
     member _.Completion = completed
+
+    member _.BufferUsage =
+        Sync.withLock gate (fun () ->
+            output.BufferBytes + recentStdin.BufferBytes + recentOutput.BufferBytes, output.SnapshotLength)
 
     member _.Context =
         Sync.withLock gate (fun () ->
@@ -1288,6 +1332,8 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessCha
     member _.ListActive() = listActive ()
 
     member _.TryGetContext(procId) = find procId |> Option.map _.Context
+
+    member internal _.TryGetBufferUsage(procId) = find procId |> Option.map _.BufferUsage
 
     member _.DisposeAsync() =
         let work =

@@ -288,6 +288,56 @@ module internal Sandbox =
                 else
                     List.exists (HostPaths.samePath path) temp)
 
+    let private windowsDriveMount (path: string) =
+        path = "/mnt"
+        || (path.StartsWith("/mnt/", StringComparison.Ordinal)
+            && path.Length >= 6
+            && Char.IsAsciiLetter path[5]
+            && (path.Length = 6 || path[6] = '/'))
+
+    let private unescapeMount (value: string) =
+        value
+            .Replace("\\040", " ", StringComparison.Ordinal)
+            .Replace("\\011", "\t", StringComparison.Ordinal)
+            .Replace("\\012", "\n", StringComparison.Ordinal)
+            .Replace("\\134", "\\", StringComparison.Ordinal)
+
+    let private hasDrvfsOption (options: string) =
+        options.Split ','
+        |> Array.exists (fun opt -> opt = "aname=drvfs" || opt.StartsWith("aname=drvfs;", StringComparison.Ordinal))
+
+    let internal parseHostInteropMounts (lines: seq<string>) =
+        [
+            for line in lines do
+                let fields = line.Split ' '
+
+                if
+                    fields.Length >= 4
+                    && (fields[2] = "drvfs" || (fields[2] = "9p" && hasDrvfsOption fields[3]))
+                then
+                    let raw = unescapeMount fields[1]
+
+                    if Path.IsPathFullyQualified raw then
+                        match Storage.protect (fun () -> Storage.directoryPath raw) with
+                        | Ok mount when mount <> "/" && not (List.exists (fun root -> under root mount) systemRoots) ->
+                            yield mount
+                        | Ok _
+                        | Error _ -> ()
+        ]
+        |> List.distinct
+
+    let private hostInteropMounts =
+        lazy
+            (if OperatingSystem.IsLinux() then
+                 Storage.protect (fun () -> File.ReadLines "/proc/mounts" |> parseHostInteropMounts)
+                 |> Result.defaultValue []
+             else
+                 [])
+
+    let private isHostInteropPath (path: string) =
+        OperatingSystem.IsLinux()
+        && (windowsDriveMount path || List.exists (overlaps path) hostInteropMounts.Value)
+
     let private layout policy (env: Map<string, string>) =
         let scope, ro =
             match policy with
@@ -372,6 +422,7 @@ module internal Sandbox =
         let safe path =
             not (
                 reserved false path
+                || isHostInteropPath path
                 || under path user
                 || under path launchHome
                 || overlaps home path
@@ -379,22 +430,67 @@ module internal Sandbox =
                 || mounts.Exists(fun (p, _) -> overlaps path p)
             )
 
-        let toolPath (path: string) =
-            if Path.IsPathFullyQualified path && safe path && Directory.Exists path then
-                match HostPaths.resolveRealPath path with
-                | Ok resolved when safe resolved && Storage.protect (fun () -> kind resolved) = Ok(Some 0x4000) ->
-                    toolchains.Add resolved |> ignore
-                    resolved
-                | Ok _
-                | Error _ -> path
+        let inExplicitMount path =
+            mounts.Exists(fun (p, _) -> under p path)
+
+        let resolveToolPath (path: string) =
+            if not (Path.IsPathFullyQualified path) then
+                Some path
             else
-                path
+                let normalized =
+                    Storage.protect (fun () -> Storage.directoryPath path)
+                    |> Result.defaultValue path
+
+                if isHostInteropPath normalized then
+                    if inExplicitMount normalized then
+                        match HostPaths.resolveRealPath normalized with
+                        | Ok resolved when inExplicitMount resolved -> Some resolved
+                        | Ok _
+                        | Error _ -> None
+                    else
+                        None
+                elif
+                    safe normalized
+                    && (Directory.Exists normalized
+                        || Storage.protect (fun () -> not (isNull (FileInfo(normalized).LinkTarget))) = Ok true)
+                then
+                    match HostPaths.resolveRealPath normalized with
+                    | Ok resolved when isHostInteropPath resolved ->
+                        if inExplicitMount resolved then Some resolved else None
+                    | Ok resolved when
+                        safe resolved
+                        && Directory.Exists resolved
+                        && Storage.protect (fun () -> kind resolved) = Ok(Some 0x4000)
+                        ->
+                        toolchains.Add resolved |> ignore
+                        Some resolved
+                    | Ok _
+                    | Error _ -> Some path
+                else
+                    Some path
+
+        let toolPath (path: string) =
+            resolveToolPath path |> Option.defaultValue path
+
+        let sanitizePath (value: string) =
+            let seenRaw = Collections.Generic.HashSet<string>()
+            let seenOut = Collections.Generic.HashSet<string>()
+            let kept = ResizeArray<string>()
+
+            for entry in value.Split ':' do
+                if not (String.IsNullOrEmpty entry) && seenRaw.Add entry then
+                    match resolveToolPath entry with
+                    | Some resolved when seenOut.Add resolved -> kept.Add resolved
+                    | Some _
+                    | None -> ()
+
+            String.Join(":", kept)
 
         let env =
             env
             |> Map.map (fun name value ->
                 match name with
-                | "PATH" -> value.Split ':' |> Array.map toolPath |> String.concat ":"
+                | "PATH" -> sanitizePath value
                 | "DOTNET_ROOT" -> toolPath value
                 | _ -> value)
         // Parent binds precede overlays. A nested writable grant cannot undo a read-only root.

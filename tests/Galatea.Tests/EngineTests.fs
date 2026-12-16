@@ -457,7 +457,8 @@ let private peerTests =
                                              """{"op":"create","path":"$GALATEA_SHARED/%s/bad","content":"bad"}"""
                                              other
                                          "edit", """{"op":"create","path":"$GALATEA_SHARED/bad","content":"bad"}"""
-                                         "shell", sprintf """{"op":"exec","cmd":"touch $GALATEA_SHARED/%s/bad"}""" other
+                                         "shell",
+                                         sprintf """{"op":"exec","cwd":"$GALATEA_SHARED/%s","cmd":"touch bad"}""" other
                                          "shell", """{"op":"exec","cmd":"echo test > $GALATEA_SHARED_DIR/by-shell"}"""
                                          for op in [ "spawn"; "wait"; "send"; "kill" ] do
                                              "agent", sprintf """{"op":"%s"}""" op
@@ -562,23 +563,22 @@ let private peerTests =
                         has args ("report-" + name)
                 }
 
-            testEngine "one root lease shares the cold scan across turns and nested delegation" full
+            testEngine "a new root skips scanning on first spawn and recovers descendants on a new lease" full
             <| fun tmp server engine id ->
                 task {
                     let send name =
                         "agent", sprintf """{"op":"send","name":"%s","message":"resume"}""" name
 
                     let leaf = "agent", """{"op":"spawn","name":"leaf","task":"nested"}"""
-                    do! command engine id (SessionCommand.UserInput("start", []))
-                    let! _ = exchange server (calls [ spawn; wait ])
-                    let! worker = accept server
-                    let! _ = readBody worker
-
                     // Any new directory scan would encounter this unrelated broken store.
                     let sentinel = tmp.Write "home/sessions/unrelated/meta.json" "{"
 
                     try
-                        Expect.isError (Journal.listSessions (tmp.Path "home") false) "probe catches a rescan"
+                        Expect.isError (Journal.listSessions (tmp.Path "home") false) "probe catches a scan"
+                        do! command engine id (SessionCommand.UserInput("start", []))
+                        let! _ = exchange server (calls [ spawn; wait ])
+                        let! worker = accept server
+                        let! _ = readBody worker
                         reply worker 200 "text/event-stream" (calls [ leaf; wait ])
                         let! nested = exchange server (answer "first leaf")
                         has nested "nested"
@@ -597,6 +597,22 @@ let private peerTests =
                         ()
                     finally
                         File.Delete sentinel
+
+                    do! engine.DisposeAsync()
+
+                    use restored =
+                        new SessionEngine(tmp.Path "home", full (config (Seq.exactlyOne server.Prefixes)))
+
+                    do! command restored id (SessionCommand.UserInput("restart", []))
+                    let! _ = exchange server (calls [ send "worker"; wait ])
+                    let! workerBody = exchange server (calls [ send "leaf"; wait ])
+                    has workerBody "second worker"
+                    let! leafBody = exchange server (answer "third leaf")
+                    has leafBody "second leaf"
+                    let! _ = exchange server (answer "third worker")
+                    let! _ = exchange server (answer "third root")
+                    let! _ = idle restored id
+                    ()
                 }
 
             testEngine "root steering refuses overflow and settles all admitted inputs on cancel" full
@@ -805,6 +821,13 @@ let private operations =
                             "agent", """{"op":"spawn","name":"typo","task":"inspect","read_only":true}"""
                             "agent", """{"op":"spawn","name":"typo","task":"inspect","work_tree":true}"""
                             "agent", """{"op":"peers","readonly":true}"""
+                            "agent", """{"op":"wait","names":null}"""
+                            "agent", """{"op":"wait","timeout_ms":-1}"""
+                            "agent", """{"op":"wait","mode":"unknown"}"""
+                            "read", """{"op":"list","path":null}"""
+                            "read", """{"op":"text","path":"a","start_line":2147483648}"""
+                            "shell", """{"op":"exec","cmd":"echo hi","pty":null}"""
+                            "ask_user", """{"prompt":"choose","options":null}"""
                             "ask_user", """{"prompt":" "}"""
                             "ask_user", """{"prompt":"choose","options":[""]}"""
                             "ask_user", """{"prompt":"choose","options":["a","b","c","d","e","f","g"]}"""
@@ -1214,6 +1237,69 @@ let private operations =
                     Expect.isFalse (File.Exists(tmp.Path "repo/locked/ran")) "shell never launched"
                 }
 
+            testEngine "direct exec and stdin recheck operands after the pre-hook" (fun cfg ->
+                { cfg with
+                    preToolUseHooks =
+                        [
+                            hook "shell" "if test -d pending; then mv pending old && ln -s .git pending; fi"
+                        ]
+                })
+            <| fun tmp server engine id ->
+                task {
+                    tmp.Dir "repo/.git" |> ignore
+                    let run = engine.RunHeadless(prompt id, ct)
+                    let allow = answer """{"verdict":"allow","reason":"ok"}"""
+
+                    let! _ =
+                        exchange
+                            server
+                            (calls
+                                [
+                                    "shell", """{"op":"exec","cmd":": https://example.test; cat","background":true}"""
+                                ])
+
+                    let! _ = exchange server allow
+                    let! req = accept server
+                    let! _ = readBody req
+                    let! h = history engine id
+                    let proc = List.exactlyOne h.activeProcs
+
+                    let send =
+                        sprintf """{"op":"send","proc_id":"%s","input":"tee pending/data\n"}""" proc.procId
+
+                    tmp.Dir "repo/pending" |> ignore
+                    reply req 200 "text/event-stream" (calls [ "shell", send ])
+                    let! _ = exchange server allow
+                    let! next = accept server
+                    let! sent = readBody next
+                    has sent "Read-only directory."
+                    Directory.Move(tmp.Path "repo/pending", tmp.Path "repo/redirected")
+                    Directory.Move(tmp.Path "repo/old", tmp.Path "repo/pending")
+
+                    reply
+                        next
+                        200
+                        "text/event-stream"
+                        (calls
+                            [
+                                "shell", """{"op":"exec","cmd":"echo https://example.test > pending/data"}"""
+                            ])
+
+                    let! _ = exchange server allow
+                    let! _ = exchange server (answer "done")
+                    let! outcome = run.WaitAsync limit
+                    Expect.equal outcome (Outcome.Finished "done") "denials returned to model"
+                    let! ended = history engine id
+
+                    Expect.equal
+                        (results ended |> List.map _.isError)
+                        [ false; true; true ]
+                        "both direct actions refused"
+
+                    Expect.isFalse (File.Exists(tmp.Path "repo/.git/data")) "redirect never ran"
+                    do! command engine id (SessionCommand.KillProc proc.procId)
+                }
+
             testEngine "Auto reads spill tails and user skills directly but never serves the audit log" id
             <| fun tmp server engine id ->
                 task {
@@ -1351,20 +1437,23 @@ let private operations =
             testEngine "approved Auto and Full searches include protected files but exclude the review log" id
             <| fun tmp server engine id ->
                 task {
-                    let scope = tmp.Path $"home/sessions/{id}"
+                    let files = tmp.Path $"home/sessions/{id}/files"
+                    tmp.Write "files/credentials/data" "needle allowed" |> ignore
+                    tmp.Write (Path.Combine(files, "credentials/data")) "needle sibling" |> ignore
+                    tmp.Write (Path.Combine(files, "review.log")) "needle private\n" |> ignore
 
-                    tmp.Write (Path.Combine(scope, "files/credentials/data")) "needle allowed"
-                    |> ignore
+                    for mode, scope, expected in [ Autonomy.Auto, tmp.Root, "allowed"; Autonomy.Full, files, "sibling" ] do
+                        let search =
+                            "read", sprintf """{"op":"search","path":"%s","pattern":"needle|latencyMs"}""" scope
 
-                    let search =
-                        "read", sprintf """{"op":"search","path":"%s","pattern":"needle|latencyMs"}""" scope
-
-                    for mode in [ Autonomy.Auto; Autonomy.Full ] do
                         do! command engine id (SessionCommand.UpdateSettings [ Setting.Autonomy mode ])
                         do! command engine id (SessionCommand.UserInput("find matches", []))
                         let! _ = exchange server (calls [ search ])
 
                         if mode = Autonomy.Auto then
+                            let! _ =
+                                exchange server (answer """{"verdict":"ask_user","reason":"external scope"}""")
+
                             let! h = until engine id (fun h -> h.pendingApprovals.Count = 1)
                             let approval = h.pendingApprovals.Values |> Seq.exactlyOne
                             do! command engine id (SessionCommand.Approve(approval.approvalId, Approve))
@@ -1373,8 +1462,12 @@ let private operations =
                         let! h = idle engine id
                         let output = results h |> List.last
                         Expect.isFalse output.isError "permitted search"
-                        has output.content "files/credentials/data:1: needle allowed"
-                        Expect.isFalse (output.content.Contains "review.log:") "audit excluded"
+                        has output.content $"files/credentials/data:1: needle {expected}"
+
+                        Expect.isFalse
+                            (output.content.Contains "review.log:"
+                             || output.content.Contains "needle private")
+                            "audit excluded"
                 }
 
             testCaseTask "Auto web_fetch checks redirect hosts and keeps the full spill through hooks"
@@ -1978,14 +2071,14 @@ let private operations =
                         Expect.isTrue item.isError item.content
                 }
 
-            testEngine "hard block precedes local shell and read shortcuts" id
+            testEngine "hard block precedes direct shell review and read shortcuts" id
             <| fun tmp server engine id ->
                 task {
                     tmp.Write "repo/.git/config" "sensitive" |> ignore
 
                     for action in
                         [
-                            "shell", """{"op":"exec","cmd":"cat .git/config"}"""
+                            "shell", """{"op":"exec","cmd":"echo https://example.test /usr/bin/tool"}"""
                             "read", """{"op":"text","path":".git/config"}"""
                             "agent", """{"op":"spawn","name":"sub","cwd":".git/hooks","task":"unsafe"}"""
                         ] do

@@ -134,7 +134,7 @@ let tests =
                 task {
                     use tmp = new TempDir()
                     let root = session tmp
-                    let index = Agents.childIndex tmp.Root root.id
+                    let index = Agents.childIndex tmp.Root root.id None
 
                     let run _ (_: ChildControl) _ =
                         Task.FromResult(Outcome.Finished "done")
@@ -685,7 +685,7 @@ exec /bin/sleep 30
                 task {
                     use tmp = new TempDir()
                     let root = session tmp
-                    let index = Agents.childIndex tmp.Root root.id
+                    let index = Agents.childIndex tmp.Root root.id None
 
                     let tree index parent depth =
                         let run (m: SessionMeta) (_: ChildControl) _ = Task.FromResult(Outcome.Finished m.id)
@@ -712,7 +712,7 @@ exec /bin/sleep 30
 
                     Expect.notEqual (snd workers[0]) (snd workers[1]) "different parents"
 
-                    for lease, same in [ index, true; Agents.childIndex tmp.Root root.id, false ] do
+                    for lease, same in [ index, true; Agents.childIndex tmp.Root root.id None, false ] do
                         use next = tree lease root 0
                         let! duplicate = next.Spawn(spawn "alpha")
                         Expect.isError duplicate "persistent name reservation"
@@ -905,6 +905,144 @@ exec /bin/sleep 30
                             "worker", Outcome.Finished "[from parent]: resume"
                         ]
                         "resumed"
+                }
+
+            testCaseTask "unfiltered Any drains 256 simultaneous runs exactly once across racing waiters"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let release = signal<unit>()
+                    let names = [ for i in 1..256 -> $"worker-{i}" ]
+
+                    let run (child: SessionMeta) _ (token: CancellationToken) =
+                        task {
+                            do! release.Task.WaitAsync token
+                            return Outcome.Finished child.title
+                        }
+
+                    use tree = new AgentTree(tmp.Root, env, session tmp, 0, [], run, ct)
+
+                    for name in names do
+                        let! spawned = tree.Spawn(spawn name)
+                        Expect.isOk spawned name
+
+                    Expect.equal (tree.Active().Length) names.Length "all pending"
+                    let! timedOut = tree.Wait(None, WaitMode.Any, Some 1, ct)
+                    Expect.isEmpty timedOut "timeout does not consume anything"
+                    use cancel = new CancellationTokenSource()
+                    let cancelled = tree.Wait(None, WaitMode.Any, None, cancel.Token)
+                    cancel.Cancel()
+
+                    do!
+                        TestSupport.throwsTask<OperationCanceledException>
+                            (fun () -> task { let! _ = cancelled.WaitAsync timeout in return () })
+                            "cancelled waiter"
+
+                    let pending = Array.init 32 (fun _ -> wait tree WaitMode.Any)
+                    let subset = List.take 16 names
+                    let filtered = tree.Wait(Some subset, WaitMode.All, None, ct)
+                    release.SetResult()
+                    let! first = Task.WhenAll pending
+                    let! selected = filtered.WaitAsync timeout
+                    let observed = Collections.Generic.HashSet<string>()
+
+                    let collect (name, outcome) =
+                        Expect.equal outcome (Outcome.Finished name) name
+                        Expect.isTrue (observed.Add name) "unique observation"
+
+                    Array.iter (List.exactlyOne >> collect) first
+
+                    for name, outcome in selected do
+                        Expect.contains subset name "filter respected"
+                        collect (name, outcome)
+
+                    for _ in observed.Count + 1 .. names.Length do
+                        let! result = wait tree WaitMode.Any
+                        collect (List.exactlyOne result)
+
+                    Expect.isTrue (observed.SetEquals names) "all observed"
+                    let empty = tree.Wait(None, WaitMode.Any, None, ct)
+                    Expect.isTrue empty.IsCompletedSuccessfully "empty tree returns synchronously"
+                    let! last = empty
+                    Expect.isEmpty last "no stale signal or result"
+                }
+
+            testCaseTask "unobserved runs apply backpressure and release capacity one result at a time"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let mutable generation = 0
+                    // Close steering synchronously so each Send must join and start a new generation.
+                    let register _ (child: ChildControl) = child.CloseAndDrain() |> ignore
+
+                    let run _ (_: ChildControl) _ =
+                        generation <- generation + 1
+                        Task.FromResult(Outcome.Finished(string generation))
+
+                    use tree =
+                        new AgentTree(tmp.Root, env, session tmp, 0, [], run, register, ignore, ct)
+
+                    let! spawned = tree.Spawn(spawn "worker")
+                    Expect.isOk spawned "first run"
+
+                    for _ in 2 .. Agents.maxUnobservedRuns do
+                        let! sent = tree.Send("worker", "resume")
+                        ok sent
+
+                    let! refused = tree.Send("worker", "overflow")
+                    Expect.isError refused "cannot overwrite an outstanding result"
+                    let! extra = tree.Spawn(spawn "extra")
+                    Expect.isError extra "spawns share the same bound"
+                    let! first = wait tree WaitMode.Any
+                    Expect.equal first [ "worker", Outcome.Finished "1" ] "oldest retained"
+                    let! resumed = tree.Send("worker", "resume")
+                    ok resumed
+                    let! rest = wait tree WaitMode.All
+                    Expect.equal rest.Length Agents.maxUnobservedRuns "no results lost"
+
+                    rest
+                    |> List.iteri (fun i result ->
+                        Expect.equal result ("worker", Outcome.Finished(string (i + 2))) "generation order")
+                }
+
+            testCaseTask "filtered waits unlink completions and a stopped tree releases pending Any waiters"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+
+                    let run (child: SessionMeta) _ (token: CancellationToken) =
+                        task {
+                            if child.title = "blocked" then
+                                do! Task.Delay(Timeout.Infinite, token)
+
+                            return Outcome.Finished child.title
+                        }
+
+                    use tree = new AgentTree(tmp.Root, env, session tmp, 0, [], run, ct)
+
+                    for name in [ "one"; "two"; "three"; "blocked" ] do
+                        let! spawned = tree.Spawn(spawn name)
+                        Expect.isOk spawned name
+
+                    let! one = tree.Wait(Some [ "one" ], WaitMode.Any, None, ct).WaitAsync timeout
+                    Expect.equal one [ "one", Outcome.Finished "one" ] "filtered Any"
+
+                    let! both =
+                        tree.Wait(Some [ "one"; "two"; "three" ], WaitMode.All, None, ct).WaitAsync timeout
+
+                    Expect.equal (both |> List.map fst |> List.sort) [ "three"; "two" ] "remaining subset"
+                    let pending = Array.init 8 (fun _ -> wait tree WaitMode.Any)
+                    Expect.isTrue (pending |> Array.forall (fun t -> not t.IsCompleted)) "only blocked is left"
+                    do! tree.StopAndDisposeControlsAsync().WaitAsync timeout
+                    let! answers = Task.WhenAll pending
+                    let delivered = Array.toList answers |> List.concat
+
+                    Expect.isTrue
+                        (List.isEmpty delivered || delivered = [ "blocked", Outcome.Cancelled ])
+                        "at most once"
+
+                    let! empty = wait tree WaitMode.Any
+                    Expect.isEmpty empty "disposed tree drained"
                 }
 
             testCaseTask "Any observes once, timeouts retain pending runs and All joins both"

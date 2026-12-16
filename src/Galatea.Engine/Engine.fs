@@ -616,6 +616,7 @@ module private Runtime =
             hostEnv,
             writer: SessionWriter,
             initial: SessionMeta,
+            childIndex: ChildIndexCache,
             env: Map<string, string>,
             createProcesses: (ProcessChange -> unit) -> ProcessTable,
             tickCount: unit -> int64
@@ -644,7 +645,6 @@ module private Runtime =
 
         let inboxes = Dictionary<SessionId, Notifications.Inbox>()
         let mutable noticeSeq = 0L
-        let childIndex = Agents.childIndex home initial.id
         let mutable current: Run option = None
         let sharedIds = HashSet<string>()
         let scopedIds = HashSet<string>()
@@ -1715,9 +1715,11 @@ type SessionEngine
         finally
             release id true
 
-    let register env (writer: SessionWriter) (m: SessionMeta) =
+    let register env (writer: SessionWriter) (m: SessionMeta) children =
+        let index = Agents.childIndex home m.id children
+
         let session =
-            Session(home, config, hostEnv, writer, m, env, createProcesses, tickCount)
+            Session(home, config, hostEnv, writer, m, index, env, createProcesses, tickCount)
 
         Sync.withLock registry (fun () -> sessions.Add(m.id, session))
         session
@@ -1727,7 +1729,7 @@ type SessionEngine
             SessionWriter.OpenExistingOrThrow(home, id, expectedRole = SessionRole.Root)
 
         try
-            register env writer meta
+            register env writer meta None
         with _ ->
             // boundary: an existing session remains published if it cannot be loaded.
             (writer :> IDisposable).Dispose()
@@ -1749,7 +1751,8 @@ type SessionEngine
                     admitted <- true
                     let writer = SessionWriter.Create(home, meta) |> get
                     fresh <- Some writer
-                    return register env writer meta
+                    // A newly created root has no descendants before this writer lease.
+                    return register env writer meta (Some(ChildIndex()))
                 with ex ->
                     // boundary: hide the new session before removing its checkout. If hiding
                     // fails, preserve the checkout. Hold admission and flock through rollback.

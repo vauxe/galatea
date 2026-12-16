@@ -345,6 +345,83 @@ let private unitTests =
                     (profile.Contains($"(allow file-read* (subpath \"{scope.home}\"))"))
                     "private engine root"
             }
+            test "Linux sandbox skips WSL Windows interop mounts in ambient PATH and deduplicates entries" {
+                let mounts =
+                    Sandbox.parseHostInteropMounts
+                        [
+                            @"C:\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\;uid=1000 0 0"
+                            @" /win/my\040drive drvfs rw,noatime 0 0"
+                            @"D:\134 // 9p rw,aname=drvfs 0 0"
+                            @"E:\134 /a/.. drvfs rw 0 0"
+                            @"F:\134 //usr/lib/wsl drvfs rw 0 0"
+                            "drivers /usr/lib/wsl/drivers 9p ro,aname=drivers 0 0"
+                            "virtfs /home 9p rw,trans=virtio 0 0"
+                            "rootfs / 9p rw,aname=drvfs 0 0"
+                        ]
+
+                Expect.equal mounts [ "/mnt/c"; "/win/my drive" ] "only non-system drvfs mounts"
+
+                if OperatingSystem.IsLinux() then
+                    use dir = TempDir.UnderArtifacts()
+                    let repo = dir.Dir "repo"
+
+                    let scope =
+                        {
+                            workspace = repo
+                            addDirs = []
+                            home = dir.Dir "home"
+                            shared = dir.Dir "home/shared/root"
+                            writable = dir.Dir "home/shared/root/own"
+                        }
+
+                    let user = dir.Dir "user"
+                    let linuxBin = dir.Dir "user/bin"
+                    let binAlias = dir.Path "user/bin-link"
+                    Directory.CreateSymbolicLink(binAlias, linuxBin) |> ignore
+                    let winLink = dir.Path "user/win-link"
+                    Directory.CreateSymbolicLink(winLink, "/mnt/c/Windows") |> ignore
+
+                    let env =
+                        Map.ofList
+                            [
+                                "HOME", user
+                                "PATH",
+                                String.concat
+                                    ":"
+                                    [
+                                        linuxBin + "/"
+                                        binAlias
+                                        "/usr/bin"
+                                        "/usr/bin"
+                                        "/mnt"
+                                        "/mnt/c/Windows/System32"
+                                        "//mnt/c/Users/Test/AppData/Local/bin"
+                                        "/var/../mnt/d/tools"
+                                        winLink
+                                        ""
+                                    ]
+                            ]
+
+                    let cmd, args, outEnv, _ =
+                        Sandbox.prepare
+                            (ExecutionPlan.Confined(SandboxPolicy.WorkspaceWritable scope))
+                            false
+                            repo
+                            "echo ok"
+                            env
+
+                    Expect.equal cmd "/usr/bin/bwrap" "bwrap command"
+                    Expect.isTrue (List.contains linuxBin args) "native Linux toolchain bound"
+
+                    Expect.isFalse
+                        (List.exists
+                            (fun (a: string) -> a = "/mnt" || a.StartsWith("/mnt/", StringComparison.Ordinal))
+                            args)
+                        "no /mnt ancestor or Windows drive bind"
+
+                    Expect.isFalse (List.contains winLink args) "symlink to Windows mount not bound"
+                    Expect.equal outEnv["PATH"] $"{linuxBin}:/usr/bin" "deduplicated Linux PATH without /mnt or winLink"
+            }
             test "private temp cleanup restores owner permissions without following symlinks" {
                 use dir = new TempDir()
                 let tmp = DirectoryInfo(dir.Dir "temp")
@@ -430,6 +507,21 @@ let private unitTests =
 
                     let! allowed = decide readOnly Autonomy.Full (mcp true) ct
                     Expect.equal allowed.verdict ReviewVerdict.Allow "read-only MCP"
+
+                    let privateDir = dir.Dir "home/keys"
+                    Directory.CreateSymbolicLink(dir.Path "repo/keys", privateDir) |> ignore
+
+                    for mode in [ Autonomy.Auto; Autonomy.Ask; Autonomy.Full ] do
+                        for path in [ privateDir; "keys"; "$GALATEA_HOME/sessions" ] do
+                            for action in
+                                [
+                                    ToolAction.ReadList path
+                                    spawn path
+                                    shell path "pwd"
+                                    ToolAction.Edit(EditRequest.Delete path)
+                                ] do
+                                let! result = decide ctx mode action ct
+                                Expect.isTrue result.verdict.IsDeny path
 
                     let home = Environment.GetEnvironmentVariable "HOME" |> nonNull
 
@@ -616,22 +708,20 @@ let private integration =
                                 "alias"
                                 "$GALATEA_SHARED_DIR/../peer/file"
                             ] do
-                            for action in
-                                [
-                                    ToolAction.Edit(EditRequest.Delete path)
-                                    exec ("touch " + path)
-                                    exec ("echo hi > " + path)
-                                    exec ($"echo \">\" > {path}")
-                                    exec ($"echo 'a>b' > {path}")
-                                    exec ($"printf \"x>\" > {path}")
-                                    send ctx.workspaceRoot ("echo > " + path) "sh" ""
-                                ] do
+                            for action in [ ToolAction.Edit(EditRequest.Delete path); shell path "pwd" ] do
                                 let! blocked = decide ctx autonomy action ct
+                                Expect.isTrue blocked.verdict.IsDeny path
 
-                                if action.IsShellExec && autonomy <> Autonomy.Full then
-                                    Expect.isTrue blocked.plan.IsConfined "kernel enforces read-only peers"
-                                else
-                                    Expect.isTrue blocked.verdict.IsDeny path
+                            if autonomy <> Autonomy.Full then
+                                let! sent =
+                                    decide ctx autonomy (send ctx.workspaceRoot ("echo > " + path) "sh" "") ct
+
+                                Expect.isTrue sent.verdict.IsDeny path
+
+                                for cmd in [ "touch "; "echo hi > "; "echo 'a>b' > "; "printf 'x>' > " ] do
+                                    let! local = decide ctx autonomy (exec (cmd + path)) ct
+                                    Expect.isTrue local.plan.IsConfined "kernel enforces read-only peers"
+                                    Expect.equal local.verdict.IsAllow (autonomy = Autonomy.Auto) path
 
                             let! allowed = decide ctx autonomy (ToolAction.ReadList path) ct
                             Expect.equal allowed.verdict ReviewVerdict.Allow path
@@ -640,10 +730,16 @@ let private integration =
                             let! blocked = decide ctx autonomy action ct
                             Expect.isTrue blocked.verdict.IsDeny "bare shared operand from home"
 
+                    for autonomy in [ Autonomy.Auto; Autonomy.Ask ] do
                         let! denied =
                             decide ctx autonomy (exec "curl https://example.test -o $GALATEA_SHARED/peer/output") ct
 
                         Expect.isTrue denied.verdict.IsDeny "shared isolation survives direct execution"
+
+                        let! engine =
+                            decide ctx autonomy (exec "git push && cat $GALATEA_HOME/keys/token") ct
+
+                        Expect.isTrue (engine.plan.IsDirect && engine.verdict.IsDeny) "private engine data"
 
                     let copy = exec "cat $GALATEA_SHARED/peer/file > $GALATEA_SHARED_DIR/copy"
                     let! copied = decide ctx Autonomy.Full copy ct
@@ -796,8 +892,8 @@ let private integration =
 
                     for mode, action, source, verdict in
                         [
-                            Autonomy.Auto, exec "cat .git/config", "static", "ask_user"
-                            Autonomy.Auto, spawn (dir.Path "home/keys"), "static", "ask_user"
+                            Autonomy.Auto, exec "git push && cat .git/config", "scope", "deny"
+                            Autonomy.Auto, spawn (dir.Path "home/keys"), "scope", "deny"
                             Autonomy.Auto, exec "ls -la", "fast", "allow"
                             Autonomy.Auto, edit, "fast", "allow"
                             Autonomy.Ask, edit, "ask", "ask_user"
@@ -821,55 +917,70 @@ let private integration =
                     Expect.isFalse loaded "no model evidence gathered"
                 }
 
-            testSequenced
-            <| test "destructive commands recognize the normalized and physical HOME" {
-                use dir = new TempDir()
-                use gate = new SemaphoreSlim(1, 1)
-                let cfg = config "http://localhost"
-                use dispatcher = new ProviderDispatcher(dir.Root, cfg)
-                let ctx = context dir cfg dispatcher gate
-                let physical = dir.Dir "user"
-                let alias = dir.Path "alias"
-                Directory.CreateSymbolicLink(alias, physical) |> ignore
-                let saved = Environment.GetEnvironmentVariable "HOME"
+            (scenario "destructive commands and engine files recognize both HOME spellings"
+             >> testSequenced)
+            <| fun dir _ ctx _ ->
+                task {
+                    let physical = dir.Dir "user"
+                    let alias = dir.Path "alias"
+                    Directory.CreateSymbolicLink(alias, physical) |> ignore
+                    let saved = Environment.GetEnvironmentVariable "HOME"
 
-                try
-                    Environment.SetEnvironmentVariable("HOME", alias + "///")
+                    try
+                        Environment.SetEnvironmentVariable("HOME", alias + "///")
 
-                    for target in [ alias; physical; "~"; physical + "/*.*" ] do
-                        let act = shell ctx.workspaceRoot ("rm -rf " + target)
-                        Expect.isError (checkStaticHardBlock ctx act) target
+                        for target in [ alias; physical; "~"; physical + "/*.*" ] do
+                            let act = shell ctx.workspaceRoot ("rm -rf " + target)
+                            Expect.isError (checkStaticHardBlock ctx act) target
 
-                    let canonical = dir.Dir "canonical-galatea"
-                    let linkedDefault = Path.Combine(physical, ".galatea")
-                    Directory.CreateSymbolicLink(linkedDefault, canonical) |> ignore
+                        let canonical = dir.Dir "canonical-galatea"
+                        let linkedDefault = Path.Combine(physical, ".galatea")
+                        Directory.CreateSymbolicLink(linkedDefault, canonical) |> ignore
 
-                    let active =
-                        { ctx with
-                            home = canonical
-                            sharedDir = Path.Combine(canonical, "shared/one")
-                            addDirs = [ canonical, false ]
-                        }
+                        let active =
+                            { ctx with
+                                home = canonical
+                                sharedDir = Path.Combine(canonical, "shared/one")
+                                addDirs = [ canonical, false ]
+                            }
 
-                    for name in [ "shared/one/note"; "worktrees/one/file"; "skills/one/SKILL.md" ] do
-                        let linkedPath = Path.Combine(alias, ".galatea", name)
-                        Expect.isOk (checkStaticHardBlock active (ToolAction.ReadText(linkedPath, None, None))) name
+                        for name in [ "shared/one/note"; "worktrees/one/file"; "skills/one/SKILL.md" ] do
+                            let linkedPath = Path.Combine(alias, ".galatea", name)
 
-                    let external = dir.Write "external-config" "token"
+                            Expect.isOk (checkStaticHardBlock active (ToolAction.ReadText(linkedPath, None, None))) name
 
-                    File.CreateSymbolicLink(Path.Combine(canonical, "config.json"), external)
-                    |> ignore
+                        let external = dir.Write "external-config" "token"
 
-                    let linkedConfig = Path.Combine(alias, ".galatea", "config.json")
+                        File.CreateSymbolicLink(Path.Combine(canonical, "config.json"), external)
+                        |> ignore
 
-                    Expect.isError
-                        (checkStaticHardBlock active (ToolAction.ReadText(linkedConfig, None, None)))
-                        "linked default symlink-out private config"
+                        let linkedConfig = Path.Combine(alias, ".galatea", "config.json")
 
-                    Expect.isTrue (isSensitiveForReviewerRead canonical linkedConfig) "reviewer symlink-out private"
-                finally
-                    Environment.SetEnvironmentVariable("HOME", saved)
-            }
+                        Expect.isError
+                            (checkStaticHardBlock active (ToolAction.ReadText(linkedConfig, None, None)))
+                            "linked default symlink-out private config"
+
+                        Expect.isTrue (isSensitiveForReviewerRead canonical linkedConfig) "reviewer symlink-out private"
+
+                        Expect.isFalse (allowSearchPath active false linkedConfig) "approved search protects home alias"
+
+                        let target = "~/.galatea/config.json"
+
+                        for act in
+                            [
+                                ToolAction.ReadText(target, None, None)
+                                ToolAction.Edit(EditRequest.Delete target)
+                            ] do
+                            let! result = decide active Autonomy.Full act ct
+                            Expect.isTrue result.verdict.IsDeny "Full protects the requested home alias"
+
+                        let! direct =
+                            decide active Autonomy.Auto (shell active.workspaceRoot ("git push && cat " + target)) ct
+
+                        Expect.isTrue direct.verdict.IsDeny "direct operands protect the home alias"
+                    finally
+                        Environment.SetEnvironmentVariable("HOME", saved)
+                }
 
             scenario "Git metadata writes are denied for edits and direct shell operands under either spelling"
             <| fun dir _ ctx _ ->
@@ -895,7 +1006,9 @@ let private integration =
                                 [
                                     ToolAction.Edit(EditRequest.Create(path, "data"))
                                     ToolAction.Edit(EditRequest.Delete path)
-                                    shell ctx.workspaceRoot $"curl https://example.test -o {path}"
+                                    shell path "pwd"
+                                    if mode <> Autonomy.Full then
+                                        shell ctx.workspaceRoot $"curl https://example.test -o {path}"
                                 ] do
                                 let! denied = decide ctx mode act ct
                                 Expect.isTrue denied.verdict.IsDeny path
@@ -910,13 +1023,113 @@ let private integration =
                             let! allowed = decide ctx mode act ct
                             Expect.isTrue allowed.verdict.IsAllow "ordinary metadata read"
 
-                    let! redirected =
-                        decide ctx Autonomy.Full (shell ctx.workspaceRoot "echo data > .git") ct
+                    for mode in [ Autonomy.Auto; Autonomy.Ask ] do
+                        let! redirected =
+                            decide ctx mode (shell ctx.workspaceRoot "git push && echo data > .git") ct
 
-                    Expect.isTrue redirected.verdict.IsDeny "cannot replace gitfile"
+                        Expect.isTrue redirected.verdict.IsDeny "cannot replace gitfile"
                 }
 
-            scenario "unquoted backtick substitutions cannot inherit a reader's permission to write"
+            scenario "direct commands and unconfined stdin deny Git metadata before approval"
+            <| fun dir _ ctx _ ->
+                task {
+                    let ctx =
+                        { ctx with
+                            gitDirtyFiles = fun _ -> failtest "unexpected review"
+                        }
+
+                    let exec = shell ctx.workspaceRoot
+
+                    Directory.CreateSymbolicLink(dir.Path "repo/metadata", dir.Dir "repo/.git")
+                    |> ignore
+
+                    for act in
+                        [
+                            exec "curl -o.git/HEAD https://example.test"
+                            exec "curl -sLo.git/HEAD https://example.test"
+                            exec "curl -Lo.git/HEAD https://example.test"
+                            exec "wget -qO.git/HEAD https://example.test"
+                            exec "git push && tar -xof.git/HEAD"
+                            exec "curl -ometadata/HEAD https://example.test"
+                            exec "curl -sLo../extra/file https://example.test"
+                            exec "curl -sLo$GALATEA_SHARED/peer/file https://example.test"
+                            exec "curl -sLo$GALATEA_HOME/config.json https://example.test"
+                            exec "curl --output=.git/HEAD https://example.test"
+                            exec "wget -O .git/HEAD https://example.test"
+                            exec "git push && cp /tmp/evil .git/HEAD"
+                            exec "git push && mv /tmp/evil .git/HEAD"
+                            exec "git push && unlink .git/HEAD"
+                            exec "git push && truncate -s 0 .git/index"
+                            exec "curl https://example.test | tee .git/HEAD"
+                            exec "git push && cat .git/hooks/post-merge"
+                            exec "git push > --git-dir=.git/HEAD"
+                            exec "git --git-dir .git push > .git/HEAD"
+                            exec "git push && echo --git-dir=.git/HEAD"
+                            send ctx.workspaceRoot "tee .git/HEAD\n" "sh" ""
+                            send ctx.workspaceRoot "cp /tmp/x .git/index\n" "sh" ""
+                            send ctx.workspaceRoot "it/index\n" "sh" "cp /tmp/x .g"
+                        ] do
+                        for mode in [ Autonomy.Auto; Autonomy.Ask ] do
+                            let! result = decide ctx mode act ct
+                            Expect.isTrue (result.plan.IsDirect && result.verdict.IsDeny) "metadata denied"
+                }
+
+            scenario "ambiguous or excessive operands never hide a direct write denial"
+            <| fun dir _ ctx _ ->
+                task {
+                    let ctx =
+                        { ctx with
+                            gitDirtyFiles = fun _ -> failtest "unexpected review"
+                        }
+
+                    Directory.CreateSymbolicLink(dir.Path "repo/link", ctx.workspaceRoot) |> ignore
+                    let exec = shell ctx.workspaceRoot
+                    let many = String.replicate 2049 "x "
+
+                    for act in
+                        [
+                            exec "git push && echo ~alice && rm -rf $GALATEA_SHARED/peer/file"
+                            exec "git push && echo link/.. && echo > $GALATEA_SHARED/peer/file"
+                            exec ("git push && echo " + many + "> $GALATEA_SHARED/peer/file")
+                            send ctx.workspaceRoot "echo ~alice && echo > $GALATEA_SHARED/peer/file" "sh" ""
+                            send ctx.workspaceRoot ("echo " + many) "sh" ""
+                        ] do
+                        let! result = decide ctx Autonomy.Auto act ct
+                        Expect.isTrue (result.plan.IsDirect && result.verdict.IsDeny) "no approvable fallback"
+
+                    let unknown = exec "git push && echo ~alice"
+                    let! unresolved = decide ctx Autonomy.Auto unknown ct
+                    expectAsk unresolved
+                    Expect.isTrue (writeBlocked ctx unresolved unknown) "unresolvable at execution time"
+
+                    Expect.equal
+                        (getString "source" (JsonElement.Parse(Array.last (log ctx))))
+                        "static"
+                        "not an exception"
+
+                    let pendingDir = dir.Dir "repo/pending"
+                    let swap = exec "echo https://example.test > pending/data"
+                    let! manualAsk = decide ctx Autonomy.Ask swap ct
+                    expectAsk manualAsk
+
+                    let unavailable =
+                        { ctx with
+                            sandbox = Task.FromResult(SandboxAvailability.Unavailable "test")
+                        }
+
+                    let! sandboxAsk = decide unavailable Autonomy.Auto (exec "echo hi > pending/data") ct
+                    expectAsk sandboxAsk
+
+                    Directory.Delete pendingDir
+                    Directory.CreateSymbolicLink(pendingDir, "/usr/bin") |> ignore
+                    Expect.isTrue (writeBlocked ctx manualAsk swap) "Ask TOCTOU swap to system path"
+
+                    Expect.isTrue
+                        (writeBlocked unavailable sandboxAsk (exec "echo hi > pending/data"))
+                        "sandbox TOCTOU swap"
+                }
+
+            scenario "Full trusts shell bodies while direct escalation still checks backtick operands"
             <| fun _ _ ctx _ ->
                 task {
                     let exec = shell ctx.workspaceRoot
@@ -924,16 +1137,23 @@ let private integration =
                     for cmd in
                         [
                             "cat `rm -rf .git`"
-                            "cat `rm -rf ../extra/file`"
-                            "cat `rm -rf $GALATEA_SHARED/peer/file`"
+                            "echo hi > ../extra/file"
+                            "cat $GALATEA_HOME/config.json"
+                            "curl host > $GALATEA_SHARED/peer/file"
                         ] do
-                        let! denied = decide ctx Autonomy.Full (exec cmd) ct
-                        Expect.isTrue denied.verdict.IsDeny cmd
+                        let act = exec cmd
+                        let! trusted = decide ctx Autonomy.Full act ct
+                        Expect.isTrue (trusted.plan.IsDirect && trusted.verdict.IsAllow) cmd
+                        Expect.isFalse (writeBlocked ctx trusted act) cmd
 
                     for mode in [ Autonomy.Auto; Autonomy.Ask ] do
                         let! denied = decide ctx mode (exec "curl https://example.test && `rm -rf .git`") ct
                         Expect.isTrue (denied.plan.IsDirect && denied.verdict.IsDeny) "no escalation around .git"
 
+                    let stdin = send ctx.workspaceRoot "echo > ../extra/file" "sh" ""
+                    let! input = decide ctx Autonomy.Full stdin ct
+                    Expect.isTrue input.verdict.IsAllow "Full trusts unconfined stdin"
+                    Expect.isFalse (writeBlocked ctx input stdin) "Full skips the stdin body on execution"
                     let! quoted = decide ctx Autonomy.Full (exec "cat '`rm -rf .git`'") ct
                     Expect.isTrue quoted.verdict.IsAllow "single quoted text stays opaque"
                 }
@@ -958,7 +1178,7 @@ let private integration =
                                 sandbox = Task.FromResult(SandboxAvailability.Unavailable "test")
                             }
 
-                        for mode in [ Autonomy.Full; Autonomy.Auto; Autonomy.Ask ] do
+                        for mode in [ Autonomy.Auto; Autonomy.Ask ] do
                             for cmd in [ "rm -rf locked"; "rm ../extra/escape" ] do
                                 let action = shell ctx.workspaceRoot cmd
                                 let! direct = decide unavailable mode action ct
@@ -969,10 +1189,10 @@ let private integration =
 
                                 Expect.isTrue (escalated.plan.IsDirect && escalated.verdict.IsDeny) cmd
 
-                                if mode <> Autonomy.Full then
-                                    let! local = decide scoped mode action ct
-                                    Expect.isTrue local.plan.IsConfined "local commands retain OS enforcement"
+                                let! local = decide scoped mode action ct
+                                Expect.isTrue local.plan.IsConfined "local commands retain OS enforcement"
 
+                        for mode in [ Autonomy.Auto; Autonomy.Ask; Autonomy.Full ] do
                             let! edit =
                                 decide scoped mode (ToolAction.Edit(EditRequest.Delete "../extra/escape")) ct
 
@@ -984,7 +1204,7 @@ let private integration =
                 task {
                     Directory.CreateSymbolicLink(dir.Path "repo/alias", dir.Path "extra") |> ignore
 
-                    for mode in [ Autonomy.Full; Autonomy.Auto; Autonomy.Ask ] do
+                    for mode in [ Autonomy.Auto; Autonomy.Ask ] do
                         for cmd in
                             [
                                 "curl https://example.test -o ../extra/file"
@@ -995,10 +1215,7 @@ let private integration =
                             Expect.isTrue denied.plan.IsDirect cmd
                             Expect.isTrue denied.verdict.IsDeny cmd
 
-                    let! removed =
-                        decide ctx Autonomy.Full (shell ctx.workspaceRoot "rm -rf ../extra/file") ct
 
-                    Expect.isTrue removed.verdict.IsDeny "direct rm"
                     let! read = decide ctx Autonomy.Full (shell ctx.workspaceRoot "cat ../extra/file") ct
                     Expect.isTrue read.verdict.IsAllow "read allowed"
                 }
@@ -1014,12 +1231,11 @@ let private integration =
 
                     let exec = shell ctx.workspaceRoot
 
-                    for cmd in [ "cat /usr/share/data"; "cat /private/usr/lib/data" ] do
-                        let! result = decide ctx Autonomy.Auto (exec cmd) ct
-                        Expect.isTrue (result.plan.IsConfined && result.verdict.IsAllow) cmd
-
                     for act in
                         [
+                            exec "cat /usr/bin"
+                            exec "cat /usr/share/data"
+                            exec "cat /private/usr/lib/data"
                             exec "env -i rm /usr/bin/tool"
                             exec "env - rm /usr/bin/tool"
                             exec "env --unset FOO rm /usr/bin/tool"
@@ -1037,6 +1253,15 @@ let private integration =
                             exec "/bin/rm /opt/file"
                             exec "echo test > /lib/file"
                             exec "echo test >| /lib/file"
+                            exec "cat .git/config"
+                            exec "cat .git/hooks/post-merge"
+                        ] do
+                        let! result = decide ctx Autonomy.Auto act ct
+                        Expect.isTrue (result.plan.IsConfined && result.verdict.IsAllow) "OS confinement"
+                        Expect.isFalse (writeBlocked ctx result act) "confined body stays opaque on execution"
+
+                    for act in
+                        [
                             exec "curl https://example.test >| /bin/file"
                             exec "curl https://example.test >& /bin/file"
                             exec "curl host -o /bin/file"
@@ -1045,14 +1270,40 @@ let private integration =
                             exec "cat /System/file"
                             exec "cat /proc/self/status"
                             exec "cat /dev/fd/1"
-                            exec "cat .git/config"
-                            exec "cat .git/hooks/post-merge"
+                            exec "git push && rm /usr/bin/tool"
+                            exec "git push && mv /tmp/x /usr/bin/tool"
+                            exec "git push && cp /tmp/x /usr/bin/tool"
+                            exec "git push && chmod 777 /usr/bin/tool"
+                            exec "curl -o/bin/file https://example.test"
+                            exec "curl -sLo/bin/file https://example.test"
+                            exec "wget -qO/bin/file https://example.test"
+                            exec "curl -sLo~/.ssh/authorized_keys https://example.test"
+                            exec "git push && env -iC/usr/bin pwd"
+                            exec "curl --output=/bin/file https://example.test"
+                            exec "wget -O /bin/file https://example.test"
+                            exec "curl https://example.test | tee /bin/file"
+                            exec "/usr/bin/git push && echo /usr/bin/git"
+                            exec "git push && echo PATH=/usr/bin"
+                            exec "git push && env -C /usr/bin pwd"
+                            exec ">/usr/bin/tool git push"
+                            send ctx.workspaceRoot "rm /usr/bin/tool\n" "sh" ""
+                            exec "git push && rm -rf /"
+                            exec "git push && rm -rf ~"
+                            exec "git push && cat ~/.ssh/id_rsa"
+                            send ctx.workspaceRoot "sh/id_rsa" "sh" "cat ~/.s"
+                            send ctx.workspaceRoot "ok" "cat /etc/hosts" ""
                             ToolAction.Edit(EditRequest.Delete "/usr/bin/file")
                             spawn "/usr/bin"
                         ] do
-                        let! result = decide ctx Autonomy.Auto act ct
-                        expectAsk result
-                        Expect.equal (getString "source" (JsonElement.Parse(Array.last (log ctx)))) "static" "no model"
+                        for mode in [ Autonomy.Auto; Autonomy.Ask ] do
+                            let! result = decide ctx mode act ct
+                            Expect.isTrue result.plan.IsDirect "escalated"
+                            expectAsk result
+
+                            Expect.equal
+                                (getString "source" (JsonElement.Parse(Array.last (log ctx))))
+                                "static"
+                                "no model"
                 }
 
             scenario "local and opaque shell commands never acquire direct execution or trigger review"
@@ -1093,6 +1344,23 @@ let private integration =
                             Expect.equal d.verdict.IsAllow (mode <> Autonomy.Ask) cmd
                             Expect.equal d.plan.IsConfined (mode <> Autonomy.Full) cmd
 
+                    let confined =
+                        {
+                            confined = true
+                            launchCommand = "sh"
+                            cwd = ctx.workspaceRoot
+                            recentStdin = "cat "
+                            recentOutput = ""
+                        }
+
+                    let input = ToolAction.ShellSend("p42", ".git/config", false, 0, Some confined)
+                    let! sent = decide ctx Autonomy.Auto input ct
+                    Expect.isTrue sent.verdict.IsAllow "confined stdin is opaque"
+                    Expect.isFalse (writeBlocked ctx sent input) "confined stdin stays opaque on execution"
+                    let! manual = decide ctx Autonomy.Ask input ct
+                    expectAsk manual
+                    Expect.equal (getString "source" (JsonElement.Parse(Array.last (log ctx)))) "ask" "no static scan"
+
                     for mode in [ Autonomy.Ask; Autonomy.Auto ] do
                         let exec = shell ctx.workspaceRoot "unknown"
 
@@ -1129,7 +1397,12 @@ let private integration =
                             exec "env - /usr/bin/git commit"
                             exec "env --unset FOO /usr/bin/git commit"
                             exec "env -i0u FOO /usr/bin/git commit"
+                            exec "2>/dev/null git commit"
+                            exec ">/dev/null git push"
+                            exec "echo -o; /usr/bin/git push"
                             exec "2>/dev/null </dev/null /usr/bin/git commit"
+                            exec "git --git-dir .git commit"
+                            send ctx.workspaceRoot "/usr/bin/git --git-dir=.git commit" "/bin/sh" ""
                             exec "/usr/bin/env -i /usr/bin/git --git-dir=.git commit"
                             exec "/usr/bin/env -u BAR curl https://example.test"
                             exec "env -u BAR curl host"

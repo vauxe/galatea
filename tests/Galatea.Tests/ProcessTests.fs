@@ -1125,6 +1125,50 @@ dotnet --version"""
                     Expect.stringContains (ok finish).output "shell-alive" "shell regained foreground"
                     Expect.equal (ok finish).status (ProcessStatus.Exited 7) "exit status"
                 }
+            testCaseTask "exit frees all rings and retains unread output exactly until the next wait"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    use table = new ProcessTable()
+
+                    let cmd =
+                        "read line; while [ ! -f go ]; do sleep 0.01; done; head -c 70000 /dev/zero; printf %s \"$line\""
+
+                    let! start =
+                        table.Exec(
+                            { request dir cmd with
+                                background = true
+                            },
+                            ct,
+                            ExecutionPlan.Direct
+                        )
+
+                    let id = (ok start).procId
+                    let! sent = table.Send(id, "tail\n", false, 0, ct)
+                    Expect.equal (ok sent).output "" "output gated until after send"
+                    Expect.equal (table.TryGetBufferUsage id) (Some(73728, 0)) "live capacity"
+                    dir.Write "go" "" |> ignore
+
+                    do!
+                        waitUntil
+                            (TimeSpan.FromSeconds 5.)
+                            (fun _ -> Task.FromResult(table.ListActive().IsEmpty))
+                            "exit"
+
+                    Expect.equal (table.TryGetBufferUsage id) (Some(0, 65536)) "only unread text remains"
+                    let! first = table.Wait(id, 0, None, ct)
+                    let reply = ok first
+                    Expect.equal reply.status (ProcessStatus.Exited 0) "exited"
+                    Expect.equal reply.output (String('\000', 65532) + "tail") "unread suffix"
+                    Expect.isTrue reply.truncated "lost prefix reported"
+                    Expect.equal (table.TryGetBufferUsage id) (Some(0, 0)) "snapshot consumed"
+                    let! second = table.Wait(id, 0, None, ct)
+                    Expect.equal ((ok second).output, (ok second).truncated) ("", false) "drained"
+                    let context = table.TryGetContext(id).Value
+                    Expect.equal context.recentStdin "tail\n" "stdin retained"
+                    Expect.equal context.recentOutput (String('\000', 4092) + "tail") "output retained"
+                    Expect.equal (FileInfo reply.logPath).Length 70004L "complete disk log"
+                }
             testCaseTask "stdin and output retain independent review tails"
             <| fun () ->
                 task {
@@ -1158,6 +1202,7 @@ dotnet --version"""
 
                     let r = ok run
                     Expect.equal r.status (ProcessStatus.Exited 0) "no pipe deadlock"
+                    Expect.equal (table.TryGetBufferUsage r.procId) (Some(0, 0)) "foreground drained on exit"
                     Expect.equal (FileInfo r.logPath).Length 65536L "hard log cap"
                     Expect.isTrue r.truncated "ring truncated"
                     Expect.stringEnds r.output "drained" "tail preserved"

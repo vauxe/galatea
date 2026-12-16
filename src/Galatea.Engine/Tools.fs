@@ -441,259 +441,182 @@ let private invoke b (call: ToolCall) action (ct: CancellationToken) =
         | :? ArgumentException as ex -> return error ex.Message
     }
 
-// Each field contributes both its schema and its typed decoder. Operations share a flat
-// provider schema, but only the fields of the selected form are admitted at runtime.
-type private Field =
-    {
-        key: string
-        schema: string
-        mandatory: bool
-    }
+// The provider sees the union of field names. Decode only an exact match for one variant.
+type private Field = string * bool * string // key, required, schema
 
-[<NoEquality; NoComparison>]
-type private Form<'a> =
-    {
-        fields: Field list
-        read: JsonElement -> 'a
-    }
+let private text = """{"type":"string"}"""
+let private boolean = """{"type":"boolean"}"""
+let private nonempty = """{"type":"string","minLength":1}"""
+let private naturalRange = 0, Int32.MaxValue
 
-let private form construct =
-    {
-        fields = []
-        read = fun _ -> construct
-    }
+let private intRange (low: int, high: int) =
+    $"""{{"type":"integer","minimum":{low},"maximum":{high}}}"""
 
-let private add key mandatory schema decode args =
-    {
-        fields =
-            {
-                key = key
-                schema = schema
-                mandatory = mandatory
-            }
-            :: args.fields
-        read = fun root -> args.read root (decode root)
-    }
+let private natural = intRange naturalRange
 
-let private arg key (schema, decode) args =
-    add key true schema (property key >> decode) args
+let private arrayOf (low: int, high: int) (schema: string) =
+    $"""{{"type":"array","minItems":{low},"maxItems":{high},"items":{schema}}}"""
 
-let private opt key (schema, decode) args =
-    add
-        key
-        false
-        schema
-        (fun (root: JsonElement) ->
-            match root.TryGetProperty(key: string) with
-            | false, _ -> None
-            | true, value -> Some(decode value))
-        args
-
-// Group long forms without nesting curried decoder types beyond NativeAOT's expansion limit.
-// Fields stay in reverse declaration order until the flat schema is emitted.
-let private group part args =
-    {
-        fields = List.append part.fields args.fields
-        read = fun root -> args.read root (part.read root)
-    }
-
-let private triple a b c = struct (a, b, c)
-
-let private text = """{"type":"string"}""", asString
-
-let private flagValue =
-    """{"type":"boolean"}""", fun (v: JsonElement) -> v.GetBoolean()
-
-let private nonempty =
-    """{"type":"string","minLength":1}""",
-    fun v ->
-        let s = asString v
-
-        if String.IsNullOrWhiteSpace s then
-            invalid "Expected non-empty text."
-
-        s
-
-let private integer (low: int) (high: int) =
-    json (fun w ->
-        str w "type" "integer"
-        number w "minimum" (int64 low)
-        number w "maximum" (int64 high)),
-    fun (v: JsonElement) ->
-        let n = v.GetInt32()
-
-        if n < low || n > high then
-            invalid $"Expected an integer between {low} and {high}."
-
-        n
-
-let private natural = integer 0 Int32.MaxValue
-
-let private choices entries =
+let private choices names =
     json (fun w ->
         str w "type" "string"
-        strings w "enum" (List.map fst entries)),
-    fun v ->
-        let key = asString v
+        strings w "enum" names)
 
-        List.tryPick (fun (name, value) -> if name = key then Some value else None) entries
-        |> Option.defaultWith (fun () -> invalid $"Invalid choice '{key}'.")
-
-let private arrayOf (low: int) (high: int) (schema, decode) =
-    json (fun w ->
-        str w "type" "array"
-        number w "minItems" (int64 low)
-        number w "maxItems" (int64 high)
-        ProviderCommon.raw w "items" schema),
-    fun (v: JsonElement) ->
-        if v.GetArrayLength() < low || v.GetArrayLength() > high then
-            invalid $"Expected between {low} and {high} items."
-
-        items decode v
-
-let private objectSchema fields =
-    json (fun w ->
-        str w "type" "object"
-
-        JsonPrimitives.fields w "properties" (fun w ->
-            for field in fields do
-                ProviderCommon.raw w field.key field.schema)
-
-        strings
-            w
-            "required"
-            [
-                for field in fields do
-                    if field.mandatory then
-                        field.key
-            ]
-
-        flag w "additionalProperties" false)
-
-let private fits args (root: JsonElement) =
+let private checkFields (allowed: Field list) (root: JsonElement) =
+    // Optional nulls are invalid too. The shared JSON parser already rejects duplicate keys.
     let mutable valid = true
 
     for p in root.EnumerateObject() do
-        if not (List.exists (fun field -> field.key = p.Name) args.fields) then
-            valid <- false
+        let known = List.exists (fun (key: string, _, _) -> p.NameEquals key) allowed
+        valid <- valid && known && p.Value.ValueKind <> JsonValueKind.Null
 
     valid
-    && List.forall (fun field -> not field.mandatory || (tryGetProperty field.key root).IsSome) args.fields
+    && List.forall (fun (key, needed, _) -> not needed || (tryGetProperty key root).IsSome) allowed
 
-let private single args =
-    objectSchema (List.rev args.fields),
+let private objectSchema (spec: Field list) =
+    json (fun w ->
+        str w "type" "object"
+
+        fields w "properties" (fun w ->
+            for key, _, schema in spec do
+                ProviderCommon.raw w key schema)
+
+        let required =
+            List.choose (fun (key, needed, _) -> if needed then Some key else None) spec
+
+        strings w "required" required
+        flag w "additionalProperties" false)
+
+let private contract spec decode =
+    objectSchema spec,
     fun root ->
-        if not (fits args root) then
+        if not (checkFields spec root) then
             invalid "Missing required or unexpected tool argument."
 
-        args.read root
+        decode root
 
-let private operations (forms: (string * Form<'a>) list) =
-    let ops = List.map fst forms |> List.distinct
-    let op = choices [ for name in ops -> name, name ]
+let private byOp (variants: (string * Field list * (JsonElement -> ToolAction)) list) =
+    let names = variants |> List.map (fun (op, _, _) -> op) |> List.distinct
+    let op = "op", true, choices names
+    let specs = variants |> List.map (fun (_, spec, _) -> spec)
 
-    let variants =
-        forms
-        |> List.map (fun (name, args) ->
-            name,
-            { args with
-                fields =
-                    {
-                        key = "op"
-                        mandatory = true
-                        schema = fst op
-                    }
-                    :: List.rev args.fields
-            })
+    let required key =
+        specs |> List.forall (List.exists (fun (k, needed, _) -> k = key && needed))
 
     let properties =
-        variants
-        |> List.collect (fun (_, args) -> args.fields)
-        |> List.distinctBy _.key
-        |> List.map (fun field ->
-            let mandatory =
-                variants
-                |> List.forall (fun (_, args) ->
-                    args.fields |> List.exists (fun f -> f.key = field.key && f.mandatory))
+        List.concat specs
+        |> List.distinctBy (fun (key, _, _) -> key)
+        |> List.map (fun (key, _, schema) -> key, required key, schema)
 
-            { field with mandatory = mandatory })
-
-    objectSchema properties,
+    objectSchema (op :: properties),
     fun root ->
         let name = getString "op" root
 
-        match
-            variants
-            |> List.tryFind (fun (operation, args) -> name = operation && fits args root)
-        with
-        | Some(_, args) -> args.read root
+        let matches (key, spec, _) =
+            key = name && checkFields (op :: spec) root
+
+        match List.tryFind matches variants with
+        | Some(_, _, decode) -> decode root
         | None -> invalid $"Unknown operation or invalid fields for '{name}'."
 
+let private nonblank v =
+    match asString v with
+    | s when String.IsNullOrWhiteSpace s -> invalid "Expected non-empty text."
+    | s -> s
+
+let private bounded (low, high) key root =
+    match tryGetProperty key root |> Option.map _.GetInt32() with
+    | Some n when n < low || n > high -> invalid $"Expected an integer between {low} and {high}."
+    | n -> n
+
+let private getNatural = bounded naturalRange
+
+let private arrayItems (low, high) decode (v: JsonElement) =
+    let count = v.GetArrayLength()
+
+    if count < low || count > high then
+        invalid $"Expected between {low} and {high} items."
+
+    items decode v
+
+let private choice entries key root =
+    tryGetString key root
+    |> Option.map (fun value ->
+        List.tryPick (fun (name, item) -> if name = value then Some item else None) entries
+        |> Option.defaultWith (fun () -> invalid $"Invalid choice '{value}'."))
+
+let private targetPath b r = pathFrom b (getString "path" r)
+
 let private read b =
-    let path = pathFrom b
-    let scope p = path (defaultArg p ".")
+    let scope r =
+        pathFrom b (defaultArg (tryGetString "path" r) ".")
 
-    let lines args =
-        args |> opt "start_line" natural |> opt "end_line" natural
+    let lines = [ "start_line", false, natural; "end_line", false, natural ]
 
-    operations
+    let first, last = getNatural "start_line", getNatural "end_line"
+
+    byOp
         [
-            "list", form (scope >> ToolAction.ReadList) |> opt "path" text
-            "text",
-            form (fun p first last -> ToolAction.ReadText(path p, first, last))
-            |> arg "path" text
-            |> lines
+            "list", [ "path", false, text ], scope >> ToolAction.ReadList
+            "text", ("path", true, text) :: lines, fun r -> ToolAction.ReadText(targetPath b r, first r, last r)
             "search",
-            form (fun p pattern -> ToolAction.ReadSearch(scope p, pattern))
-            |> opt "path" text
-            |> arg "pattern" text
+            [ "path", false, text; "pattern", true, text ],
+            fun r -> ToolAction.ReadSearch(scope r, getString "pattern" r)
             "output",
-            form (fun id first last -> ToolAction.ReadOutput(Storage.safeName id, first, last))
-            |> arg "id" text
-            |> lines
-            "image", form (path >> ToolAction.ReadImage) |> arg "path" text
+            ("id", true, text) :: lines,
+            fun r -> ToolAction.ReadOutput(Storage.safeName (getString "id" r), first r, last r)
+            "image", [ "path", true, text ], targetPath b >> ToolAction.ReadImage
         ]
 
 let private edit b =
-    let change f =
-        form (fun path -> f (pathFrom b path)) |> arg "path" text
+    let target = "path", true, text
+    let pair = [ "old", true, text; "new", true, text ]
 
-    let span oldText newText =
-        { oldText = oldText; newText = newText }
+    let span r =
+        {
+            oldText = getString "old" r
+            newText = getString "new" r
+        }
 
-    let pair args =
-        args |> arg "old" text |> arg "new" text
+    let item, decode = contract pair span
+    let count = 1, Int32.MaxValue
 
-    let replace path edits =
-        ToolAction.Edit(EditRequest.Replace(path, edits))
+    let replace r edits =
+        ToolAction.Edit(EditRequest.Replace(targetPath b r, edits))
 
-    operations
+    byOp
         [
             "create",
-            change (fun path content -> ToolAction.Edit(EditRequest.Create(path, content)))
-            |> arg "content" text
+            [ target; "content", true, text ],
+            fun r -> ToolAction.Edit(EditRequest.Create(targetPath b r, getString "content" r))
+            "replace", target :: pair, fun r -> replace r [ span r ]
             "replace",
-            change (fun path oldText newText -> replace path [ span oldText newText ])
-            |> pair
-            "replace",
-            change replace
-            |> arg "edits" (arrayOf 1 Int32.MaxValue (form span |> pair |> single))
-            "delete", change (EditRequest.Delete >> ToolAction.Edit)
+            [ target; "edits", true, arrayOf count item ],
+            fun r -> replace r (arrayItems count decode (property "edits" r))
+            "delete", [ target ], targetPath b >> EditRequest.Delete >> ToolAction.Edit
         ]
 
-let private shell b =
-    let wait ms = defaultArg ms 1000
-    let yes value = defaultArg value false
+let private enabled key r = tryGetBool key r = Some true
 
-    let exec struct (cmd, cwd, ms) struct (pty, background, stall) =
+let private shell b =
+    let wait = "wait_ms", false, natural
+    let stall = "stall_timeout_ms", false, natural
+    let procId = "proc_id", true, text
+
+    let waitMs r =
+        defaultArg (getNatural "wait_ms" r) 1000
+
+    let timeout = getNatural "stall_timeout_ms"
+
+    let exec r =
         ToolAction.ShellExec
             {
-                cmd = cmd
-                cwd = pathFrom b (defaultArg cwd ".")
-                waitMs = wait ms
-                pty = yes pty
-                background = yes background
-                stallTimeoutMs = stall
+                cmd = getString "cmd" r
+                cwd = pathFrom b (defaultArg (tryGetString "cwd" r) ".")
+                waitMs = waitMs r
+                pty = enabled "pty" r
+                background = enabled "background" r
+                stallTimeoutMs = timeout r
                 env =
                     b.shellEnv
                     |> Map.add "GALATEA_SHARED" b.review.sharedDir
@@ -701,132 +624,130 @@ let private shell b =
                 logDir = b.review.filesDir
             }
 
-    let send id input eof ms =
-        ToolAction.ShellSend(id, defaultArg input "", yes eof, wait ms, b.processes.TryGetContext id)
+    let send r =
+        let id = getString "proc_id" r
+        let input = defaultArg (tryGetString "input" r) ""
+        ToolAction.ShellSend(id, input, enabled "eof" r, waitMs r, b.processes.TryGetContext id)
 
-    operations
+    byOp
         [
             "exec",
-            form exec
-            |> group (form triple |> arg "cmd" text |> opt "cwd" text |> opt "wait_ms" natural)
-            |> group (
-                form triple
-                |> opt "pty" flagValue
-                |> opt "background" flagValue
-                |> opt "stall_timeout_ms" natural
-            )
-            "send",
-            form send
-            |> arg "proc_id" text
-            |> opt "input" text
-            |> opt "eof" flagValue
-            |> opt "wait_ms" natural
-            "wait",
-            form (fun id ms stall -> ToolAction.ShellWait(id, wait ms, stall))
-            |> arg "proc_id" text
-            |> opt "wait_ms" natural
-            |> opt "stall_timeout_ms" natural
-            "kill", form ToolAction.ShellKill |> arg "proc_id" text
+            [
+                "cmd", true, text
+                "cwd", false, text
+                wait
+                "pty", false, boolean
+                "background", false, boolean
+                stall
+            ],
+            exec
+            "send", [ procId; "input", false, text; "eof", false, boolean; wait ], send
+            "wait", [ procId; wait; stall ], fun r -> ToolAction.ShellWait(getString "proc_id" r, waitMs r, timeout r)
+            "kill", [ procId ], getString "proc_id" >> ToolAction.ShellKill
         ]
 
 let private agent b =
-    let field key limit (value: string) =
-        let value = value.Trim()
+    let context = [ "fresh", SpawnContext.Fresh; "fork", SpawnContext.Fork ]
+    let mode = [ "any", WaitMode.Any; "all", WaitMode.All ]
 
-        if value = "" || value.Contains '\000' || Encoding.UTF8.GetByteCount value > limit then
-            invalid $"Invalid {key} (expected nonempty text up to {limit} bytes)."
+    let autonomy =
+        [
+            for level in [ Autonomy.Ask; Autonomy.Auto; Autonomy.Full ] -> Config.autonomyName level, level
+        ]
 
-        value
+    let name = "name", true, text
 
-    let notify target path summary =
-        let target =
-            match field "target" 128 target with
-            | "@all" -> NotificationTarget.All
-            | id -> NotificationTarget.Session id
-
-        ToolAction.AgentNotify(target, field "path" 4096 path, field "summary" 2048 summary)
-
-    let spawn struct (name, task, template) struct (context, worktree, cwd) struct (model, readOnly, autonomy) =
+    let spawn r =
         let req =
             {
-                name = name
-                task = task
-                template = template
-                worktree = defaultArg worktree false
-                context = defaultArg context SpawnContext.Fresh
-                cwd = Option.map (pathFrom b) cwd
-                model = model
-                readOnly = defaultArg readOnly false
-                autonomy = autonomy
+                name = getString "name" r
+                task = getString "task" r
+                template = tryGetString "template" r
+                worktree = enabled "worktree" r
+                context = defaultArg (choice context "context" r) SpawnContext.Fresh
+                cwd = tryGetString "cwd" r |> Option.map (pathFrom b)
+                model = tryGetString "model" r
+                readOnly = enabled "readonly" r
+                autonomy = choice autonomy "autonomy" r
             }
 
         let effective = b.agents.PrepareSpawn req |> Result.defaultWith invalid
         ToolAction.AgentSpawn(defaultArg req.cwd b.meta.cwd, effective)
 
-    let wait names mode timeout =
-        ToolAction.AgentWait(names, defaultArg mode WaitMode.Any, timeout)
+    let wait r =
+        let names = tryGetProperty "names" r |> Option.map (items asString)
+        let policy = defaultArg (choice mode "mode" r) WaitMode.Any
+        ToolAction.AgentWait(names, policy, getNatural "timeout_ms" r)
 
-    let context = choices [ "fresh", SpawnContext.Fresh; "fork", SpawnContext.Fork ]
-    let mode = choices [ "any", WaitMode.Any; "all", WaitMode.All ]
+    let notify r =
+        let field key limit =
+            let value = (getString key r).Trim()
 
-    let autonomy =
-        choices
-            [
-                for level in [ Autonomy.Ask; Autonomy.Auto; Autonomy.Full ] -> Config.autonomyName level, level
-            ]
+            if value = "" || value.Contains '\000' || Encoding.UTF8.GetByteCount value > limit then
+                invalid $"Invalid {key} (expected nonempty text up to {limit} bytes)."
 
-    operations
+            value
+
+        let target =
+            match field "target" 128 with
+            | "@all" -> NotificationTarget.All
+            | id -> NotificationTarget.Session id
+
+        ToolAction.AgentNotify(target, field "path" 4096, field "summary" 2048)
+
+    byOp
         [
             if b.depth < Agents.maxDepth then
                 "spawn",
-                form spawn
-                |> group (form triple |> arg "name" text |> arg "task" text |> opt "template" text)
-                |> group (
-                    form triple
-                    |> opt "context" context
-                    |> opt "worktree" flagValue
-                    |> opt "cwd" text
-                )
-                |> group (
-                    form triple
-                    |> opt "model" text
-                    |> opt "readonly" flagValue
-                    |> opt "autonomy" autonomy
-                )
+                [
+                    name
+                    "task", true, text
+                    "template", false, text
+                    "context", false, choices (List.map fst context)
+                    "worktree", false, boolean
+                    "cwd", false, text
+                    "model", false, text
+                    "readonly", false, boolean
+                    "autonomy", false, choices (List.map fst autonomy)
+                ],
+                spawn
 
                 "send",
-                form (fun name message -> ToolAction.AgentSend(name, message))
-                |> arg "name" text
-                |> arg "message" text
+                [ name; "message", true, text ],
+                fun r -> ToolAction.AgentSend(getString "name" r, getString "message" r)
 
                 "wait",
-                form wait
-                |> opt "names" (arrayOf 0 Int32.MaxValue text)
-                |> opt "mode" mode
-                |> opt "timeout_ms" natural
+                [
+                    "names", false, arrayOf naturalRange text
+                    "mode", false, choices (List.map fst mode)
+                    "timeout_ms", false, natural
+                ],
+                wait
 
-                "kill", form ToolAction.AgentKill |> arg "name" text
-            "peers", form ToolAction.AgentPeers
-            "notify", form notify |> arg "target" text |> arg "path" text |> arg "summary" text
+                "kill", [ name ], getString "name" >> ToolAction.AgentKill
+            "peers", [], fun _ -> ToolAction.AgentPeers
+            "notify", [ "target", true, text; "path", true, text; "summary", true, text ], notify
         ]
 
 let private memory b =
-    let scope =
-        choices
-            [
-                "user", fun () -> MemoryScope.User
-                "project", fun () -> MemoryScope.Project(Memory.projectIdForWorkspace b.meta.cwd)
-            ]
-
-    operations
+    let scopes =
         [
-            "read", form (fun get -> ToolAction.MemoryRead(get ())) |> arg "scope" scope
+            "user", fun () -> MemoryScope.User
+            "project", fun () -> MemoryScope.Project(Memory.projectIdForWorkspace b.meta.cwd)
+        ]
+
+    let scope = "scope", true, choices (List.map fst scopes)
+
+    let readScope r =
+        (choice scopes "scope" r |> required "scope") ()
+
+    byOp
+        [
+            "read", [ scope ], readScope >> ToolAction.MemoryRead
             if not b.meta.readOnly then
                 "update",
-                form (fun get hash content -> ToolAction.MemoryUpdate(get (), hash, content))
-                |> arg "scope" scope
-                |> opt "sha256" text
-                |> arg "content" text
+                [ scope; "sha256", false, text; "content", true, text ],
+                fun r -> ToolAction.MemoryUpdate(readScope r, tryGetString "sha256" r, getString "content" r)
         ]
 
 let private invokeMcp b readOnlyOnly (call: ToolCall) (qualifiedName, arguments: JsonElement) ct =
@@ -844,6 +765,10 @@ let private invokeMcp b readOnlyOnly (call: ToolCall) (qualifiedName, arguments:
 
 let build (b: Bindings) : Tool list =
     let canWrite = not b.meta.readOnly
+
+    let hasMcp =
+        b.review.config.mcpServers
+        |> List.exists (fun server -> canWrite || server.readOnly)
 
     let tool name description concurrency (schema, decode) run =
         let def =
@@ -868,6 +793,19 @@ let build (b: Bindings) : Tool list =
 
     let builtin name description concurrency contract =
         tool name description concurrency contract (invoke b)
+
+    let optionCount = 0, 6
+
+    let question r =
+        let prompt = nonblank (property "prompt" r)
+
+        let options =
+            tryGetProperty "options" r |> Option.map (arrayItems optionCount nonblank)
+
+        ToolAction.AskUser(prompt, defaultArg options [])
+
+    let fetch r =
+        ToolAction.WebFetch(Web.sanitizeUri (getString "url" r) |> Result.defaultWith invalid)
 
     let note (value: string) =
         if Encoding.UTF8.GetByteCount value > 4096 then
@@ -903,7 +841,7 @@ let build (b: Bindings) : Tool list =
             "note"
             "Save a working note of up to 4 KiB for continuation."
             Serial
-            (form note |> arg "content" text |> single)
+            (contract [ "content", true, text ] (getString "content" >> note))
         builtin
             Agents.memoryTool
             (if canWrite then
@@ -916,48 +854,32 @@ let build (b: Bindings) : Tool list =
             Agents.askUserTool
             "Ask a question with up to six suggested answers. The user may also enter free text."
             Serial
-            (form (fun prompt options -> ToolAction.AskUser(prompt, defaultArg options []))
-             |> arg "prompt" nonempty
-             |> opt "options" (arrayOf 0 6 nonempty)
-             |> single)
-        builtin
-            "web_fetch"
-            "Fetch a public HTTP or HTTPS URL."
-            Parallel
-            (form (Web.sanitizeUri >> Result.defaultWith invalid >> ToolAction.WebFetch)
-             |> arg "url" text
-             |> single)
+            (contract [ "prompt", true, nonempty; "options", false, arrayOf optionCount nonempty ] question)
+        builtin "web_fetch" "Fetch a public HTTP or HTTPS URL." Parallel (contract [ "url", true, text ] fetch)
 
-        if
-            b.review.config.mcpServers
-            |> List.exists (fun server -> canWrite || server.readOnly)
-        then
-            let search query server limit =
-                ToolAction.ToolSearch(defaultArg query "", server, defaultArg limit 32)
+        if hasMcp then
+            let limits = 1, 64
+            let maxResults = "max_results", false, intRange limits
+
+            let search r =
+                let query = defaultArg (tryGetString "query" r) ""
+                let server = tryGetProperty "server" r |> Option.map nonblank
+                ToolAction.ToolSearch(query, server, defaultArg (bounded limits "max_results" r) 32)
 
             builtin
                 "tool_search"
                 "Find MCP tools by name or description. Optionally filter by server. Returns qualified names, read-only flags, input schemas and server errors."
                 Parallel
-                (form search
-                 |> opt "query" text
-                 |> opt "server" nonempty
-                 |> opt "max_results" (integer 1 64)
-                 |> single)
-
-            let arguments =
-                """{"type":"object"}""",
-                fun (v: JsonElement) ->
-                    if v.ValueKind <> JsonValueKind.Object then
-                        invalid "Expected arguments to be an object."
-
-                    v.Clone()
+                (contract [ "query", false, text; "server", false, nonempty; maxResults ] search)
 
             let proxy =
-                form (fun name args -> name, args)
-                |> arg "name" text
-                |> arg "arguments" arguments
-                |> single
+                contract [ "name", true, text; "arguments", true, """{"type":"object"}""" ] (fun r ->
+                    let args = property "arguments" r
+
+                    if args.ValueKind <> JsonValueKind.Object then
+                        invalid "Expected arguments to be an object."
+
+                    getString "name" r, args.Clone())
 
             tool
                 "mcp_read"

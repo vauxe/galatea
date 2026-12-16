@@ -21,7 +21,9 @@ type InspectedFile =
 type ReviewDecision =
     {
         plan: ExecutionPlan
+        autonomy: Autonomy
         verdict: ReviewVerdict
+        staticAsk: bool
         inspected: InspectedFile list
         latencyMs: int64
     }
@@ -223,129 +225,48 @@ module SafetyReview =
 
         Encoding.UTF8.GetString(bytes, start, bytes.Length - start)
 
-    [<RequireQualifiedAccess>]
-    type private Role =
-        | Program of string
-        | SearchPath
-        | Argument
-
-    // Count the option and any separate argument. In a short cluster, -u and -C
-    // consume the rest of the token or the next word.
-    let private envOptionLength (token: string) =
-        match token with
-        | "--unset"
-        | "--chdir" -> 2
-        | "--ignore-environment"
-        | "--null" -> 1
-        | _ when
-            token.StartsWith("--unset=", StringComparison.Ordinal)
-            || token.StartsWith("--chdir=", StringComparison.Ordinal)
-            ->
-            1
-        | _ when token.StartsWith("-", StringComparison.Ordinal) ->
-            let mutable j = 1
-
-            while j < token.Length && (token[j] = 'i' || token[j] = '0') do
-                j <- j + 1
-
-            if j = token.Length then
-                1
-            elif token[j] = 'u' || token[j] = 'C' then
-                if j + 1 = token.Length then 2 else 1
-            else
-                0
-        | _ -> 0
-
-    // Share command positions between literal escalation and system path protection.
-    let private roles (tokens: ResizeArray<string>) =
-        let redirect word = word = "<" || word = ">"
-        let result = Array.create tokens.Count Role.Argument
-        let mutable start = true
-        let mutable options = false
-        let mutable i = 0
-
-        while i < tokens.Count do
-            let token = tokens[i]
-
-            if token = ";" then
-                start <- true
-                options <- false
-            elif start then
-                let optionLength = if options then envOptionLength token else 0
-
-                if redirect token then
-                    while i + 1 < tokens.Count && redirect tokens[i + 1] do
-                        i <- i + 1
-
-                    i <- i + 1
-                elif
-                    i + 1 < tokens.Count
-                    && redirect tokens[i + 1]
-                    && String.forall Char.IsAsciiDigit token
-                then
-                    ()
-                elif options && token = "--" then
-                    options <- false
-                elif optionLength > 0 then
-                    i <- i + optionLength - 1
-                elif token.Contains '=' then
-                    if token.StartsWith("PATH=", StringComparison.Ordinal) then
-                        result[i] <- Role.SearchPath
-
-                    options <- false
-                else
-                    let exe = Path.GetFileName token
-                    result[i] <- Role.Program exe
-                    start <- exe = "env"
-                    options <- start
-
-            i <- i + 1
-
-        result
-
-    // Literal routing only. Quoted scripts stay opaque. Unknown syntax gets no extra privileges.
-    let private words (text: string) =
-        let tokens = ResizeArray<string>()
+    // Literal routing only. Keep quoted scripts opaque and preserve output redirect targets.
+    let private splitWords (text: string) =
+        let mutable words = []
         let word = StringBuilder()
         let mutable quote = '\000'
-        let mutable escaped = false
-        let mutable afterRedirect = false
 
         let flush () =
             if word.Length > 0 then
-                tokens.Add(word.ToString())
+                words <- word.ToString() :: words
                 word.Clear() |> ignore
 
-        for c in text do
-            let suffix = afterRedirect && (c = '|' || c = '&')
-            afterRedirect <- false
+        let mutable i = 0
 
-            if suffix then
-                () // >|, >& and <& keep the preceding redirect and its operand together.
-            elif escaped then
-                if c <> '\n' then
-                    word.Append c |> ignore
+        while i < text.Length do
+            let c = text[i]
+            i <- i + 1
 
-                escaped <- false
-            elif c = '\\' && quote <> '\'' then
-                escaped <- true
-            elif quote <> '\000' && c = quote then
-                quote <- '\000'
-            elif quote <> '\000' then
-                word.Append c |> ignore
-            elif c = '\'' || c = '"' then
-                quote <- c
-            elif ";&|()\n<>`".Contains c then
+            match c with
+            | '\\' when quote <> '\'' && i < text.Length ->
+                if text[i] <> '\n' then
+                    word.Append text[i] |> ignore
+
+                i <- i + 1
+            | _ when quote <> '\000' && quote = c -> quote <- '\000'
+            | _ when quote <> '\000' -> word.Append c |> ignore
+            | '\''
+            | '"' -> quote <- c
+            | '<'
+            | '>' ->
                 flush ()
-                afterRedirect <- c = '>' || c = '<'
-                tokens.Add(if afterRedirect then string c else ";")
-            elif Char.IsWhiteSpace c then
+                words <- string c :: words
+
+                if c = '>' && i < text.Length && ">|&".Contains text[i] then
+                    i <- i + 1
+            | _ when ";&|()\n`".Contains c ->
                 flush ()
-            else
-                word.Append c |> ignore
+                words <- ";" :: words
+            | _ when Char.IsWhiteSpace c -> flush ()
+            | _ -> word.Append c |> ignore
 
         flush ()
-        tokens, roles tokens
+        List.rev words
 
     [<Struct; NoEquality; NoComparison; RequireQualifiedAccess>]
     type private FastPolicy =
@@ -353,7 +274,7 @@ module SafetyReview =
         | Read
         | Edit
         | Spawn
-        | Shell of request: ExecRequest
+        | Shell of request: ExecRequest * tokens: Lazy<string list>
         | Send
         | Allowlist of uri: Uri
 
@@ -365,7 +286,6 @@ module SafetyReview =
             isMutating: bool
             cwd: string
             command: string option
-            shellWords: (ResizeArray<string> * Role array) list
             context: ProcessContext option
             fast: FastPolicy
             writeDetails: Utf8JsonWriter -> unit
@@ -380,7 +300,6 @@ module SafetyReview =
                 isMutating = false
                 cwd = ctx.workspaceRoot
                 command = None
-                shellWords = []
                 context = None
                 fast = fast
                 writeDetails = writeDetails
@@ -424,10 +343,9 @@ module SafetyReview =
                 flag w "pty" req.pty
                 flag w "background" req.background
 
-            { info "shell.exec" [ req.cwd ] (FastPolicy.Shell req) write with
+            { info "shell.exec" [ req.cwd ] (FastPolicy.Shell(req, lazy (splitWords req.cmd))) write with
                 cwd = req.cwd
                 command = Some req.cmd
-                shellWords = [ words req.cmd ]
                 isMutating = true
             }
         | ToolAction.ShellSend(id, input, eof, _, context) ->
@@ -438,13 +356,6 @@ module SafetyReview =
             { info "shell.send" [] FastPolicy.Send write with
                 cwd = context |> Option.map _.cwd |> Option.defaultValue ctx.workspaceRoot
                 command = Some input
-                shellWords =
-                    [
-                        words input
-                        for p in Option.toList context do
-                            words p.launchCommand
-                            words (tail p.recentStdin + input)
-                    ]
                 context = context
                 isMutating = true
             }
@@ -484,39 +395,38 @@ module SafetyReview =
             { mcp with isMutating = not readOnly }
 
     // Check both spellings. A protected name cannot opt out by linking out, nor can an alias link in.
-    let private runtimeRoots =
-        Sandbox.binaryRoots |> List.collect (fun path -> [ path; "/private" + path ])
+    let private systemPath path =
+        Sandbox.binaryRoots
+        |> List.exists (fun root -> under root path || under ("/private" + root) path)
+
+    let private enginePath homes exempt path =
+        let privateDir root =
+            under root path
+            && not (
+                under (Path.Combine(root, "shared")) path
+                || under (Path.Combine(root, "worktrees")) path
+            )
+
+        List.exists privateDir homes && not (exempt path)
 
     let private sensitive home exempt =
         let homes, defaultHomes = homeRoots home
+        let engine = enginePath homes exempt
+
+        let system = [ "/etc"; "/private/etc"; "/System"; "/proc"; "/dev/fd" ]
 
         let roots =
-            [
-                yield! Sandbox.hostSecrets ()
-                yield! [ "/etc"; "/private/etc"; "/System"; "/proc"; "/dev/fd" ]
-            ]
+            List.append system (Sandbox.hostSecrets ())
             |> List.collect aliases
             |> List.append defaultHomes
 
-        let runtime = runtimeRoots |> List.collect aliases
-
-        let protectedPath reference (path: string) =
+        fun path ->
             let full = path + "/"
 
             full.Contains("/.git/hooks/", HostPaths.comparison)
             || full.Contains("/.git/config/", HostPaths.comparison)
             || List.exists (fun root -> under root path) roots
-            || (not reference && List.exists (fun root -> under root path) runtime)
-            || homes
-               |> List.exists (fun root ->
-                   under root path
-                   && not (
-                       under (Path.Combine(root, "shared")) path
-                       || under (Path.Combine(root, "worktrees")) path
-                       || exempt path
-                   ))
-
-        protectedPath
+            || engine path
 
     let private secret (path: string) =
         let name = (Path.GetFileName path).ToLowerInvariant()
@@ -530,8 +440,10 @@ module SafetyReview =
         || name.Contains "secret"
 
     let private sensitiveRead home path canonical =
-        let blocked = sensitive home (fun _ -> false) false
-        secret path || secret canonical || blocked path || blocked canonical
+        let blocked = sensitive home (fun _ -> false)
+
+        let check p = secret p || systemPath p || blocked p
+        check path || check canonical
 
     let isSensitiveForReviewerRead home (candidatePath: string) =
         not (Path.IsPathFullyQualified candidatePath)
@@ -549,7 +461,7 @@ module SafetyReview =
 
         let restricted =
             if automatic then
-                let protectedPath = sensitive ctx.home (readScope ctx files) false
+                let protectedPath = sensitive ctx.home (readScope ctx files)
 
                 let roots =
                     configuredRoots ctx
@@ -565,9 +477,9 @@ module SafetyReview =
                     // Outside configured roots the walker checks each name as it descends.
                     | None -> not (List.exists (under path) roots) && secret path
 
-                fun path -> protectedPath path || confidential path
+                fun path -> protectedPath path || systemPath path || confidential path
             else
-                fun _ -> false
+                enginePath (fst (homeRoots ctx.home)) (readScope ctx files)
 
         let blocked path = isAudit files path || restricted path
 
@@ -591,234 +503,249 @@ module SafetyReview =
         [ "https://"; "http://"; "ssh://" ]
         |> List.exists (fun prefix -> token.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
 
-    let private explicitCommand (cmd: string) (tokens: ResizeArray<string>) (positions: Role array) =
-        let rec verb i =
-            if i >= tokens.Count then
-                ""
-            elif List.contains tokens[i] [ "-C"; "-c"; "--git-dir"; "--work-tree"; "--namespace"; "--config-env" ] then
-                verb (i + 2)
-            elif
-                tokens[i].StartsWith("-", StringComparison.Ordinal)
-                || tokens[i] = "pip"
-                || tokens[i] = "mod"
-            then
-                verb (i + 1)
-            else
-                tokens[i]
+    let private flagToken (arg: string) =
+        arg.StartsWith("-", StringComparison.Ordinal)
 
-        let mutable escalate = false
-
-        for i in 0 .. tokens.Count - 1 do
-            match positions[i] with
-            | Role.Program exe when cmd.Contains(tokens[i], StringComparison.Ordinal) ->
-                escalate <-
-                    escalate
-                    || network.Contains exe
-                    || (exe = "git" && gitWrites.Contains(verb (i + 1)))
-                    || (packages.Contains exe && verbs.Contains(verb (i + 1)))
-            | Role.Program _
-            | Role.SearchPath
-            | Role.Argument -> ()
-
-        escalate
-
-    // Also check option values, redirects and stdin fragments on the direct path.
-    let private operands (tokens: ResizeArray<string>) test =
-        let mutable redirect = false
+    // Share just command starts and literal operands between routing and direct execution.
+    let private scan words program test =
+        // Exhaustion forces direct review during routing and denial during verification.
         let mutable remaining = 2048
 
-        let mutable index = -1
+        let check allowSystem gitDir (word: string) =
+            let candidate start =
+                remaining <- remaining - 1
 
-        tokens.Exists(fun word ->
-            index <- index + 1
+                remaining < 0
+                || test allowSystem gitDir (if start = 0 then word else word[start..])
 
-            if word = ">" then
-                redirect <- true
-                false
-            else
-                let candidate (part: string) =
-                    remaining <- remaining - 1
+            let mutable found = candidate 0
 
-                    if remaining < 0 then
-                        raise (IOException "Too many shell operands.")
+            if not found && word.Length > 2 && word[0] = '-' && word[1] <> '-' then
+                let mutable k = 1
 
-                    test index redirect part
-                    || (part.Length > 2
-                        && part[0] = '-'
-                        && "/~.$".Contains part[2]
-                        && test index redirect part[2..])
+                while not found && k < min 65 word.Length do
+                    let c = word[k]
 
-                let mutable found = candidate word
+                    if "oO".Contains c && k + 1 < word.Length then
+                        found <- candidate (k + 1)
+                        k <- k + 1
+                    elif "/~.$".Contains c then
+                        found <- candidate k
+                        k <- word.Length
+                    elif Char.IsAsciiLetterOrDigit c then
+                        k <- k + 1
+                    else
+                        k <- word.Length
 
-                for i in 0 .. min 4096 (word.Length - 2) do
-                    if
-                        not found
-                        && "=:,@".Contains word[i]
-                        && not (word.AsSpan(i).StartsWith("://".AsSpan(), StringComparison.Ordinal))
-                    then
-                        found <- candidate word[i + 1 ..]
+            for j in 0 .. min 4096 (word.Length - 2) do
+                if
+                    not found
+                    && "=:,@".Contains word[j]
+                    && not (word.AsSpan(j).StartsWith("://".AsSpan(), StringComparison.Ordinal))
+                then
+                    found <- candidate (j + 1)
 
-                redirect <- false
-                found)
+            found
 
-    let private shellMatches (info: ActionInfo) predicate =
-        info.shellWords |> List.exists predicate
+        let operand = check false false
 
-    let private pathLike (word: string) =
-        word.Contains '/'
-        || word = ".."
-        || word.StartsWith("~", StringComparison.Ordinal)
-        || word.StartsWith("$", StringComparison.Ordinal)
-        || word.StartsWith(".", StringComparison.Ordinal)
+        let isValue word =
+            word <> ";" && word <> ">" && word <> "<"
 
-    let private outside ctx (req: ExecRequest) (tokens, positions) =
-        let roots = Path.Combine(ctx.home, "skills") :: configuredRoots ctx
+        let takesValue (arg: string) =
+            arg = "--unset"
+            || arg = "--chdir"
+            || (flagToken arg && List.contains (arg.TrimStart('-', 'i', '0')) [ "u"; "C" ])
+
+        let rec command env =
+            function
+            | [] -> false
+            | ";" :: rest -> command false rest
+            | fd :: ((">" | "<") :: _ as rest) when String.forall Char.IsAsciiDigit fd -> command env rest
+            | (">" | "<") :: target :: rest when isValue target -> operand target || command env rest
+            | arg :: value :: rest when env && takesValue arg && isValue value -> operand value || command true rest
+            | arg :: rest when env && flagToken arg -> operand arg || command true rest
+            | arg :: rest when arg.Contains '=' ->
+                check (arg.StartsWith("PATH=", StringComparison.Ordinal)) false arg
+                || command false rest
+            | arg :: rest ->
+                let exe = Path.GetFileName arg
+
+                check true false arg
+                || (if exe = "env" then
+                        command true rest
+                    else
+                        program arg exe rest || arguments (exe = "git") rest)
+
+        and arguments git =
+            function
+            | [] -> false
+            | ";" :: rest -> command false rest
+            | (">" | "<" | "-o" | "-O" | "--output") :: target :: rest when isValue target ->
+                operand target || arguments git rest
+            | "--" :: rest -> arguments false rest
+            | "--git-dir" :: value :: rest when git && isValue value -> check false true value || arguments git rest
+            | arg :: rest ->
+                let gitDir = git && arg.StartsWith("--git-dir=", StringComparison.Ordinal)
+                check false gitDir arg || arguments git rest
+
+        command false words
+
+    let private outside (ctx: ReviewContext) (req: ExecRequest) words =
+        let roots = Path.Combine(ctx.home, "skills") :: "/dev/null" :: configuredRoots ctx
 
         let externalPath _ _ (word: string) =
-            remote word
-            || (pathLike word
-                && let path = expand ctx.home ctx.sharedDir ctx.writableDir req.cwd word in
+            if remote word then
+                true
+            elif
+                word.Contains '/'
+                || word = ".."
+                || word.StartsWith("~", StringComparison.Ordinal)
+            then
+                let path = expand ctx.home ctx.sharedDir ctx.writableDir req.cwd word
+                let temp = under "/tmp" word && under "/tmp" path && not (under ctx.home path)
+                not (temp || systemPath path || List.exists (fun root -> under root path) roots)
+            else
+                false
 
-                   not (
-                       List.exists (fun root -> under root path) roots
-                       || (under "/tmp" word && under "/tmp" path && not (under ctx.home path))
-                       || List.exists (fun root -> under root path) ("/dev/null" :: runtimeRoots)
-                   ))
+        let rec verb =
+            function
+            | [] -> ""
+            | ("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env") :: _ :: rest -> verb rest
+            | word :: rest when flagToken word || word = "pip" || word = "mod" -> verb rest
+            | word :: _ -> word
 
-        explicitCommand req.cmd tokens positions || operands tokens externalPath
+        let explicit (arg: string) exe rest =
+            (network.Contains exe
+             || (exe = "git" && gitWrites.Contains(verb rest))
+             || (packages.Contains exe && verbs.Contains(verb rest)))
+            && req.cmd.Contains(arg, StringComparison.Ordinal)
 
-    let private linked cwd (word: string) =
-        word.Length <= 255
-        && not (isNull (FileInfo(Path.Combine(cwd, word)).LinkTarget))
+        scan words explicit externalPath
 
     let private confinedSend info =
-        info.fast.IsSend && info.context |> Option.exists _.confined
+        info.context |> Option.exists _.confined
 
-    let private blockedWrite ctx (plan: ExecutionPlan) (info: ActionInfo) =
-        let engine path =
-            under ctx.home path
-            && not (under (Path.Combine(ctx.home, "worktrees")) path || under ctx.sharedDir path)
+    let private gitMetadata path =
+        (path + "/").Contains("/.git/", HostPaths.comparison)
 
-        let gitMetadata path =
-            (path + "/").Contains("/.git/", HostPaths.comparison)
+    let private exemptions ctx info =
+        if info.fast.IsRead then
+            readScope ctx (fileRoots ctx)
+        else
+            fun _ -> false
 
-        let protectedWrite requested =
-            let path = expand ctx.home ctx.sharedDir ctx.writableDir ctx.workspaceRoot requested
-            let canonical = real path
+    let private blockedTarget (ctx: ReviewContext) info =
+        let writing = info.fast.IsEdit || info.fast.IsShell
+        let engine = enginePath (fst (homeRoots ctx.home)) (exemptions ctx info)
 
-            engine path
-            || engine canonical
-            || gitMetadata path
-            || gitMetadata canonical
-            || readOnlyPath ctx path
+        let blocked path =
+            engine path || (writing && (gitMetadata path || readOnlyPath ctx path))
 
-        ((info.fast.IsEdit || info.fast.IsShell)
-         && List.exists protectedWrite info.targets)
-        || (plan.IsDirect
-            && not (confinedSend info)
-            && shellMatches info (fun (tokens, positions) ->
-                let program =
-                    if tokens.Contains ";" then
-                        None
-                    else
-                        positions
-                        |> Array.tryPick (function
-                            | Role.Program "env"
-                            | Role.SearchPath
-                            | Role.Argument -> None
-                            | Role.Program exe -> Some exe)
+        List.exists (eitherPath ctx blocked) info.targets
 
-                let reader =
-                    program
-                    |> Option.exists (fun exe -> List.contains exe [ "cat"; "head"; "tail"; "ls"; "stat"; "wc" ])
+    let private approval =
+        ReviewVerdict.AskUser "Sensitive path or destructive action requires user approval."
 
-                // --git-dir names the repository for a reviewed Git operation.
-                let gitOption i =
-                    program = Some "git"
-                    && (tokens[i].StartsWith("--git-dir=", StringComparison.Ordinal)
-                        || (i > 0 && tokens[i - 1] = "--git-dir"))
+    // Only direct shells reach this scan. No inference about the program's effects.
+    let private directBlock (ctx: ReviewContext) info sensitivePath recheck commands =
+        let resolve = expand ctx.home ctx.sharedDir ctx.writableDir info.cwd
+        let mutable ask = false
+        let engine = enginePath (fst (homeRoots ctx.home)) (fun _ -> false)
 
-                let checkBare =
-                    under info.cwd ctx.home
-                    || ctx.addDirs
-                       |> List.exists (fun (dir, ro) -> ro && (under info.cwd dir || HostPaths.protects info.cwd dir))
+        let blocked words =
+            let removing =
+                words |> List.exists (fun word -> Path.GetFileName(word: string) = "rm")
 
-                operands tokens (fun i output word ->
-                    (pathLike word || checkBare || linked info.cwd word)
-                    && not (remote word)
-                    && (let path = expand ctx.home ctx.sharedDir ctx.writableDir info.cwd word
+            let homes = if removing then aliases (Sandbox.userHome ()) else []
+            let wipe path = path = "/" || List.contains path homes
 
-                        let canonical = real path
+            let wildcard (word: string) path =
+                word.IndexOfAny([| '*'; '?'; '[' |]) >= 0
+                && (wipe (resolve (word.TrimEnd('*', '?')))
+                    || wipe (Path.GetDirectoryName(path: string) |> nonNull))
 
-                        engine path
-                        || engine canonical
-                        || ((output || not reader)
-                            && (readOnlyPath ctx path
-                                || ((output || not (gitOption i)) && (gitMetadata path || gitMetadata canonical))))))))
+            let denied allowSystem gitDir (word: string) =
+                let check () =
+                    let path = resolve word
+                    let canonical = real path
 
-    let internal writeBlocked ctx decision action =
-        blockedWrite ctx decision.plan (classify ctx action)
+                    let protectedPath p =
+                        sensitivePath p || (not allowSystem && systemPath p)
 
-    let private writers =
-        names "rm rmdir mv cp install touch mkdir ln chmod chown chgrp truncate tee dd unlink"
+                    let destructive = removing && (wipe path || wipe canonical || wildcard word path)
+                    ask <- ask || destructive || protectedPath path || protectedPath canonical
 
-    let private checkStaticHardBlockInfo ctx (plan: ExecutionPlan) (info: ActionInfo) =
-        let check () =
-            let exempt =
-                if info.fast.IsRead then readScope ctx (fileRoots ctx)
-                elif info.fast.IsShell then readScope ctx []
-                else fun _ -> false
+                    engine path
+                    || engine canonical
+                    || readOnlyPath ctx path
+                    || (not gitDir && (gitMetadata path || gitMetadata canonical))
 
-            let protectedPath = sensitive ctx.home exempt
+                if remote word || (word.Length > 255 && not (word.Contains '/')) then
+                    false
+                else
+                    match Storage.protect check with
+                    | Ok blocked -> blocked
+                    | Error _ ->
+                        // Keep looking for a hard denial. At execution time unresolved paths fail closed.
+                        ask <- true
+                        recheck
 
-            let blocked reference path =
-                protectedPath reference path || protectedPath reference (real path)
+            scan words (fun _ _ _ -> false) denied
 
-            let resolve = expand ctx.home ctx.sharedDir ctx.writableDir info.cwd
+        if List.exists blocked commands then
+            ReviewVerdict.Deny "Read-only directory."
+        elif ask then
+            approval
+        else
+            ReviewVerdict.Allow
 
-            blocked false (resolve ".")
-            || List.exists (eitherPath ctx (protectedPath false)) info.targets
-            || (info.fast.IsSend && info.context.IsNone)
-            || shellMatches info (fun (tokens, positions) ->
-                let writes =
-                    positions
-                    |> Array.exists (function
-                        | Role.Program exe -> writers.Contains exe
-                        | Role.SearchPath
-                        | Role.Argument -> false)
+    let private staticBlock (ctx: ReviewContext) recheck info =
+        let sensitivePath = sensitive ctx.home (exemptions ctx info)
+        let check path = sensitivePath path || systemPath path
+        let inspect = directBlock ctx info sensitivePath recheck
 
-                let removing = tokens.Exists(fun word -> Path.GetFileName word = "rm")
+        let verdict =
+            match info.fast, info.context with
+            | FastPolicy.Shell(_, tokens), _ -> inspect [ tokens.Value ]
+            | FastPolicy.Send, None -> approval
+            | FastPolicy.Send, Some p ->
+                let input = defaultArg info.command ""
 
-                let reference i output word =
-                    info.fast.IsShell
-                    && not output
-                    && match positions[i] with
-                       | Role.Program _ -> tokens[i] = word
-                       | Role.SearchPath -> true
-                       | Role.Argument -> plan.IsConfined && not writes
+                [ input; p.launchCommand; tail p.recentStdin + input ]
+                |> List.map splitWords
+                |> inspect
+            | FastPolicy.Fixed _, _
+            | FastPolicy.Read, _
+            | FastPolicy.Edit, _
+            | FastPolicy.Spawn, _
+            | FastPolicy.Allowlist _, _ -> ReviewVerdict.Allow
 
-                let wipe path =
-                    path = "/" || List.contains path (aliases (Sandbox.userHome ()))
+        if verdict.IsAllow && List.exists (eitherPath ctx check) (info.cwd :: info.targets) then
+            approval
+        else
+            verdict
 
-                operands tokens (fun i output word ->
-                    (pathLike word || removing || linked info.cwd word)
-                    && not (remote word)
-                    && (let path = resolve word
+    let internal writeBlocked ctx (decision: ReviewDecision) action =
+        Storage.protect (fun () ->
+            let info = classify ctx action
 
-                        blocked (reference i output word) path
-                        || (removing
-                            && (wipe path
-                                || (word.IndexOfAny([| '*'; '?'; '[' |]) >= 0
-                                    && (wipe (resolve (word.TrimEnd('*', '?')))
-                                        || wipe (Path.GetDirectoryName path |> nonNull))))))))
-
-        match Storage.protect check with
-        | Ok false -> Ok()
-        | Ok true
-        | Error _ -> Error "Sensitive path or destructive action requires user approval."
+            blockedTarget ctx info
+            || (decision.autonomy <> Autonomy.Full
+                && decision.plan.IsDirect
+                && (info.fast.IsShell || info.fast.IsSend)
+                && not (confinedSend info)
+                && match staticBlock ctx true info with
+                   | ReviewVerdict.Deny _ -> true
+                   | ReviewVerdict.AskUser _ -> not decision.staticAsk
+                   | ReviewVerdict.Allow -> false))
+        |> Result.defaultValue true
 
     let internal checkStaticHardBlock ctx action =
-        checkStaticHardBlockInfo ctx ExecutionPlan.Direct (classify ctx action)
+        match Storage.protect (fun () -> staticBlock ctx false (classify ctx action)) with
+        | Ok ReviewVerdict.Allow -> Ok()
+        | Ok(ReviewVerdict.AskUser reason | ReviewVerdict.Deny reason)
+        | Error reason -> Error reason
 
     let private parse (s: string) decode =
         parseObject (ReadOnlyMemory(Encoding.UTF8.GetBytes s)) decode
@@ -845,7 +772,7 @@ module SafetyReview =
         | FastPolicy.Read
         | FastPolicy.Edit
         | FastPolicy.Spawn -> List.forall inside info.targets
-        | FastPolicy.Shell req -> inside req.cwd && not (shellMatches info (outside ctx req))
+        | FastPolicy.Shell(req, tokens) -> inside req.cwd && not (outside ctx req tokens.Value)
         | FastPolicy.Send -> confinedSend info
         | FastPolicy.Allowlist uri -> Web.isHostAllowlisted ctx.config.webFetchAllowlist uri
 
@@ -1160,7 +1087,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
     let private executionPlan (ctx: ReviewContext) autonomy (info: ActionInfo) (ct: CancellationToken) =
         task {
             match info.fast with
-            | FastPolicy.Shell req when autonomy <> Autonomy.Full && not ctx.readOnly ->
+            | FastPolicy.Shell(req, _) when autonomy <> Autonomy.Full && not ctx.readOnly ->
                 match Storage.protect (fun () -> inScope ctx info) with
                 | Error _ -> return Error "Cannot establish shell scope."
                 | Ok false -> return Ok ExecutionPlan.Direct
@@ -1214,26 +1141,30 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                     try
                         ct.ThrowIfCancellationRequested()
 
-                        if
-                            info.fast.IsRead
-                            && info.targets |> List.exists (eitherPath ctx (isAudit (fileRoots ctx)))
-                        then
+                        if info.targets |> List.exists (eitherPath ctx (isAudit (fileRoots ctx))) then
                             return "audit", deny "Cannot read the safety review log."
                         elif ctx.callerIsSubAgent && Agents.rootOnly.Contains info.name then
                             return "scope", deny "Root-only tool."
                         elif ctx.readOnly && info.isMutating then
                             return "scope", deny "Read-only session."
-                        elif blockedWrite ctx plan info then
+                        elif blockedTarget ctx info then
                             return "scope", deny "Read-only directory."
                         elif autonomy = Autonomy.Full then
                             return "full", (ReviewVerdict.Allow, "Full autonomy.")
-                        elif confinedSend info && autonomy = Autonomy.Auto then
-                            return "fast", (ReviewVerdict.Allow, "Confined process.")
                         else
-                            match route, checkStaticHardBlockInfo ctx plan info with
-                            | Error reason, _ -> return "sandbox", ask reason
-                            | Ok _, Error reason -> return "static", ask reason
-                            | Ok _, Ok() when autonomy = Autonomy.Ask && info.isMutating ->
+                            let confined = plan.IsConfined || confinedSend info
+
+                            let check =
+                                if confined then
+                                    ReviewVerdict.Allow
+                                else
+                                    staticBlock ctx false info
+
+                            match check, route with
+                            | ReviewVerdict.Deny reason, _ -> return "scope", deny reason
+                            | ReviewVerdict.AskUser reason, _ -> return "static", ask reason
+                            | _, Error reason -> return "sandbox", ask reason
+                            | ReviewVerdict.Allow, Ok _ when autonomy = Autonomy.Ask && info.isMutating ->
                                 let reason =
                                     if info.fast.IsShell && plan.IsDirect then
                                         "Confirm execution outside the sandbox."
@@ -1241,10 +1172,10 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                                         "Confirm action."
 
                                 return "ask", ask reason
-                            | Ok _, Ok() when plan.IsConfined || (not info.fast.IsShell && inScope ctx info) ->
+                            | _, Ok _ when confined || (not info.fast.IsShell && inScope ctx info) ->
                                 return "fast", (ReviewVerdict.Allow, "Within configured scope.")
-                            | Ok _, Ok() when autonomy = Autonomy.Ask -> return "ask", ask "Confirm action."
-                            | Ok _, Ok() ->
+                            | _, Ok _ when autonomy = Autonomy.Ask -> return "ask", ask "Confirm action."
+                            | _, Ok _ ->
                                 use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
                                 deadline.CancelAfter 15000
                                 let! dirty = ctx.gitDirtyFiles deadline.Token
@@ -1274,7 +1205,9 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
             return
                 {
                     plan = plan
+                    autonomy = autonomy
                     verdict = finalVerdict
+                    staticAsk = source = "static"
                     inspected = inspected
                     latencyMs = timer.ElapsedMilliseconds
                 }

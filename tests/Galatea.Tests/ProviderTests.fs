@@ -14,6 +14,12 @@ open Galatea.Engine.JsonPrimitives
 open Galatea.Tests.EngineFixture
 open Galatea.Tests.ProviderFixture
 
+type private SingleByteStream(data: byte[]) =
+    inherit MemoryStream(data)
+
+    override _.ReadAsync(target: Memory<byte>, token) =
+        base.ReadAsync(target.Slice(0, 1), token)
+
 let private ct = CancellationToken.None
 let private timeout = TimeSpan.FromSeconds 5.
 
@@ -1086,11 +1092,67 @@ let private limits =
                         [ "first", "a\nb"; "", "next" ]
                         "events"
 
-                    try
-                        do! parse ("data: " + String('x', 4 * 1024 * 1024))
-                        failtest "oversize event accepted"
-                    with :? JsonException ->
-                        ()
+                }
+            testCaseTask "SSE joins bytewise UTF-8, flushes EOF and stops before invalid trailing bytes"
+            <| fun () ->
+                task {
+                    let parse raw stop =
+                        task {
+                            use stream = new SingleByteStream(raw)
+                            let frames = ResizeArray<_>()
+
+                            do!
+                                ProviderCommon.readSseEvents
+                                    stream
+                                    (fun e ->
+                                        frames.Add(e.event, e.data)
+                                        stop)
+                                    ct
+
+                            return List.ofSeq frames
+                        }
+
+                    let! eof = parse (bytes "event:回声\r\ndata:  你🙂\r\ndata:好\r\n\r\ndata:末尾") false
+                    Expect.equal eof [ "回声", " 你🙂\n好"; "", "末尾" ] "CRLF and residual line"
+                    let! pending = parse "data: a\ndata\ndata: b\n"B false
+                    Expect.equal pending [ "", "a\n\nb" ] "terminated lines without blank line"
+                    let! doneOnly = parse "data: [DONE]"B false
+                    Expect.isEmpty doneOnly "DONE at EOF"
+                    let invalid = [| 58uy; 255uy; 10uy |]
+
+                    for suffix, stop in [ "data: [DONE]\r\n\r\n", false; "", true ] do
+                        let! early = parse (Array.append (bytes ("data: first\n\n" + suffix)) invalid) stop
+                        Expect.equal early [ "", "first" ] "do not process next frame"
+
+                    do!
+                        Galatea.TestSupport.throwsTask<Text.DecoderFallbackException>
+                            (fun () -> task { let! _ = parse invalid false in return () })
+                            "strict UTF-8 in ignored fields"
+                }
+            testCaseTask "SSE counts all wire bytes against exact event and stream limits"
+            <| fun () ->
+                task {
+                    let eventLimit = 4 * 1024 * 1024
+
+                    let check data expected =
+                        task {
+                            use stream = new MemoryStream(data: byte[])
+
+                            try
+                                do! ProviderCommon.readSseEvents stream (fun _ -> failtest "ignored field") ct
+                                failtest "oversized stream accepted"
+                            with :? JsonException as ex ->
+                                Expect.equal ex.Message expected "wire limit"
+                        }
+
+                    do! check (Array.create (eventLimit + 1) 65uy) "SSE event exceeds 4 MiB."
+                    let raw = Array.create (32 * 1024 * 1024 + 1) 65uy
+
+                    for i in 1..8 do
+                        raw[i * eventLimit - 2] <- 10uy
+                        raw[i * eventLimit - 1] <- 10uy
+
+                    do! check raw "Provider stream exceeds 32 MiB."
                 }
             test "deterministic estimate and valid calls only" {
                 let estimate = Providers.estimateTokens None context tools

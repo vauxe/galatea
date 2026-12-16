@@ -109,6 +109,8 @@ module Agents =
     let maxDepth = 2
 
     let internal maxActiveChildren = 2048
+    // Allow a full generation to resume before its previous outcomes are collected.
+    let internal maxUnobservedRuns = 2 * maxActiveChildren
     let internal steerCapacity = 4096
     let internal memoryTool = "memory"
     let internal askUserTool = "ask_user"
@@ -149,9 +151,9 @@ module Agents =
 
         index
 
-    let internal childIndex home rootId =
+    let internal childIndex home rootId initial =
         let gate = Lock()
-        let mutable cached: ChildIndex option = None
+        let mutable cached: ChildIndex option = initial
         let mutable active = 0
 
         let get () =
@@ -752,11 +754,13 @@ type internal ChildControl =
 [<NoEquality; NoComparison>]
 type private ChildRun =
     {
+        name: string
         sessionId: string
-        task: Task<Outcome>
+        completion: TaskCompletionSource<Outcome>
         control: ChildControl
-        mutable observed: bool
     }
+
+    member run.Task = run.completion.Task
 
 [<Sealed; NoEquality; NoComparison>]
 type AgentTree
@@ -774,7 +778,7 @@ type AgentTree
         ?index: ChildIndexCache
     ) =
     let knownChildren =
-        index |> Option.defaultWith (fun () -> Agents.childIndex home parent.id)
+        index |> Option.defaultWith (fun () -> Agents.childIndex home parent.id None)
 
     let key name = struct (parent.id, name)
     let pendingNames = HashSet<string>()
@@ -782,12 +786,101 @@ type AgentTree
     let drained =
         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let activeRuns = ConcurrentDictionary<string, ChildRun>()
+    // Completion must not acquire changes: Send, Kill and Stop join children while holding it.
+    // A node moves from activeRuns to completed and is detached exactly once by any form of Wait.
+    let runsGate = Lock()
+    let activeRuns = Dictionary<string, LinkedListNode<ChildRun>>()
+    let completed = LinkedList<ChildRun>()
+    let waiters = LinkedList<TaskCompletionSource>()
+
+    let running name =
+        Sync.withLock runsGate (fun () ->
+            match activeRuns.TryGetValue name with
+            | true, node -> Some node.Value
+            | false, _ -> None)
+
+    // Admission holds changes. Include checkouts that have reserved a name but have yet to launch.
+    let full () =
+        Sync.withLock runsGate (fun () ->
+            pendingNames.Count + activeRuns.Count + completed.Count
+            >= Agents.maxUnobservedRuns)
+
+    let observe (node: LinkedListNode<ChildRun>) =
+        completed.Remove node
+        let child = node.Value
+        child.name, child.Task.GetAwaiter().GetResult()
+
+    let wake (node: LinkedListNode<TaskCompletionSource>) =
+        waiters.Remove node
+        node.Value.SetResult()
+
+    // Wake one consumer per result. Once no producer remains, all sleepers can finish.
+    let signal () =
+        if activeRuns.Count = 0 then
+            while waiters.Count > 0 do
+                wake (nonNull waiters.First)
+        elif waiters.Count > 0 then
+            wake (nonNull waiters.First)
+
+    let waitAny timeout (token: CancellationToken) =
+        task {
+            let started = Environment.TickCount64
+            let mutable waiting = true
+            let mutable answers = []
+
+            while waiting do
+                let waiter =
+                    Sync.withLock runsGate (fun () ->
+                        match completed.First with
+                        | null when activeRuns.Count = 0 -> None
+                        | null ->
+                            // Excess callers share the last signal instead of growing the queue.
+                            if waiters.Count >= Agents.maxActiveChildren then
+                                Some(nonNull waiters.Last)
+                            else
+                                Some(
+                                    waiters.AddLast(
+                                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                                    )
+                                )
+                        | node ->
+                            answers <- [ observe node ]
+                            None)
+
+                match waiter with
+                | None -> waiting <- false
+                | Some node ->
+                    // A filtered waiter may claim the result first. Preserve the deadline on retry.
+                    let remaining =
+                        if timeout = Timeout.Infinite then
+                            timeout
+                        else
+                            int (max 0L (int64 timeout - (Environment.TickCount64 - started)))
+
+                    let mutable notified = false
+
+                    try
+                        try
+                            do! node.Value.Task.WaitAsync(TimeSpan.FromMilliseconds(float remaining), token)
+                            notified <- true
+                        with :? TimeoutException ->
+                            waiting <- false
+                    finally
+                        if not notified then
+                            Sync.withLock runsGate (fun () ->
+                                if not (isNull node.List) then
+                                    wake node
+                                elif completed.Count > 0 then
+                                    // Cancellation won a race with notification. Pass the result on.
+                                    signal ())
+
+            return answers
+        }
+
     let changes = new SemaphoreSlim(1, 1)
     let lifetime = Lock()
     let mutable users = 0
     let mutable disposing = false
-    let completed = ResizeArray<string * ChildRun>()
     let mutable closed = false
 
     let serialize stopped f =
@@ -860,6 +953,18 @@ type AgentTree
 
         child.steer.Enqueue message
 
+        let node =
+            LinkedListNode<ChildRun>(
+                {
+                    name = name
+                    sessionId = meta.id
+                    completion = TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    control = child
+                }
+            )
+
+        Sync.withLock runsGate (fun () -> activeRuns.Add(name, node))
+
         let work =
             task {
                 try
@@ -882,13 +987,18 @@ type AgentTree
                         knownChildren.release ()
             }
 
-        activeRuns[name] <-
-            {
-                sessionId = meta.id
-                task = work
-                control = child
-                observed = false
-            }
+        work.ContinueWith(
+            (fun (finished: Task<Outcome>) ->
+                Sync.withLock runsGate (fun () ->
+                    activeRuns.Remove name |> ignore
+                    completed.AddLast node
+                    node.Value.completion.SetFromTask finished
+                    signal ())),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> Sync.observeFault
 
     let readOnlyDirectory cwd =
         List.exists (fun (root, ro) -> ro && HostPaths.within root cwd) parent.addDirs
@@ -926,6 +1036,8 @@ type AgentTree
             Error "Parent stopped."
         elif index.ContainsKey(key req.name) || pendingNames.Contains req.name then
             Error "Name already in use. Use send."
+        elif full () then
+            Error "Child result queue full. Use wait."
         else
             prepare req
             |> Result.bind (fun effective ->
@@ -965,6 +1077,8 @@ type AgentTree
         Agents.persist home parent req.context meta
         |> Result.map (fun () ->
             index[key req.name] <- meta.id, tree
+            // Transfer the pending reservation to activeRuns in the same serialized operation.
+            pendingNames.Remove req.name |> ignore
             launch req.name meta req.task
             meta)
 
@@ -1009,10 +1123,18 @@ type AgentTree
             match! withChildren "Parent stopped." (fun index -> Task.FromResult(reserve index req reviewed)) with
             | Error reason -> return Error reason
             | Ok(index, req, cwd) ->
-                // The async finally reacquires changes even if Git or persistence throws.
-                use _reservation = Sync.onDisposeAsync (fun () -> releaseName req.name)
+                let mutable published = false
 
-                return! withSlot (fun () -> createChild index req cwd)
+                use _reservation =
+                    Sync.onDisposeAsync (fun () ->
+                        if published then
+                            Task.CompletedTask
+                        else
+                            releaseName req.name)
+
+                let! result = withSlot (fun () -> createChild index req cwd)
+                published <- Result.isOk result
+                return result
         }
 
     new(home, hostEnv, parent, depth, catalog, run, ct) =
@@ -1054,21 +1176,26 @@ type AgentTree
 
         withChildren "Agent unavailable." (fun index ->
             task {
-                let running, run = activeRuns.TryGetValue name
+                let current = running name
 
-                match (if running then run.control.Send text else Delivery.Closed) with
+                let delivery =
+                    match current with
+                    | Some run -> run.control.Send text
+                    | None -> Delivery.Closed
+
+                match delivery with
                 | Delivery.Accepted -> return Ok()
                 | Delivery.QueueFull -> return Error "Child steering queue full."
                 | Delivery.Closed ->
-                    if running then
-                        let! _ = run.task
-
-                        if not run.observed then
-                            completed.Add(name, run)
-                            activeRuns.TryRemove name |> ignore
+                    match current with
+                    | Some run ->
+                        let! _ = run.Task
+                        ()
+                    | None -> ()
 
                     match lookup index with
                     | Error e -> return Error e
+                    | Ok _ when full () -> return Error "Child result queue full. Use wait."
                     | Ok m ->
                         return!
                             withSlot (fun () ->
@@ -1088,65 +1215,71 @@ type AgentTree
             })
 
     member _.Wait(names: string list option, mode, timeoutMs: int option, ct: CancellationToken) =
-        task {
-            let! runs =
-                serialize Array.empty (fun () ->
-                    let selected name (run: ChildRun) =
-                        not run.observed && Option.forall (List.contains name) names
+        let timeout = defaultArg timeoutMs Timeout.Infinite
 
-                    [|
-                        for name, run in completed do
-                            if selected name run then
-                                yield name, run
-                        for KeyValue(name, run) in activeRuns do
-                            if selected name run then
-                                yield name, run
-                    |]
-                    |> Task.FromResult)
+        match names, mode with
+        | None, WaitMode.Any -> waitAny timeout ct
+        | Some _, WaitMode.Any
+        | _, WaitMode.All ->
+            task {
+                let! runs =
+                    serialize Array.empty (fun () ->
+                        Sync.withLock runsGate (fun () ->
+                            let selected (node: LinkedListNode<ChildRun>) =
+                                Option.forall (List.contains node.Value.name) names
 
-            if runs.Length = 0 then
-                return []
-            else
-                let tasks = Array.map (fun (_, run) -> run.task) runs
+                            [|
+                                let mutable next = completed.First
 
-                let waiting =
-                    match mode with
-                    | WaitMode.Any -> Task.WhenAny tasks :> Task
-                    | WaitMode.All -> Task.WhenAll tasks :> Task
+                                while not (isNull next) do
+                                    let node = nonNull next
 
-                try
-                    do! waiting.WaitAsync(TimeSpan.FromMilliseconds(float (defaultArg timeoutMs -1)), ct)
-                with :? TimeoutException ->
-                    ()
+                                    if selected node then
+                                        yield node
 
-                return!
-                    serialize [] (fun () ->
-                        task {
+                                    next <- node.Next
+
+                                for node in activeRuns.Values do
+                                    if selected node then
+                                        yield node
+                            |])
+                        |> Task.FromResult)
+
+                if runs.Length = 0 then
+                    return []
+                else
+                    let tasks = Array.map (fun (node: LinkedListNode<ChildRun>) -> node.Value.Task) runs
+
+                    let waiting =
+                        match mode with
+                        | WaitMode.Any -> Task.WhenAny tasks :> Task
+                        | WaitMode.All -> Task.WhenAll tasks :> Task
+
+                    try
+                        do! waiting.WaitAsync(TimeSpan.FromMilliseconds(float timeout), ct)
+                    with :? TimeoutException ->
+                        ()
+
+                    return
+                        Sync.withLock runsGate (fun () ->
                             let answers = ResizeArray<_>()
 
-                            for name, r in runs do
-                                let wanted = mode = WaitMode.All || answers.Count = 0
+                            for node in runs do
+                                if (mode = WaitMode.All || answers.Count = 0) && not (isNull node.List) then
+                                    answers.Add(observe node)
 
-                                if wanted && not r.observed && r.task.IsCompleted then
-                                    let! outcome = r.task
-                                    r.observed <- true
-                                    answers.Add(name, outcome)
-                                    activeRuns.TryRemove(KeyValuePair(name, r)) |> ignore
-
-                            completed.RemoveAll(fun (_, r) -> r.observed) |> ignore
-                            return List.ofSeq answers
-                        })
-        }
+                            List.ofSeq answers)
+            }
 
     member _.Kill(name: string) =
         withChildren "Agent unavailable." (fun index ->
             task {
-                match activeRuns.TryGetValue name with
-                | true, child ->
+                match running name with
+                | Some child ->
                     child.control.Push ChildCommand.Cancel |> ignore
-                    let! _ = child.task
+                    let! _ = child.Task
                     ()
-                | _ -> ()
+                | None -> ()
 
                 match index.TryGetValue(key name) with
                 | true, (childId, Some tree) -> return! cleanupChild childId tree
@@ -1155,23 +1288,26 @@ type AgentTree
             })
 
     member _.Active() =
-        [
-            for KeyValue(name, run) in activeRuns do
-                if not run.task.IsCompleted then
-                    name, run.sessionId
-        ]
+        Sync.withLock runsGate (fun () -> [ for node in activeRuns.Values -> node.Value.name, node.Value.sessionId ])
 
     member _.StopAsync() =
         serialize () (fun () ->
             task {
                 closed <- true
 
-                for child in activeRuns.Values do
+                let children =
+                    Sync.withLock runsGate (fun () -> [| for node in activeRuns.Values -> node.Value |])
+
+                for child in children do
                     child.control.Push ChildCommand.Cancel |> ignore
 
-                let! _ = activeRuns.Values |> Seq.map _.task |> Task.WhenAll
-                activeRuns.Clear()
-                completed.Clear()
+                try
+                    let! _ = children |> Array.map _.Task |> Task.WhenAll
+                    ()
+                finally
+                    Sync.withLock runsGate (fun () ->
+                        completed.Clear()
+                        signal ())
             })
 
     // A turn owns the controls. Session cleanup owns idle worktrees.
