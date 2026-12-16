@@ -311,6 +311,8 @@ let run (config: LoopConfig) entries (ct: CancellationToken) =
                             outcome <- Some(Outcome.Failed reason)
                         | TurnContent.FinalText blocks ->
                             do! append model
+                            truncated <- 0
+                            streak <- None, 0
                             do! finishIfEmpty (Outcome.Finished(extractText blocks))
 
             return Option.defaultValue Outcome.Exhausted outcome

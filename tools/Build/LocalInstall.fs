@@ -3,14 +3,22 @@ module internal Galatea.Build.LocalInstall
 open System
 open System.IO
 
-let run repo =
-    let profile = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+let install (profile: string) publish =
     let supported = OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()
 
     if not supported || not (Path.IsPathFullyQualified profile) then
         invalidOp "Local installation requires Linux or macOS and an absolute home directory."
 
     let root = Directory.CreateDirectory(Path.Combine(profile, ".local/share/galatea"))
+    // Keep the inode stable across installs, including previous-version cleanup.
+    use _lease =
+        File.Open(
+            Path.Combine(root.FullName, "install.lock"),
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.None
+        )
+
     let bin = Directory.CreateDirectory(Path.Combine(profile, ".local/bin")).FullName
     let command = Path.Combine(bin, "galatea")
     let id = Guid.NewGuid().ToString("N")
@@ -20,7 +28,7 @@ let run repo =
 
     let candidates, previous =
         try
-            ProcessRunner.publish repo staging.FullName [ "--no-restore"; "--self-contained"; "false" ]
+            publish staging.FullName
 
             let file = ProcessRunner.executable staging.FullName UnixFileMode.UserExecute
             let candidates = root.GetDirectories("version-*")
@@ -54,3 +62,7 @@ let run repo =
 
     if not (Array.exists inBin (path.Split Path.PathSeparator)) then
         printfn "Add %s to PATH to run galatea by name." bin
+
+let run repo =
+    let profile = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+    install profile (fun staging -> ProcessRunner.publish repo staging [ "--no-restore"; "--self-contained"; "false" ])

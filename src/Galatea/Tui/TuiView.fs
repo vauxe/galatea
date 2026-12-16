@@ -303,10 +303,16 @@ module internal TuiView =
         let status =
             if not s.director.Connected then "Offline"
             elif not h.pendingApprovals.IsEmpty then "Approval"
+            elif not h.pendingQuestions.IsEmpty then "Question"
             else string h.status
 
         let model = if m.model = "" then "/setup" else m.model
-        let color = if h.pendingApprovals.IsEmpty then p.Accent else p.Attention
+
+        let color =
+            if h.pendingApprovals.IsEmpty && h.pendingQuestions.IsEmpty then
+                p.Accent
+            else
+                p.Attention
 
         let count n noun =
             let suffix = if n = 1 then "" else "s"
@@ -348,10 +354,18 @@ module internal TuiView =
             let label = $"{agent} · {a.toolName}"
             let hints = "[y] Approve  [n] Deny"
 
+            let hasReason = not (String.IsNullOrWhiteSpace(Cli.display a.reason))
+
             if deciding then
-                Some(a, $"{label}   Deciding…"), None
+                Some(a, [ $"{label}   Deciding…" ]), None
             elif s.editor.Length <> 0 then
-                Some(a, $"{label}   Clear draft for shortcuts"), None
+                let shown =
+                    { TuiState.approvalFrame s a with
+                        approveIds = []
+                        denyIds = []
+                    }
+
+                Some(a, [ $"{label}   Clear draft for shortcuts" ]), Some(shown, 1, 1, hasReason)
             else
                 let frame = TuiState.approvalFrame s a
 
@@ -359,34 +373,74 @@ module internal TuiView =
                     $"{agent}   {hints}  [a] Approve {frame.approveIds.Length} {a.toolName}  [d] Deny {frame.denyIds.Length}"
 
                 let single = $"{label}   {hints}"
-                let batchWidth = TextWidth.measure (Cli.display batch)
-                let singleWidth = TextWidth.measure (Cli.display single)
-                let hasReason = not (String.IsNullOrEmpty a.reason)
+                let multiple = frame.denyIds.Length > 1
+                let measure text = TextWidth.measure (Cli.display text)
 
-                if frame.denyIds.Length > 1 && batchWidth <= width then
-                    Some(a, batch), Some(frame, batchWidth, hasReason)
-                elif singleWidth <= width then
-                    let shown =
+                let full = if multiple then batch else single
+                let keys = if multiple then [ "y"; "n"; "a"; "d" ] else [ "y"; "n" ]
+
+                let heading =
+                    if measure full <= width then
+                        [ full ]
+                    elif width < 3 * keys.Length then
+                        if width < 3 then
+                            keys
+                        else
+                            keys
+                            |> List.map (fun key -> $"[{key}]")
+                            |> List.chunkBySize (width / 3)
+                            |> List.map (String.concat "")
+                    else
+                        let counted = $"[y] [n] [a]×{frame.approveIds.Length} [d]×{frame.denyIds.Length}"
+
+                        let compact =
+                            if multiple && measure counted <= width then
+                                counted
+                            elif not multiple && hints.Length <= width then
+                                hints
+                            else
+                                let separator = if 4 * keys.Length - 1 <= width then " " else ""
+                                keys |> List.map (fun key -> $"[{key}]") |> String.concat separator
+
+                        let room = width - measure compact - 1
+
+                        if room <= 0 then
+                            [ compact ]
+                        else
+                            let spans = UiDraw.ellipsize [ Ui.span (Cli.display label) Style.Default ] room
+                            let prefix = spans |> List.map _.Text |> String.concat ""
+                            [ prefix + " " + compact ]
+
+                let shown =
+                    if multiple then
+                        frame
+                    else
                         { frame with
                             approveIds = []
                             denyIds = []
                         }
 
-                    Some(a, single), Some(shown, singleWidth, hasReason)
-                else
-                    Some(a, label), None
+                let headingWidth = heading |> List.map measure |> List.max
+                Some(a, heading), Some(shown, headingWidth, heading.Length, hasReason)
 
     let private tray (p: TerminalPalette) height (s: TuiState) approval =
         Ui.vertical
             [
                 match approval with
                 | None -> ()
-                | Some((a: ApprovalRequest), heading) ->
-                    yield line p.Attention heading |> Ui.key "approval"
+                | Some((a: ApprovalRequest), (heading: string list)) ->
+                    yield
+                        Ui.spans
+                            Ellipsis
+                            [
+                                for text in heading -> [ Ui.span (Cli.display text) (Style.foreground p.Attention) ]
+                            ]
+                        |> Ui.fixedHeight heading.Length
+                        |> Ui.key "approval"
 
                     for key, value in [ "approval-action", a.action; "approval-reason", a.reason ] do
                         yield
-                            Ui.wrapped (" " + Cli.display value)
+                            Ui.wrapped ((Cli.display value).TrimStart())
                             |> Ui.fixedHeight (if height >= 23 then 2 else 1)
                             |> Ui.key key
                 match s.completion with
@@ -419,15 +473,25 @@ module internal TuiView =
                     yield line p.Attention $" {share}  {images}"
             ]
 
-    let visibleApproval root (shown: ApprovalFrame, headingWidth, hasReason) =
-        let visible key width =
+    let visibleApproval root (shown: ApprovalFrame, headingWidth, headingHeight, hasReason) =
+        let visible key width height =
             UiLayout.tryFind (fun node -> node.Element.Key = key) root
-            |> Option.exists (fun node -> node.Clip.Height > 0 && node.Clip.Width >= width)
+            |> Option.exists (fun node -> node.Clip.Height >= height && node.Clip.Width >= width)
+
+        let visibleText key =
+            UiLayout.tryFind (fun node -> node.Element.Key = key) root
+            |> Option.exists (fun node ->
+                node.Clip.Width > 0
+                && node.Clip.Height > 0
+                && (node.WrappedRows
+                    |> List.truncate node.Clip.Height
+                    |> List.exists (fun (line, _) ->
+                        line |> List.exists (fun span -> not (String.IsNullOrWhiteSpace span.Text)))))
 
         if
-            visible "approval" headingWidth
-            && visible "approval-action" 1
-            && (not hasReason || visible "approval-reason" 1)
+            visible "approval" headingWidth headingHeight
+            && visibleText "approval-action"
+            && (not hasReason || visibleText "approval-reason")
         then
             Some shown
         else

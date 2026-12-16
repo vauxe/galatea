@@ -25,6 +25,10 @@ module internal AvatarDirectorBridge =
                     IsStreaming = false
                     IsRunningTool = false
                 }
+            |> fun input ->
+                { input with
+                    HasQuestion = input.HasQuestion || not s.pendingQuestions.IsEmpty
+                }
         | ServerEvent.StatusChanged s -> status s input
         | ServerEvent.Delta _ ->
             { input with
@@ -46,11 +50,14 @@ module internal AvatarDirectorBridge =
                 CompactCompletedRevision = input.CompactCompletedRevision + 1
             }
         | ServerEvent.MetadataChanged _
-        | ServerEvent.ChildrenChanged _
-        | ServerEvent.ProcsChanged _
-        | ServerEvent.BoardPosted _
+        | ServerEvent.ChildStarted _
+        | ServerEvent.ChildStopped _
+        | ServerEvent.ProcStarted _
+        | ServerEvent.ProcStopped _
         | ServerEvent.EntryCommitted _ -> input
+        | ServerEvent.QuestionRequired _
         | ServerEvent.ApprovalRequired _ -> { input with HasQuestion = true }
+        | ServerEvent.QuestionResolved _
         | ServerEvent.ApprovalResolved _ -> { input with HasQuestion = false }
         | ServerEvent.Error _ -> { input with HasError = true }
         | ServerEvent.Completed { outcome = outcome } ->

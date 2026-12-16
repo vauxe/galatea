@@ -45,6 +45,7 @@ module Interactive =
                 task {
                     let mutable running = state.status <> SessionStatus.Idle
                     let mutable pending = state.pendingApprovals
+                    let mutable questions = state.pendingQuestions
 
                     while attached do
                         if not pending.IsEmpty then
@@ -59,7 +60,12 @@ module Interactive =
                             | None
                             | Some "/exit" -> attached <- false
                             | Some line ->
-                                let decision = if line = "y" || line = "yes" then Approve else Deny None
+                                let decision =
+                                    if line = "y" || line = "yes" || line = "/approve" then
+                                        Approve
+                                    else
+                                        Deny None
+
                                 let! reply = client.sendCommand id (SessionCommand.Approve(key, decision)) ct
 
                                 match reply with
@@ -67,10 +73,28 @@ module Interactive =
                                 | CommandReply.Started _
                                 | CommandReply.Accepted -> ()
                                 | CommandReply.Answer _
-                                | CommandReply.BoardPosted _
                                 | CommandReply.Forked _ -> Cli.requireAccepted reply
 
                                 pending <- pending.Remove key
+                        elif not questions.IsEmpty then
+                            let key, q = Map.minKeyValue questions
+                            Console.Error.WriteLine(Cli.display (String.concat "\n" (q.prompt :: q.options)))
+
+                            match! read $"/answer {key} " ct with
+                            | None
+                            | Some "/exit" -> attached <- false
+                            | Some line when String.IsNullOrWhiteSpace line -> ()
+                            | Some line ->
+                                let! reply = client.sendCommand id (SessionCommand.AnswerQuestion(key, line)) ct
+
+                                match reply with
+                                | CommandReply.Refused reason -> Console.Error.WriteLine(Cli.display reason)
+                                | CommandReply.Started _
+                                | CommandReply.Accepted
+                                | CommandReply.Answer _
+                                | CommandReply.Forked _ -> Cli.requireAccepted reply
+
+                                questions <- questions.Remove key
                         elif running then
                             match! Cli.nextEvent stream with
                             | ServerEvent.Delta(_, agentId, _, text) when agentId = id ->
@@ -91,18 +115,20 @@ module Interactive =
 
                                 streaming <- false
                             | ServerEvent.StatusChanged SessionStatus.Idle when pending.IsEmpty -> running <- false
+                            | ServerEvent.QuestionRequired q -> questions <- questions.Add(q.questionId, q)
+                            | ServerEvent.QuestionResolved key -> questions <- questions.Remove key
                             | ServerEvent.ApprovalRequired a -> pending <- pending.Add(a.approvalId, a)
                             | ServerEvent.ApprovalResolved key -> pending <- pending.Remove key
                             | ServerEvent.ToolEvent(_, agentId, _, ToolEvent.Started call) when agentId = id ->
                                 Console.Error.WriteLine($"[{Cli.display call.name}]")
-                            | ServerEvent.BoardPosted entry ->
-                                Console.Error.WriteLine(Cli.display (Cli.boardTitle entry + " · " + entry.text))
                             | ServerEvent.EntryCommitted e -> cursor <- max cursor e.seq
                             | ServerEvent.Delta _
                             | ServerEvent.Error _
                             | ServerEvent.MetadataChanged _
-                            | ServerEvent.ChildrenChanged _
-                            | ServerEvent.ProcsChanged _
+                            | ServerEvent.ChildStarted _
+                            | ServerEvent.ChildStopped _
+                            | ServerEvent.ProcStarted _
+                            | ServerEvent.ProcStopped _
                             | ServerEvent.Snapshot _
                             | ServerEvent.ToolEvent _
                             | ServerEvent.StatusChanged _ -> ()
@@ -215,14 +241,17 @@ module Interactive =
                             match event with
                             | ServerEvent.EntryCommitted e -> cursor <- max cursor e.seq
                             | ServerEvent.MetadataChanged _
-                            | ServerEvent.ChildrenChanged _
-                            | ServerEvent.ProcsChanged _
+                            | ServerEvent.ChildStarted _
+                            | ServerEvent.ChildStopped _
+                            | ServerEvent.ProcStarted _
+                            | ServerEvent.ProcStopped _
                             | ServerEvent.StatusChanged _
-                            | ServerEvent.BoardPosted _
                             | ServerEvent.ToolEvent _
                             | ServerEvent.Delta _
                             | ServerEvent.Completed _
                             | ServerEvent.Error _
+                            | ServerEvent.QuestionRequired _
+                            | ServerEvent.QuestionResolved _
                             | ServerEvent.ApprovalRequired _
                             | ServerEvent.ApprovalResolved _
                             | ServerEvent.Snapshot _ -> ()
@@ -281,7 +310,6 @@ module Interactive =
                 | CommandReply.Started _
                 | CommandReply.Accepted -> return None
                 | CommandReply.Answer _
-                | CommandReply.BoardPosted _
                 | CommandReply.Forked _ -> return Some "Unexpected reply."
             // boundary: Return transport failures to the terminal owner.
             with ex ->
@@ -365,16 +393,23 @@ module Interactive =
 
             // Input can prepare newer layouts while the terminal is still writing an older one.
             let approvals =
-                Runtime.CompilerServices.ConditionalWeakTable<Element, ApprovalFrame * int * bool>()
+                Runtime.CompilerServices.ConditionalWeakTable<Element, ApprovalFrame * int * int * bool>()
 
             let mutable committed = None
+            // Draft frames hide shortcuts. Keep the target presented when typing began.
+            let mutable draftApproval = None
+
+            let invalidateApprovals () =
+                committed <- None
+                draftApproval <- None
+
             let mutable size = device.Size
 
             let view () =
                 let current = device.Size
 
                 if current <> size then
-                    committed <- None
+                    invalidateApprovals ()
                     size <- current
 
                 let shortcuts = TuiState.actionable state committed
@@ -420,7 +455,7 @@ module Interactive =
                     userActivity = runner.NotifyUserActivity,
                     capabilitiesChanged =
                         (fun caps ->
-                            committed <- None
+                            invalidateApprovals ()
                             configure caps),
                     beforeFrame = beforeFrame,
                     frameCommitted = frameCommitted,
@@ -553,6 +588,10 @@ module Interactive =
                                         problem |> Option.iter tell)
                     })
 
+            let decide key decision =
+                control (SessionCommand.Approve(key, decision)) key
+                state <- TuiState.stream state
+
             let reportBatchFailures id (failures: ResizeArray<string * string>) () =
                 if state.meta.id = id then
                     let mutable deciding = state.deciding
@@ -576,6 +615,7 @@ module Interactive =
                     tell "Still processing the previous command."
                 else
                     let submitted = state
+                    let target = TuiState.presentedApproval submitted draftApproval
 
                     let apply result =
                         busy <- false
@@ -584,6 +624,7 @@ module Interactive =
                         | Error message ->
                             if not shortcut && state.editor.Length = 0 then
                                 state <- TuiState.edit submitted.editor state
+                                draftApproval <- target
 
                             if not shortcut && state.images.IsEmpty then
                                 state <- { state with images = submitted.images }
@@ -594,8 +635,13 @@ module Interactive =
 
                             match effect with
                             | CommandEffect.Sent -> ()
+                            | CommandEffect.Decide decision ->
+                                match TuiState.presentedApproval state target with
+                                | Some shown -> decide shown.approvalId decision
+                                | None when state.approvalOrder.IsEmpty -> tell "No pending approval."
+                                | None -> tell "Review the current approval and enter the command again."
                             | CommandEffect.Switch snapshot ->
-                                committed <- None
+                                invalidateApprovals ()
                                 state <- TuiState.create snapshot state.prefs |> TuiState.edit state.editor
 
                                 state <-
@@ -615,8 +661,16 @@ module Interactive =
                                 | Some agent ->
                                     tell $"Following root and {TuiState.agentLabel state.history.activeChildren agent}."
                                 | None -> tell "Following root only."
-                            | CommandEffect.Draft text -> state <- TuiState.edit (TextEditor text) state
-                            | CommandEffect.Paste text -> state <- TuiState.edit (state.editor.Insert text) state
+                            | CommandEffect.Draft text ->
+                                if draftApproval.IsNone then
+                                    draftApproval <- TuiState.presentedApproval state committed
+
+                                state <- TuiState.edit (TextEditor text) state
+                            | CommandEffect.Paste text ->
+                                if draftApproval.IsNone then
+                                    draftApproval <- TuiState.presentedApproval state committed
+
+                                state <- TuiState.edit (state.editor.Insert text) state
                             | CommandEffect.Attach image ->
                                 state <-
                                     { state with
@@ -657,13 +711,16 @@ module Interactive =
                             })
 
                     let suspend () =
-                        committed <- None
+                        invalidateApprovals ()
                         app.Suspend work
 
                     let started, next = beginCommand line shortcut submitted suspend background
 
                     busy <- started
                     state <- next
+
+                    if started && not shortcut then
+                        draftApproval <- None
 
             let mutable completing = false
 
@@ -689,6 +746,11 @@ module Interactive =
                     | UiAction.Edit editor ->
                         interruptAt <- 0L
 
+                        if editor.Length = 0 then
+                            draftApproval <- None
+                        elif state.editor.Length = 0 || draftApproval.IsNone then
+                            draftApproval <- TuiState.presentedApproval state committed
+
                         state <- TuiState.edit editor state
                     | UiAction.Submit ->
                         let text = state.editor.Text
@@ -706,9 +768,7 @@ module Interactive =
                             }
                     | UiAction.Decide decision ->
                         match TuiState.actionable state committed with
-                        | Some shown ->
-                            control (SessionCommand.Approve(shown.approvalId, decision)) shown.approvalId
-                            state <- TuiState.stream state
+                        | Some shown -> decide shown.approvalId decision
                         | None -> ()
                     | UiAction.DecideBatch decision ->
                         let id = state.meta.id

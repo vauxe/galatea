@@ -268,7 +268,6 @@ let private client (http: HttpClient) local : ServerClient =
             createSession = fun s ct -> post "sessions" (json SessionCreate.write (outgoing s)) Api.summary ct
             deleteSession = fun id ct -> send HttpMethod.Delete (session id) None ignore ct
             sendCommand = fun id cmd ct -> post (session id + "/command") (json Api.writeCommand cmd) Api.reply ct
-            getBoard = fun id after ct -> get (cursor id "board" after) Api.board ct
             getHistory = fun id after ct -> get (cursor id "history" after) Api.history ct
             getRun = fun id runId ct -> get (session id + "/runs/" + segment runId) Api.runState ct
             uploadMedia =

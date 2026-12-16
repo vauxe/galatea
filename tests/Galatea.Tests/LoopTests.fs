@@ -114,6 +114,34 @@ let private driver =
                     (Message.Prompt(User, "steer", [ media ]))
                     "next request"
             }
+            testTask "a steer after final text resets truncation and identical failure streaks" {
+                let failed id = calls [ read id ]
+
+                let s =
+                    Scenario(
+                        [ input "start" ],
+                        [
+                            failed "a"
+                            failed "b"
+                            truncated
+                            truncated
+                            doneTurn
+                            truncated
+                            failed "c"
+                            doneTurn
+                        ]
+                    )
+
+                let drain mode =
+                    if mode = DrainMode.FinishIfEmpty && s.Requests.Length = 5 then
+                        [ User, "next", [] ]
+                    else
+                        []
+
+                let! outcome = s.Run({ s.Ports with drainInputs = drain })
+                Expect.equal outcome (Outcome.Finished "done") "new response"
+                Expect.equal s.Notices.Length 3 "only continuation notices"
+            }
             testTask "two continuation notices then fail on the third truncation" {
                 let s = Scenario([ input "start" ], List.replicate 3 truncated)
                 let! outcome = s.Run()

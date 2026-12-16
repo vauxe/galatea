@@ -149,7 +149,7 @@ let resolveApiKey home (p: ProviderConfig) =
             Some k
         | _ ->
             raise (
-                InvalidDataException $"Missing or invalid API key for '{p.name}'. Set keyFile, apiKeyEnv or apiKey."
+                InvalidDataException $"Missing or invalid API key for '{p.name}'. Set key_file, apiKeyEnv or apiKey."
             ))
 
 type private ImageWindowExceeded() =
@@ -481,36 +481,31 @@ let private streamResult response started decoder ct =
 
 let private send runtime (request: HttpRequestMessage) started decoder (ct: CancellationToken) =
     task {
-        do! runtime.gate.WaitAsync ct
+        use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
+        deadline.CancelAfter(TimeSpan.FromMinutes 5.)
+        let token = deadline.Token
 
-        try
-            use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
-            deadline.CancelAfter(TimeSpan.FromMinutes 5.)
-            let token = deadline.Token
+        use! response =
+            runtime.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
 
-            use! response =
-                runtime.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+        let status = int response.StatusCode
 
-            let status = int response.StatusCode
+        if status = 429 || status >= 500 then
+            let delay =
+                match response.Headers.RetryAfter with
+                | null -> TimeSpan.Zero
+                | value -> value.Delta.GetValueOrDefault(value.Date.GetValueOrDefault() - DateTimeOffset.UtcNow)
 
-            if status = 429 || status >= 500 then
-                let delay =
-                    match response.Headers.RetryAfter with
-                    | null -> TimeSpan.Zero
-                    | value -> value.Delta.GetValueOrDefault(value.Date.GetValueOrDefault() - DateTimeOffset.UtcNow)
+            return Transient delay
+        else
+            use! stream = response.Content.ReadAsStreamAsync token
 
-                return Transient delay
+            if response.IsSuccessStatusCode then
+                return! streamResult stream started decoder token
             else
-                use! stream = response.Content.ReadAsStreamAsync token
-
-                if response.IsSuccessStatusCode then
-                    return! streamResult stream started decoder token
-                else
-                    let buffer = Array.zeroCreate<byte> 65536
-                    let! n = stream.ReadAtLeastAsync(buffer.AsMemory(), buffer.Length, false, token)
-                    return Complete(Error(classify status (Encoding.UTF8.GetString(buffer, 0, n))))
-        finally
-            runtime.gate.Release() |> ignore
+                let buffer = Array.zeroCreate<byte> 65536
+                let! n = stream.ReadAtLeastAsync(buffer.AsMemory(), buffer.Length, false, token)
+                return Complete(Error(classify status (Encoding.UTF8.GetString(buffer, 0, n))))
     }
 
 let private execute runtime resolve prepare model (ct: CancellationToken) =
@@ -523,16 +518,21 @@ let private execute runtime resolve prepare model (ct: CancellationToken) =
             match resolved with
             | Error msg -> return Complete(Error(InferError.Other msg))
             | Ok(req: ProviderRequest) ->
-                let path, headers, body, decoder = prepare req
-                use message = new HttpRequestMessage(HttpMethod.Post, req.model.baseUrl + path)
-                message.Content <- new ByteArrayContent(body)
-                (nonNull message.Content).Headers.ContentType <- Headers.MediaTypeHeaderValue "application/json"
-                message.Headers.Accept.Add(Headers.MediaTypeWithQualityHeaderValue "text/event-stream")
+                do! runtime.gate.WaitAsync ct
 
-                for (name: string), (value: string) in headers do
-                    message.Headers.Add(name, value)
+                try
+                    let path, headers, body, decoder = prepare req
+                    use message = new HttpRequestMessage(HttpMethod.Post, req.model.baseUrl + path)
+                    message.Content <- new ByteArrayContent(body)
+                    (nonNull message.Content).Headers.ContentType <- Headers.MediaTypeHeaderValue "application/json"
+                    message.Headers.Accept.Add(Headers.MediaTypeWithQualityHeaderValue "text/event-stream")
 
-                return! send runtime message (fun () -> started) decoder ct
+                    for (name: string), (value: string) in headers do
+                        message.Headers.Add(name, value)
+
+                    return! send runtime message (fun () -> started) decoder ct
+                finally
+                    runtime.gate.Release() |> ignore
         with
         | :? ImageWindowExceeded as ex -> return Complete(Error(InferError.ContextLimit ex.Message))
         | :? OperationCanceledException when not ct.IsCancellationRequested ->

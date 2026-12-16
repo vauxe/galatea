@@ -24,7 +24,7 @@ open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 
 module Protocol =
-    let version = 2
+    let version = 3
 
     let canUpgrade binaryHash (info: HealthInfo) =
         not info.hasTcpListener
@@ -244,9 +244,6 @@ module private Http =
                 ctx.Response.StatusCode <- 204
             })
 
-        get "sessions/{id}/board" (fun ctx ->
-            respond ctx Api.writeBoard (engine.GetBoard(id ctx, after ctx, ctx.RequestAborted)))
-
         get "sessions/{id}/history" (fun ctx ->
             respond ctx Api.writeHistory (engine.GetHistory(id ctx, after ctx, ctx.RequestAborted)))
 
@@ -368,7 +365,7 @@ module internal ServerSocket =
             File.Delete tmp
             reraise ()
 
-module private Listener =
+module internal Listener =
     let bearer home tokenFile token =
         let path =
             Path.GetFullPath(defaultArg tokenFile (Path.Combine(home, "server.token")))
@@ -410,6 +407,7 @@ module private Listener =
 
         builder.WebHost.ConfigureKestrel(fun options ->
             options.AddServerHeader <- false
+            options.Limits.MaxConcurrentConnections <- Nullable 8192L
             options.Limits.MaxRequestBodySize <- Nullable(int64 Api.jsonLimit)
             options.ListenHandle(uint64 socket.Handle, Action<_> http1)
 

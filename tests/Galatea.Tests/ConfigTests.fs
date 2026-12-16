@@ -26,6 +26,14 @@ let tests =
                                 (string parent)
                     }
 
+                    test "only key_file selects a provider key file" {
+                        let config =
+                            Config.parseConfig """{"providers":[{"name":"test","kind":"openai","keyFile":"old"}]}"""B
+                            |> ok
+
+                        Expect.isNone config.providers.Head.keyFile "camel case ignored"
+                    }
+
                     test "round trips all providers, model, hooks, limits and MCP transports" {
                         let provider kind =
                             {

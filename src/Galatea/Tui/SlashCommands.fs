@@ -14,6 +14,7 @@ open Galatea.Terminal
 [<RequireQualifiedAccess>]
 type internal CommandEffect =
     | Sent
+    | Decide of ApprovalDecision
     | Info of string
     | Panel of TranscriptKind * title: string * body: string
     | Switch of HistorySnapshot
@@ -38,16 +39,16 @@ type internal LocalActions =
 
 module internal SlashCommands =
     let private agentsUsage =
-        "/agents [filter] [page] | steer <target|all> <message> | kill <target> | focus <target|off> | stop <id>"
+        "/agents [filter] [page] | steer <target> <message> | kill <target> | focus <target|off> | stop <id>"
 
     let private sections =
         [
             "Sessions", "/new /clear /resume [id] /fork [seq] /rewind [seq] /rename title /exit [stop] /quit"
             "Settings",
             "/plan [on|off] /compact [focus] /model [name] /autonomy [auto|full|ask] /add-dir [--ro] path /config /setup"
+            "Approvals", "/approve /deny /answer <questionId> <answer>"
             "Inspect", "/status /context /note /memory /diff /search query /procs [kill id]"
             "Agents", agentsUsage + "\n         target = child name or session ID prefix"
-            "Board", "/board [@all|@name ...] [text]"
             "Schedules",
             "/schedules [list | add --id id --once time prompt | add --id id --cron \"expr\" prompt | remove id | run id]"
             "Compose", "/btw question /review [focus] /editor /copy /paste [image] /<skill-name> [args]"
@@ -80,23 +81,6 @@ module internal SlashCommands =
             text, ""
         else
             text[.. i - 1], text[i + 1 ..].TrimStart()
-
-    let private boardPost (args: string) =
-        let names = ResizeArray<string>()
-        let mutable i = 0
-
-        while i < args.Length && args[i] = '@' do
-            let start = i + 1
-
-            while i < args.Length && not (Char.IsWhiteSpace args[i]) do
-                i <- i + 1
-
-            names.Add(args.Substring(start, i - start))
-
-            while i < args.Length && Char.IsWhiteSpace args[i] do
-                i <- i + 1
-
-        SessionCommand.BoardPost(List.ofSeq names, args.Substring i)
 
     let private parse (line: string) = split (line.Trim())
 
@@ -282,7 +266,6 @@ module internal SlashCommands =
                            | CommandReply.Started _
                            | CommandReply.Accepted -> " · shared"
                            | CommandReply.Refused e -> " · " + e
-                           | CommandReply.BoardPosted _
                            | CommandReply.Answer _
                            | CommandReply.Forked _ -> " · unexpected reply")
 
@@ -401,7 +384,7 @@ module internal SlashCommands =
                 for path, ro in m.addDirs do
                     yield $"Directory {path} · read-only {ro}"
                 yield
-                    $"Children {h.activeChildren.Length} · processes {h.activeProcs.Length} · approvals {h.pendingApprovals.Count}"
+                    $"Children {h.activeChildren.Length} · processes {h.activeProcs.Length} · approvals {h.pendingApprovals.Count} · questions {h.pendingQuestions.Count}"
             ]
 
     let private context (h: HistorySnapshot) =
@@ -532,20 +515,6 @@ module internal SlashCommands =
                 | CommandReply.Accepted -> return Ok CommandEffect.Sent
                 | CommandReply.Refused e -> return Error e
                 | CommandReply.Forked summary -> return! switch summary
-                | CommandReply.BoardPosted(entry, notified, offline) ->
-                    let recipients =
-                        if notified.IsEmpty then
-                            "none"
-                        else
-                            String.concat ", " notified
-
-                    let missed =
-                        if offline.IsEmpty then
-                            ""
-                        else
-                            " · offline " + String.concat ", " offline
-
-                    return info $"Board #{entry.seq} · notified {recipients}{missed}"
                 | CommandReply.Answer answer ->
                     return Ok(CommandEffect.Panel(AssistantMessage, "Aside · " + args, answer))
             }
@@ -632,25 +601,24 @@ module internal SlashCommands =
                 return! setting (Setting.AddDir(Path.GetFullPath(path, m.cwd), ro))
             | "/config", "" -> return! configure env ct
             | "/setup", "" -> return! setup env ct
+            | "/answer", _ ->
+                let questionId, answer = split args
+
+                if answer = "" then
+                    return Error "Usage: /answer <questionId> <answer>"
+                elif not (h.pendingQuestions.ContainsKey questionId) then
+                    return Error "No such pending question."
+                else
+                    return! run (SessionCommand.AnswerQuestion(questionId, answer))
+            | ("/approve" | "/deny"), "" ->
+                let decision = if verb = "/approve" then Approve else Deny None
+                return Ok(CommandEffect.Decide decision)
             | "/status", "" -> return info (status s)
             | "/context", "" -> return info (context h)
             | "/note", "" -> return info (defaultArg h.latestNote "No note.")
             | ("/memory" | "/diff"), _ when env.remote ->
                 return Error $"{verb} is local-only and unavailable with --remote."
             | "/memory", "" -> return info (memory env.home m.cwd)
-            | "/board", "" ->
-                let! posts = client.getBoard m.id 0L ct
-
-                let body =
-                    match posts with
-                    | [] -> "No board posts."
-                    | entries ->
-                        entries
-                        |> List.map (fun e -> Cli.boardTitle e + "\n" + e.text)
-                        |> String.concat "\n\n"
-
-                return Ok(CommandEffect.Panel(TranscriptKind.Notice, "Board", body))
-            | "/board", _ -> return! run (boardPost args)
             | "/agents", _ ->
                 let op, tail = split args
                 let target, message = split tail
@@ -662,8 +630,6 @@ module internal SlashCommands =
                     match resolve tail roots with
                     | Ok root -> return! send root.meta.id SessionCommand.Cancel
                     | Error e -> return Error e
-                | "steer" when target = "all" && message <> "" ->
-                    return! run (SessionCommand.BoardPost([ "all" ], message))
                 | "focus" when tail = "off" -> return Ok(CommandEffect.FocusAgent None)
                 | ("steer" | "kill" | "focus") when target <> "" && (op = "steer") = (message <> "") ->
                     match resolveChild target h.activeChildren with

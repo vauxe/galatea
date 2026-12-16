@@ -85,7 +85,83 @@ let tests =
     testList
         "integration.agents"
         [
-            testCaseTask "1024 concurrent children receive board and parent messages before Wait All"
+            testCaseTask "a full child queue refuses send immediately and still accepts cancellation"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let mutable push = fun (_: ChildCommand) -> Delivery.Closed
+
+                    let run _ (_: ChildControl) (token: CancellationToken) =
+                        task {
+                            do! Task.Delay(Timeout.Infinite, token)
+                            return Outcome.Cancelled
+                        }
+
+                    use tree =
+                        new AgentTree(
+                            tmp.Root,
+                            env,
+                            session tmp,
+                            0,
+                            [],
+                            run,
+                            (fun _ send -> push <- send.Push),
+                            ignore,
+                            ct
+                        )
+
+                    let! created = tree.Spawn(spawn "busy")
+                    Expect.isOk created "launched with one queued input"
+
+                    for _ in 2 .. Agents.steerCapacity do
+                        Expect.equal (push (ChildCommand.Steer "notice")) Delivery.Accepted "fill"
+
+                    Expect.equal (push (ChildCommand.Steer "extra")) Delivery.QueueFull "user backpressure"
+
+                    try
+                        let! refused = tree.Send("busy", "extra").WaitAsync(TimeSpan.FromSeconds 1.)
+                        Expect.equal refused (Error "Child steering queue full.") "no wait or cold launch"
+                        Expect.equal (tree.Active().Length) 1 "run still alive"
+                    finally
+                        push ChildCommand.Cancel |> ignore
+
+                    let! ended = wait tree WaitMode.All
+                    Expect.equal ended [ "busy", Outcome.Cancelled ] "cancellation bypasses queue"
+                }
+
+            testCaseTask "the root child limit covers spawn and cold send and returns slots on exit"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = session tmp
+                    let index = Agents.childIndex tmp.Root root.id
+
+                    let run _ (_: ChildControl) _ =
+                        Task.FromResult(Outcome.Finished "done")
+
+                    use tree =
+                        new AgentTree(tmp.Root, env, root, 0, [], run, (fun _ _ -> ()), ignore, ct, index = index)
+
+                    let! initial = tree.Spawn(spawn "known")
+                    Expect.isOk initial "spawn"
+                    let! _ = wait tree WaitMode.All
+
+                    for _ in 1 .. Agents.maxActiveChildren do
+                        Expect.isTrue (index.tryReserve ()) "root capacity available"
+
+                    let! full = tree.Spawn(spawn "new")
+                    let! cold = tree.Send("known", "wake")
+                    Expect.equal full (Error "Active child limit reached.") "spawn refused"
+                    Expect.equal cold (Error "Active child limit reached.") "cold send refused"
+                    index.release ()
+                    let! next = tree.Spawn(spawn "new")
+                    Expect.isOk next "retry after slot released"
+                    let! _ = wait tree WaitMode.All
+                    let! woke = tree.Send("known", "retry")
+                    Expect.isOk woke "reused after completion"
+                }
+
+            testCaseTask "1024 concurrent children receive user and parent messages before Wait All"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
@@ -94,8 +170,8 @@ let tests =
                     let deadline = TimeSpan.FromSeconds 30.
                     let ready, release = signal<unit>(), signal<unit>()
                     let mutable started = 0
-                    let controls = Collections.Generic.Dictionary<string, ChildCommand -> bool>()
-                    let register (m: SessionMeta) push = controls.Add(m.title, push)
+                    let controls = Collections.Generic.Dictionary<string, ChildCommand -> Delivery>()
+                    let register (m: SessionMeta) (control: ChildControl) = controls.Add(m.title, control.Push)
 
                     let run (m: SessionMeta) (child: ChildControl) (token: CancellationToken) =
                         task {
@@ -108,7 +184,12 @@ let tests =
                                 ready.SetResult()
 
                             do! release.Task.WaitAsync token
-                            Expect.equal (drain DrainMode.Continue) [ "broadcast"; "[from parent]: ping" ] m.title
+
+                            Expect.equal
+                                (drain DrainMode.Continue)
+                                [ "[from user]: broadcast"; "[from parent]: ping" ]
+                                m.title
+
                             let! _ = writer.Append(Event.ModelTurn(TurnContent.FinalText [], None))
                             return Outcome.Finished input
                         }
@@ -128,7 +209,7 @@ let tests =
                     let waiting = tree.Wait(None, WaitMode.All, None, ct)
 
                     for name in names do
-                        Expect.isTrue (controls[name](ChildCommand.Board "broadcast")) name
+                        Expect.equal (controls[name](ChildCommand.Steer "broadcast")) Delivery.Accepted name
                         let! sent = tree.Send(name, "ping")
                         ok sent
 
@@ -144,6 +225,34 @@ let tests =
 
                     Expect.isEmpty (tree.Active()) "all joined"
                     printfn "1024 concurrent children from spawn through Wait All in %d ms" timer.ElapsedMilliseconds
+                }
+
+            testCaseTask "a child metadata exception rolls back the checkout and frees its reservation"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = session tmp
+                    do! initRepo root.cwd
+
+                    let run _ _ _ =
+                        Task.FromResult(Outcome.Finished "done")
+
+                    use tree = new AgentTree(tmp.Root, env, root, 0, [], run, ct)
+
+                    let req =
+                        { spawn "worker" with
+                            worktree = true
+                            model = Some(String('x', 1048576))
+                        }
+
+                    do!
+                        Galatea.TestSupport.throwsTask<ArgumentException>
+                            (fun () -> task { let! _ = tree.Spawn req in return () })
+                            "metadata exceeds the limit"
+
+                    Expect.isEmpty (Directory.GetDirectories(tmp.Path "worktrees")) "no leaked checkout"
+                    let! retry = tree.Spawn(spawn "worker")
+                    Expect.isOk retry "name released"
                 }
 
             testCaseTask "parallel worktree adds reserve names without blocking live siblings or stop"
@@ -200,6 +309,10 @@ exec git "$@"
 
                         do! TestSupport.waitUntil timeout bothStarted "both git worktree adds started"
                         Expect.equal (Directory.GetDirectories(tmp.Path "worktrees")).Length 2 "checkouts exist"
+
+                        for checkout in Directory.GetDirectories(tmp.Path "worktrees") do
+                            File.WriteAllText(Path.Combine(checkout, "unpublished"), "dirty")
+
                         let! sent = tree.Send("live", "ping").WaitAsync timeout
                         ok sent
                         Expect.equal (tree.Active()) [ "live", (ok live).id ] "only existing sibling visible"
@@ -591,11 +704,11 @@ exec /bin/sleep 30
                     Expect.equal (Journal.readEntries (tmp.Path("sessions/" + id)) |> ok |> List.length) 6 "same id"
                 }
 
-            testCaseTask "child board and user steering at FinalText share one loop and step limit"
+            testCaseTask "child user steering at FinalText share one loop and step limit"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
-                    let mutable push = fun (_: ChildCommand) -> false
+                    let mutable push = fun (_: ChildCommand) -> Delivery.Closed
                     let mutable launches = 0
                     let s = Fixtures.Scenario([], [ Fixtures.final "first"; Fixtures.final "second" ])
 
@@ -606,17 +719,17 @@ exec /bin/sleep 30
                             if mode = DrainMode.FinishIfEmpty then
                                 let command =
                                     if s.Requests.Length = 1 then
-                                        ChildCommand.Board "board"
+                                        ChildCommand.Steer "early"
                                     else
                                         ChildCommand.Steer "late"
 
-                                Expect.isTrue (push command) "still accepting until final drain"
+                                Expect.equal (push command) Delivery.Accepted "still accepting until final drain"
 
                             child.Drain mode |> List.map (fun text -> Notice, text, [])
 
                         s.Run({ s.Ports with drainInputs = inputs }, maxSteps = 2, ct = token)
 
-                    let register _ control = push <- control
+                    let register _ (control: ChildControl) = push <- control.Push
 
                     use tree =
                         new AgentTree(tmp.Root, env, session tmp, 0, [], run, register, ignore, ct)
@@ -626,9 +739,14 @@ exec /bin/sleep 30
                     let! completed = wait tree WaitMode.All
                     Expect.equal completed [ "worker", Outcome.Exhausted ] "no fresh step budget"
                     Expect.equal launches 1 "single run"
-                    Expect.equal s.Notices [ "worker"; "board"; "[from user]: late" ] "accepted in order"
-                    Expect.equal (List.last s.Requests[1].messages) (Message.Prompt(Notice, "board", [])) "delivered"
-                    Expect.isFalse (push (ChildCommand.Board "offline")) "closed on exhaustion"
+                    Expect.equal s.Notices [ "worker"; "[from user]: early"; "[from user]: late" ] "accepted in order"
+
+                    Expect.equal
+                        (List.last s.Requests[1].messages)
+                        (Message.Prompt(Notice, "[from user]: early", []))
+                        "delivered"
+
+                    Expect.equal (push (ChildCommand.Steer "offline")) Delivery.Closed "closed on exhaustion"
                 }
 
             testCaseTask "send waits for a linked cancellation even before the child closes its queue"
@@ -1006,8 +1124,11 @@ exec /bin/sleep 30
 
                     File.Delete dirty
                     let! legacy = Agents.cleanup tmp.Root { tree with baseRepo = parent.cwd } env
-                    ok legacy
-                    Expect.isFalse (Directory.Exists child.cwd) "legacy cleanup rediscovers main"
+                    Expect.isError legacy "missing base repository"
+                    Expect.isTrue (Directory.Exists child.cwd) "no fallback removal"
+                    let! removed = Agents.cleanup tmp.Root tree env
+                    ok removed
+                    Expect.isFalse (Directory.Exists child.cwd) "removed via recorded repository"
                     let! resumed = children.Send("child", "resume")
                     ok resumed
                     let! _ = wait children WaitMode.All

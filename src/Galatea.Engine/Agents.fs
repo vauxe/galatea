@@ -39,7 +39,54 @@ open Galatea
 type internal ChildCommand =
     | Cancel
     | Steer of string
-    | Board of string
+
+[<RequireQualifiedAccess>]
+type internal Delivery =
+    | Accepted
+    | QueueFull
+    | Closed
+
+[<RequireQualifiedAccess>]
+type internal NotificationStatus =
+    | Delivered
+    | QueueFull
+    | Offline
+
+[<RequireQualifiedAccess>]
+type internal NotificationReceipt =
+    | Direct of NotificationStatus
+    | Broadcast of delivered: int * queueFull: int
+
+type internal AgentNotice =
+    {
+        seq: int64
+        senderId: SessionId
+        path: string
+        summary: string
+    }
+
+module internal Notifications =
+    let capacity = 64
+    type Inbox = Dictionary<struct (SessionId * string), AgentNotice>
+
+    // The session gate orders sequence allocation, replacement and inbox detachment.
+    let enqueue (inbox: Inbox) notice =
+        let key = struct (notice.senderId, notice.path)
+
+        if inbox.Count >= capacity && not (inbox.ContainsKey key) then
+            NotificationStatus.QueueFull
+        else
+            inbox[key] <- notice
+            NotificationStatus.Delivered
+
+    let drain (inbox: Inbox) : (InputSource * string * MediaRef list) list =
+        let notices = Array.zeroCreate<AgentNotice> inbox.Count
+        inbox.Values.CopyTo(notices, 0)
+        Array.sortInPlaceBy _.seq notices
+
+        notices
+        |> Array.map (fun n -> Notice, $"[notify #{n.seq} from {n.senderId}] {n.path}: {n.summary}", [])
+        |> Array.toList
 
 type internal ChildIndex = ConcurrentDictionary<struct (SessionId * string), SessionId * WorktreeInfo option>
 
@@ -48,10 +95,15 @@ type internal ChildIndexCache =
     {
         get: unit -> ChildIndex
         tryCached: unit -> ChildIndex option
+        tryReserve: unit -> bool
+        release: unit -> unit
     }
 
 module Agents =
     let maxDepth = 2
+
+    let internal maxActiveChildren = 2048
+    let internal steerCapacity = 4096
     let internal memoryTool = "memory"
     let internal askUserTool = "ask_user"
     let internal rootOnly = Set.ofList [ memoryTool; askUserTool ]
@@ -94,6 +146,7 @@ module Agents =
     let internal childIndex home rootId =
         let gate = Lock()
         let mutable cached: ChildIndex option = None
+        let mutable active = 0
 
         let get () =
             Sync.withLock gate (fun () ->
@@ -107,6 +160,15 @@ module Agents =
         {
             get = get
             tryCached = fun () -> Sync.withLock gate (fun () -> cached)
+            tryReserve =
+                fun () ->
+                    Sync.withLock gate (fun () ->
+                        if active >= maxActiveChildren then
+                            false
+                        else
+                            active <- active + 1
+                            true)
+            release = fun () -> Sync.withLock gate (fun () -> active <- active - 1)
         }
 
     let internal resolveDirectory cwd path =
@@ -121,7 +183,7 @@ module Agents =
     let internal directory cwd path =
         resolveDirectory cwd path |> Result.bind requireDirectory
 
-    let private git cwd env args ct =
+    let private gitWith admission cwd env args ct =
         task {
             let flags =
                 [
@@ -135,7 +197,8 @@ module Agents =
                 ]
 
             let! result =
-                Process.runDirect
+                Process.runDirectWith
+                    admission
                     {
                         command = "git"
                         args = flags @ args
@@ -156,6 +219,8 @@ module Agents =
             | Ok r when r.truncated -> return Error "Git output truncated."
             | Ok r -> return Ok((Encoding.UTF8.GetString r.stdout).TrimEnd())
         }
+
+    let private git = gitWith Spawn.Admission.Immediate
 
     let internal probeGitWorktree cwd hostEnv ct =
         task {
@@ -264,7 +329,7 @@ module Agents =
 
             match status, owner with
             | Ok "", None -> return true
-            | Ok "", Some tree when tree.baseCommit <> "" ->
+            | Ok "", Some tree ->
                 let! ahead =
                     git path hostEnv [ "rev-list"; "--count"; tree.baseCommit + "..HEAD"; "--" ] ct
 
@@ -331,12 +396,7 @@ module Agents =
                 if not ready then
                     return Ok false
                 else
-                    // Legacy children may name a parent checkout that has already been reaped.
-                    let! repo =
-                        match owner with
-                        | Some tree when not (Directory.Exists tree.baseRepo) -> mainWorktree path env ct
-                        | Some tree -> Task.FromResult(Ok tree.baseRepo)
-                        | None -> Task.FromResult(Ok path)
+                    let cwd = owner |> Option.map _.baseRepo |> Option.defaultValue path
 
                     let args =
                         [
@@ -348,13 +408,23 @@ module Agents =
                             path
                         ]
 
-                    match repo with
+                    let admission =
+                        if force then
+                            Spawn.Admission.Cleanup
+                        else
+                            Spawn.Admission.Immediate
+
+                    match! gitWith admission cwd env args ct with
                     | Error e -> return Error e
-                    | Ok cwd ->
-                        match! git cwd env args ct with
-                        | Error e -> return Error e
-                        | Ok _ when Directory.Exists path -> return Error "Worktree remains."
-                        | Ok _ -> return Ok true
+                    | Ok _ when Directory.Exists path -> return Error "Worktree remains."
+                    | Ok _ -> return Ok true
+        }
+
+    let internal rollbackWorktree home (tree: WorktreeInfo) env =
+        task {
+            match! remove home tree.path (Some tree) env true CancellationToken.None with
+            | Ok _ -> ()
+            | Error reason -> raise (IOException $"Failed to roll back worktree '{tree.path}': {reason}")
         }
 
     let pruneWorktree home path owner env ct = remove home path owner env false ct
@@ -415,12 +485,19 @@ module Agents =
                             // Only this unpublished GUID can be discarded even if Git left a partial checkout.
                             let rollback () =
                                 task {
-                                    let! removed = remove home path (Some tree) hostEnv true CancellationToken.None
+                                    let! removed = remove home tree.path (Some tree) hostEnv true CancellationToken.None
 
                                     if Result.isError removed && managed home path && Directory.Exists path then
                                         Storage.protect (fun () -> Directory.Delete(path, true)) |> ignore
 
-                                    let! _ = runGit [ "worktree"; "prune" ] CancellationToken.None
+                                    let! _ =
+                                        gitWith
+                                            Spawn.Admission.Cleanup
+                                            resolved
+                                            hostEnv
+                                            [ "worktree"; "prune" ]
+                                            CancellationToken.None
+
                                     ()
                                 }
 
@@ -511,31 +588,25 @@ module Agents =
                 | None -> fresh ()
                 | Some cut -> Journal.forkWith neutralize home parent.id cut meta |> Result.map ignore)
 
-type private ChildInput =
-    | Direct of string
-    | BoardNotice of string
-
 [<NoEquality; NoComparison>]
 type internal ChildControl =
     private
         {
             gate: Lock
-            steer: Queue<ChildInput>
+            steer: Queue<string>
             cts: CancellationTokenSource
             mutable closed: bool
         }
 
     // All queue access and admission decisions share gate.
     member child.Accepting = not child.closed && not child.cts.IsCancellationRequested
+    member child.Online = Sync.withLock child.gate (fun () -> child.Accepting)
     member child.Close() = child.closed <- true
 
-    member private child.Read(includeBoard) =
+    member private child.Read() =
         [
             while child.steer.Count > 0 do
-                match child.steer.Dequeue() with
-                | Direct text -> yield text
-                | BoardNotice text when includeBoard -> yield text
-                | BoardNotice _ -> ()
+                yield child.steer.Dequeue()
         ]
 
     member child.Drain mode =
@@ -543,33 +614,34 @@ type internal ChildControl =
             if mode = DrainMode.FinishIfEmpty && child.steer.Count = 0 then
                 child.Close()
 
-            child.Read true)
+            child.Read())
 
     member child.CloseAndDrain() =
         Sync.withLock child.gate (fun () ->
             child.Close()
-            // Unconsumed notifications are already durable in the root board.
-            child.Read false)
+            child.Read())
 
-    member private child.TryAccept action =
+    member child.Send input =
         Sync.withLock child.gate (fun () ->
-            if child.Accepting then
-                action ()
-                true
+            if not child.Accepting then
+                Delivery.Closed
+            elif child.steer.Count >= Agents.steerCapacity then
+                Delivery.QueueFull
             else
-                false)
-
-    member child.Send text =
-        child.TryAccept(fun () -> child.steer.Enqueue(Direct text))
+                child.steer.Enqueue input
+                Delivery.Accepted)
 
     member child.Push command =
-        child.TryAccept(fun () ->
-            match command with
-            | ChildCommand.Board message -> child.steer.Enqueue(BoardNotice message)
-            | ChildCommand.Steer text -> child.steer.Enqueue(Direct("[from user]: " + text))
-            | ChildCommand.Cancel ->
-                child.Close()
-                Sync.observeFault (child.cts.CancelAsync()))
+        match command with
+        | ChildCommand.Steer text -> child.Send("[from user]: " + text)
+        | ChildCommand.Cancel ->
+            Sync.withLock child.gate (fun () ->
+                if child.Accepting then
+                    child.Close()
+                    Sync.observeFault (child.cts.CancelAsync())
+                    Delivery.Accepted
+                else
+                    Delivery.Closed)
 
 [<NoEquality; NoComparison>]
 type private ChildRun =
@@ -590,7 +662,7 @@ type AgentTree
         depth: int,
         catalog: CatalogEntry list,
         run: SessionMeta -> ChildControl -> CancellationToken -> Task<Outcome>,
-        register: SessionMeta -> (ChildCommand -> bool) -> unit,
+        register: SessionMeta -> ChildControl -> unit,
         unregister: string -> unit,
         ct: CancellationToken,
         ?index: ChildIndexCache
@@ -651,24 +723,42 @@ type AgentTree
     let cleanupChild childId tree =
         Agents.cleanupChild home hostEnv childId (fun m -> m.worktree = Some tree) tree
 
+    // The root index is shared by every depth. Reserve before checkout or resume,
+    // and transfer the reservation to the launched task only on success.
+    let withSlot start =
+        task {
+            if not (knownChildren.tryReserve ()) then
+                return Error "Active child limit reached."
+            else
+                let mutable launched = false
+
+                try
+                    let! result = start ()
+                    launched <- Result.isOk result
+                    return result
+                finally
+                    if not launched then
+                        knownChildren.release ()
+        }
+
     let launch name (meta: SessionMeta) message =
         let cts = CancellationTokenSource.CreateLinkedTokenSource ct
 
         let child =
             {
                 gate = Lock()
-                steer = Queue<ChildInput>()
+                steer = Queue<string>()
                 cts = cts
                 closed = false
             }
 
-        child.steer.Enqueue(Direct message)
+        child.steer.Enqueue message
 
         let work =
             task {
                 try
                     try
-                        register meta child.Push
+                        register meta child
                         do! Task.Yield()
                         return! run meta child cts.Token
                     with
@@ -680,7 +770,10 @@ type AgentTree
                         child.Close()
                         cts.Dispose())
 
-                    unregister meta.id
+                    try
+                        unregister meta.id
+                    finally
+                        knownChildren.release ()
             }
 
         activeRuns[name] <-
@@ -769,6 +862,42 @@ type AgentTree
             launch req.name meta req.task
             meta)
 
+    let createChild index (req: SpawnRequest) cwd =
+        task {
+            let! created =
+                task {
+                    if req.worktree then
+                        try
+                            let! result = Agents.createWorktree home cwd req.name None hostEnv ct
+                            return Result.map Some result
+                        with :? OperationCanceledException when ct.IsCancellationRequested ->
+                            return Error "Parent stopped."
+                    else
+                        return Ok None
+                }
+
+            match created with
+            | Error reason -> return Error reason
+            | Ok tree ->
+                let mutable published = false
+
+                use _rollback =
+                    Sync.onDisposeAsync (fun () ->
+                        match tree with
+                        | Some t when not published -> Agents.rollbackWorktree home t hostEnv
+                        | Some _
+                        | None -> Task.CompletedTask)
+
+                return!
+                    serialize (Error "Parent stopped.") (fun () ->
+                        if stopped () then
+                            Task.FromResult(Error "Parent stopped.")
+                        else
+                            let result = registerChild index req tree
+                            published <- Result.isOk result
+                            Task.FromResult result)
+        }
+
     let spawn (req: SpawnRequest) reviewed =
         task {
             match! withChildren "Parent stopped." (fun index -> Task.FromResult(reserve index req reviewed)) with
@@ -777,33 +906,7 @@ type AgentTree
                 // The async finally reacquires changes even if Git or persistence throws.
                 use _reservation = Sync.onDisposeAsync (fun () -> releaseName req.name)
 
-                let! created =
-                    task {
-                        if req.worktree then
-                            try
-                                let! result = Agents.createWorktree home cwd req.name None hostEnv ct
-                                return Result.map Some result
-                            with :? OperationCanceledException when ct.IsCancellationRequested ->
-                                return Error "Parent stopped."
-                        else
-                            return Ok None
-                    }
-
-                let! result =
-                    serialize (Error "Parent stopped.") (fun () ->
-                        if stopped () then
-                            Task.FromResult(Error "Parent stopped.")
-                        else
-                            Task.FromResult(Result.bind (registerChild index req) created))
-
-                match result, created with
-                | Error _, Ok(Some tree) ->
-                    let! _ = Agents.cleanup home tree hostEnv
-                    ()
-                | Ok _, _
-                | Error _, (Ok None | Error _) -> ()
-
-                return result
+                return! withSlot (fun () -> createChild index req cwd)
         }
 
     new(home, hostEnv, parent, depth, catalog, run, ct) =
@@ -847,9 +950,10 @@ type AgentTree
             task {
                 let running, run = activeRuns.TryGetValue name
 
-                if running && run.control.Send text then
-                    return Ok()
-                else
+                match (if running then run.control.Send text else Delivery.Closed) with
+                | Delivery.Accepted -> return Ok()
+                | Delivery.QueueFull -> return Error "Child steering queue full."
+                | Delivery.Closed ->
                     if running then
                         let! _ = run.task
 
@@ -860,17 +964,21 @@ type AgentTree
                     match lookup index with
                     | Error e -> return Error e
                     | Ok m ->
-                        let! ready = Agents.resume home m hostEnv ct
-                        let restricted = readOnlyDirectory m.cwd
+                        return!
+                            withSlot (fun () ->
+                                task {
+                                    let! ready = Agents.resume home m hostEnv ct
+                                    let restricted = readOnlyDirectory m.cwd
 
-                        let effective =
-                            { m with
-                                readOnly = m.readOnly || parent.readOnly || restricted
-                                addDirs = parent.addDirs
-                                autonomy = Autonomy.restrict parent.autonomy m.autonomy
-                            }
+                                    let effective =
+                                        { m with
+                                            readOnly = m.readOnly || parent.readOnly || restricted
+                                            addDirs = parent.addDirs
+                                            autonomy = Autonomy.restrict parent.autonomy m.autonomy
+                                        }
 
-                        return ready |> Result.map (fun () -> launch name effective text)
+                                    return ready |> Result.map (fun () -> launch name effective text)
+                                })
             })
 
     member _.Wait(names: string list option, mode, timeoutMs: int option, ct: CancellationToken) =

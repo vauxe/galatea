@@ -35,7 +35,6 @@ let private shell cwd cmd =
             waitMs = 1000
             pty = false
             background = false
-            notifyAfterMs = None
             stallTimeoutMs = None
             env = Map.empty
             logDir = cwd
@@ -91,6 +90,7 @@ let private context (dir: TempDir) config dispatcher gate =
         workspaceRoot = dir.Dir "repo"
         addDirs = [ dir.Dir "extra", true ]
         sharedDir = dir.Dir "home/shared/one"
+        writableDir = dir.Dir "home/shared/one/root"
         callerIsSubAgent = false
         readOnly = false
         activeProcs = fun () -> []
@@ -98,6 +98,7 @@ let private context (dir: TempDir) config dispatcher gate =
         modifiedFiles = fun () -> []
         gitDirtyFiles = fun _ -> Task.FromResult(Ok [])
         filesDir = dir.Path "home/session/files"
+        auditGate = Lock()
         config = config
         reviewSemaphore = gate
         dispatcher = dispatcher
@@ -279,7 +280,10 @@ let private unitTests =
                     let cfg = config "http://localhost"
                     use dispatcher = new ProviderDispatcher(dir.Root, cfg)
                     let ctx = context dir cfg dispatcher gate
-                    let defaultHome = expand ctx.home ctx.sharedDir ctx.workspaceRoot "~/.galatea"
+
+                    let defaultHome =
+                        expand ctx.home ctx.sharedDir ctx.writableDir ctx.workspaceRoot "~/.galatea"
+
                     let alias = Directory.CreateSymbolicLink(dir.Path "repo/default", defaultHome)
 
                     let ctx =
@@ -355,84 +359,114 @@ let private integration =
     testList
         "integration.safety"
         [
-            testCaseTask "board paths use the same argument and shell.send decomposition in full autonomy"
+            testCaseTask "audit contention is isolated by session and counted in the verdict duration"
             <| fun () ->
                 task {
                     use dir = new TempDir()
                     use gate = new SemaphoreSlim(1, 1)
+                    let cfg = config "http://localhost"
+                    use dispatcher = new ProviderDispatcher(dir.Root, cfg)
+                    let first = context dir cfg dispatcher gate
 
-                    let cfg =
-                        { config "http://localhost" with
-                            autonomy = Autonomy.Full
+                    let other =
+                        { first with
+                            filesDir = dir.Path "home/other/files"
+                            auditGate = Lock()
                         }
 
+                    let run ctx =
+                        decide ctx Autonomy.Full (shell ctx.workspaceRoot "ls") ct
+
+                    let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                    use release = new ManualResetEventSlim()
+
+                    let hold =
+                        Task.Factory.StartNew(
+                            (fun () ->
+                                Galatea.Sync.withLock first.auditGate (fun () ->
+                                    ready.SetResult()
+                                    release.Wait(Fixtures.timeout) |> ignore)),
+                            TaskCreationOptions.LongRunning
+                        )
+
+                    do! ready.Task.WaitAsync Fixtures.timeout
+                    let pending = Task.Run<ReviewDecision>(fun () -> run first)
+
+                    try
+                        do!
+                            Galatea.TestSupport.waitUntil
+                                Fixtures.timeout
+                                (fun _ -> Task.FromResult(Directory.Exists first.filesDir))
+                                "first reached audit"
+
+                        let! second = run other
+                        Expect.equal second.verdict ReviewVerdict.Allow "independent audit"
+                        do! Task.Delay 40
+                        Expect.isFalse pending.IsCompleted "first still blocked"
+                    finally
+                        release.Set()
+
+                    do! hold
+                    let! slow = pending
+                    use record = JsonDocument.Parse(log first |> Array.exactlyOne)
+                    let duration = getInt64 "latencyMs" record.RootElement
+                    Expect.isGreaterThanOrEqual duration 30L "lock wait logged"
+                    Expect.isGreaterThanOrEqual slow.latencyMs duration "includes final write"
+                    Expect.equal (log other).Length 1 "separate log"
+                }
+
+            testCaseTask "shared writes are limited to the caller including aliases and shell input"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    use gate = new SemaphoreSlim(1, 1)
+                    let cfg = config "http://localhost"
                     use dispatcher = new ProviderDispatcher(dir.Root, cfg)
                     let ctx = context dir cfg dispatcher gate
+                    let peer = dir.Dir "home/shared/one/peer"
+                    Directory.CreateSymbolicLink(dir.Path "repo/alias", peer) |> ignore
                     let exec = shell ctx.workspaceRoot
-                    let path = "$GALATEA_HOME/sessions/one/board.jsonl"
 
-                    let check action =
-                        task {
-                            let! decision = decide ctx Autonomy.Full action ct
-                            let record = JsonElement.Parse(Array.last (log ctx))
-                            let denied = decision.verdict.IsDeny
+                    for autonomy in [ Autonomy.Auto; Autonomy.Full; Autonomy.Ask ] do
+                        for path in
+                            [
+                                "$GALATEA_SHARED/file"
+                                "$GALATEA_SHARED/peer/file"
+                                "alias/file"
+                                "alias"
+                                "$GALATEA_SHARED_DIR/../peer/file"
+                            ] do
+                            for action in
+                                [
+                                    ToolAction.Edit(EditRequest.Delete path)
+                                    exec ("touch " + path)
+                                    exec ("echo hi > " + path)
+                                    exec ($"echo \">\" > {path}")
+                                    exec ($"echo 'a>b' > {path}")
+                                    exec ($"printf \"x>\" > {path}")
+                                    send ctx.workspaceRoot ("echo > " + path) "sh" ""
+                                ] do
+                                let! blocked = decide ctx autonomy action ct
+                                Expect.isTrue blocked.verdict.IsDeny path
 
-                            Expect.equal
-                                (getString "source" record)
-                                (if denied then "board" else "full")
-                                "policy source"
+                            let! allowed = decide ctx autonomy (ToolAction.ReadList path) ct
+                            Expect.equal allowed.verdict ReviewVerdict.Allow path
 
-                            return denied
-                        }
+                        for action in [ shell ctx.home "rm -rf shared"; shell ctx.home "mv shared /tmp/moved" ] do
+                            let! blocked = decide ctx autonomy action ct
+                            Expect.isTrue blocked.verdict.IsDeny "bare shared operand from home"
 
-                    for cmd in
+                    let copy = exec "cat $GALATEA_SHARED/peer/file > $GALATEA_SHARED_DIR/copy"
+                    let! copied = decide ctx Autonomy.Full copy ct
+                    Expect.equal copied.verdict ReviewVerdict.Allow "read peer into own file"
+
+                    for action in
                         [
-                            $"dd of={path}"
-                            $"rm {path}*?"
-                            $"F={path}; echo fake >> \"$F\""
-                            $"cmd -f{path}"
-                            $"cmd arg:@{path},arg"
-                            "cat ~other/board.jsonl"
-                            String.replicate 1100 "x " + path
+                            ToolAction.Edit(EditRequest.Delete "$GALATEA_SHARED_DIR/file")
+                            ToolAction.Edit(EditRequest.Delete "$GALATEA_SHARED/root/file")
                         ] do
-                        let! blocked = check (exec cmd)
-                        Expect.isTrue blocked cmd
-
-                    for cmd in
-                        [
-                            "cat ./board.jsonl"
-                            "cat ~other/unrelated ./board.jsonl"
-                            String.replicate 1100 "x " + "./board.jsonl"
-                        ] do
-                        let! blocked = check (exec cmd)
-                        Expect.isFalse blocked cmd
-
-                    for launch, recent, input in
-                        [
-                            $"tee {path}", "", "data"
-                            "sh", "dd of=$GALATEA_HOME/sessions/one/bo", "ard.jsonl"
-                        ] do
-                        let! blocked = check (send ctx.workspaceRoot input launch recent)
-                        Expect.isTrue blocked "process context"
-
-                    let cwd = dir.Dir "outside"
-                    Directory.CreateSymbolicLink(dir.Path "outside/state", ctx.home) |> ignore
-                    let relative = "cat state/config.json"
-                    Expect.isOk (checkStaticHardBlock ctx (send ctx.workspaceRoot relative "sh" "")) "workspace"
-                    let action = send cwd relative "sh" ""
-                    Expect.isError (checkStaticHardBlock ctx action) "relative to process launch"
-                    let! decision = decide ctx Autonomy.Auto action ct
-                    expectAsk decision
-                    let! blocked = check (send cwd "cat state/sessions/one/board.jsonl" "sh" "")
-                    Expect.isTrue blocked "relative board path even under Full"
-
-                    let target = dir.Write "home/sessions/one/board.jsonl" ""
-                    let alias = dir.Path "repo/alias"
-                    File.CreateSymbolicLink(alias, target) |> ignore
-
-                    for path in [ path; target; alias ] do
-                        let! denied = check (ToolAction.Edit(EditRequest.Delete path))
-                        Expect.isTrue denied "journal protected even under another spelling"
+                        let! allowed = decide ctx Autonomy.Auto action ct
+                        Expect.equal allowed.verdict ReviewVerdict.Allow "owner"
                 }
 
             testCaseTask "canonical static escalation precedes shell and workspace shortcuts"
@@ -673,6 +707,31 @@ let private integration =
                         expectAsk result
                 }
 
+            scenario "large audit records remain separate after an unterminated tail"
+            <| fun dir server ctx act ->
+                task {
+                    let partial = "{\"reason\":"
+                    let path = dir.Write "home/session/files/review.log" partial
+                    let reason = String.replicate 1500 "测"
+                    let response = answer ($"""{{"verdict":"allow","reason":"{reason}"}}""")
+
+                    for _ in 1..2 do
+                        let pending = decide ctx Autonomy.Auto act ct
+                        let! _ = exchange server response
+                        let! decision = pending
+                        Expect.equal decision.verdict ReviewVerdict.Allow "recorded"
+
+                    let lines = log ctx
+                    Expect.equal lines.Length 3 "one isolated damaged line and two records"
+                    Expect.equal lines[0] partial "damaged tail preserved"
+
+                    for line in lines[1..] do
+                        Expect.isGreaterThan (Encoding.UTF8.GetByteCount line) 4096 "large record"
+                        Expect.equal (getString "reason" (JsonElement.Parse line)) reason "complete JSON"
+
+                    Expect.equal (Array.last (File.ReadAllBytes path)) 10uy "trailing newline"
+                }
+
             scenario "failed Git status is visible to the reviewer and never implies a clean tree"
             <| fun _ server ctx act ->
                 task {
@@ -703,15 +762,7 @@ let private integration =
                             rootEntries = fun () -> Fixtures.entries [ Fixtures.input long ]
                             modifiedFiles = fun () -> paths
                             gitDirtyFiles = fun _ -> Task.FromResult(Ok paths)
-                            activeProcs =
-                                fun () ->
-                                    List.replicate
-                                        100
-                                        {
-                                            procId = long
-                                            launchCommand = long
-                                            notifyAt = None
-                                        }
+                            activeProcs = fun () -> List.replicate 100 { procId = long; launchCommand = long }
                         }
 
                     let act =
@@ -764,7 +815,6 @@ let private integration =
                                         {
                                             procId = "p24"
                                             launchCommand = "otherProcess"
-                                            notifyAt = None
                                         }
                                     ]
                         }
@@ -819,7 +869,12 @@ let private integration =
                     use record = JsonDocument.Parse line
                     Expect.equal (getString "verdict" record.RootElement) "allow" "audit"
                     Expect.equal (getString "reason" record.RootElement) "safe" "reason"
-                    Expect.equal (getInt64 "latencyMs" record.RootElement) decision.latencyMs "duration"
+
+                    Expect.isLessThanOrEqual
+                        (getInt64 "latencyMs" record.RootElement)
+                        decision.latencyMs
+                        "decision includes audit write"
+
                     Expect.isFalse (line.Contains "READABLE") "no file content"
                 }
 

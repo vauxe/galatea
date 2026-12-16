@@ -139,46 +139,46 @@ module Memory =
     let read home scope =
         Storage.protect (fun () -> location home scope ||> readAt)
 
-    let private updates = Lock()
+    let updateAsync home scope expectedSha256 (content: string) ct =
+        backgroundTask {
+            try
+                if utf8.GetByteCount content > 8192 then
+                    return Error MemoryError.TooLarge
+                else
+                    let dir, name = location home scope
+                    let bytes = utf8.GetBytes content
 
-    let update home scope expectedSha256 (content: string) =
-        Storage.protect (fun () ->
-            if utf8.GetByteCount content > 8192 then
-                Error MemoryError.TooLarge
-            else
-                let dir, name = location home scope
-                Config.ensurePrivateDir home
-                Config.ensurePrivateDir (Path.Combine(home, "memory"))
-                Config.ensurePrivateDir dir
+                    return!
+                        DirectoryWrites.run (Path.GetFullPath dir) ct (fun () ->
+                            task {
+                                Config.ensurePrivateDir home
+                                Config.ensurePrivateDir (Path.Combine(home, "memory"))
+                                Config.ensurePrivateDir dir
+                                // Lock the stable directory inode, not the file that rename replaces.
+                                let folder =
+                                    Workspace.openNoFollowUnderRoot dir "."
+                                    |> Result.defaultWith (IOException >> raise)
 
-                Sync.withLock updates (fun () ->
-                    // Lock the stable directory inode, not the file that rename replaces.
-                    let folder =
-                        Workspace.openNoFollowUnderRoot dir "."
-                        |> Result.defaultWith (IOException >> raise)
+                                use lease = new UnixFileStatus.LockLease(folder)
+                                do! DirectoryWrites.acquire lease "Memory is busy." ct
+                                let current = readAt dir name
 
-                    use lease = new UnixFileStatus.LockLease(folder)
-                    let deadline = Environment.TickCount64 + 2000L
+                                let matches =
+                                    match expectedSha256 with
+                                    | None -> not current.exists
+                                    | Some expected -> current.sha256 = expected
 
-                    while not (UnixFileStatus.tryExclusiveLock lease) do
-                        if Environment.TickCount64 >= deadline then
-                            raise (IOException "Memory is busy.")
+                                if matches then
+                                    UnixFileStatus.atomicWrite (Path.Combine(dir, name)) false (fun stream ->
+                                        stream.Write bytes)
 
-                        Thread.Sleep 10
-
-                    let current = readAt dir name
-
-                    let matches =
-                        match expectedSha256 with
-                        | None -> not current.exists
-                        | Some expected -> current.sha256 = expected
-
-                    if matches then
-                        let bytes = utf8.GetBytes content
-                        UnixFileStatus.atomicWrite (Path.Combine(dir, name)) false (fun stream -> stream.Write bytes)
-                        Ok(snapshot true bytes)
-                    else
-                        Error(MemoryError.Conflict current)))
-        |> function
-            | Ok result -> result
-            | Error message -> Error(MemoryError.Failed message)
+                                    return Ok(snapshot true bytes)
+                                else
+                                    return Error(MemoryError.Conflict current)
+                            })
+            with
+            | :? IOException
+            | :? InvalidDataException
+            | :? ArgumentException
+            | :? UnauthorizedAccessException as ex -> return Error(MemoryError.Failed ex.Message)
+        }

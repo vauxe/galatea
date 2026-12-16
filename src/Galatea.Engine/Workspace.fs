@@ -2,11 +2,13 @@ namespace Galatea.Engine
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
 open System.Text.RegularExpressions
 open System.Threading
+open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
 open Galatea
 open Galatea.Core
@@ -47,6 +49,64 @@ type ModifiedTracker() =
 
     member _.Revision = Interlocked.Read(&revision)
     member _.Snapshot() = paths.Keys |> Seq.sort |> Seq.toList
+
+module internal DirectoryWrites =
+    // Only membership and reference counts share this lock. No waits or I/O under it.
+    let private registry = Lock()
+
+    let private queues =
+        Dictionary<string, SemaphoreSlim * int>(
+            if OperatingSystem.IsMacOS() then
+                StringComparer.OrdinalIgnoreCase
+            else
+                StringComparer.Ordinal
+        )
+
+    let run (dir: string) (ct: CancellationToken) (action: unit -> Task<'a>) =
+        task {
+            let queue =
+                Sync.withLock registry (fun () ->
+                    let gate, count =
+                        match queues.TryGetValue dir with
+                        | true, entry -> entry
+                        | false, _ -> new SemaphoreSlim(1, 1), 0
+
+                    if count >= 4096 then
+                        raise (IOException "Directory write queue full.")
+
+                    queues[dir] <- gate, count + 1
+                    gate)
+
+            try
+                do! queue.WaitAsync ct
+
+                try
+                    return! action ()
+                finally
+                    queue.Release() |> ignore
+            finally
+                Sync.withLock registry (fun () ->
+                    let _, count = queues[dir]
+
+                    if count = 1 then
+                        queues.Remove dir |> ignore
+                        queue.Dispose()
+                    else
+                        queues[dir] <- queue, count - 1)
+        }
+
+    let acquire lease busy (ct: CancellationToken) =
+        task {
+            let deadline = Environment.TickCount64 + 2000L
+
+            while not (tryExclusiveLock lease) do
+                if Environment.TickCount64 >= deadline then
+                    raise (IOException busy)
+
+                do! Task.Delay(10, ct)
+
+            ct.ThrowIfCancellationRequested()
+        }
 
 module Workspace =
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
@@ -91,11 +151,14 @@ module Workspace =
     let private absolute root path =
         Path.GetFullPath(relative path, Path.GetFullPath root)
 
+    let private relativeParent (rel: string) =
+        Path.GetDirectoryName rel |> Option.ofObj |> Option.defaultValue ""
+
     // Resolve OS aliases above the root, but never follow the root itself or any relative component.
-    let private withParent root path create action =
+    let private openParent root path create =
         let rel = relative path
         let leaf = Path.GetFileName rel
-        let parent = Path.GetDirectoryName rel |> nonNull
+        let parent = relativeParent rel
         let anchor = Storage.directoryPath root
         let mutable current = own (openat (Storage.atFdcwd, anchor, dirFlags))
 
@@ -116,9 +179,16 @@ module Workspace =
                 current.Dispose()
                 current <- child
 
-            withDescriptor current (fun fd -> action fd leaf)
-        finally
+            current, leaf
+        with _ ->
+            // boundary: the caller takes ownership only after successful traversal.
             current.Dispose()
+            reraise ()
+
+    let private withParent root path create action =
+        let folder, leaf = openParent root path create
+        use parent = folder
+        withDescriptor parent (fun fd -> action fd leaf)
 
     let private openEntry parent leaf =
         let handle = own (openat (parent, leaf, flags.readOnly true))
@@ -398,16 +468,6 @@ module Workspace =
     let private editLimit = 8 * 1024 * 1024
 
     let private commit fd name (status: FileStatus) (original: byte[]) preserveMode change =
-        // Borrow withParent's descriptor. LockLease issues LOCK_UN in its finally without closing the owner.
-        use lease = new LockLease(new SafeFileHandle(nativeint fd, false))
-        let deadline = Environment.TickCount64 + 2000L
-
-        while not (tryExclusiveLock lease) do
-            if Environment.TickCount64 >= deadline then
-                refuse "Edit conflict: parent directory is busy."
-
-            Thread.Sleep 10
-
         let matches current =
             sameEntry status current && (not preserveMode || current.mode = status.mode)
 
@@ -430,7 +490,7 @@ module Workspace =
 
         change ()
 
-    let private publish fd name expected createMode (bytes: byte[]) =
+    let private stage fd createMode permissions (bytes: byte[]) =
         let temp = Path.GetRandomFileName()
 
         let createFlags =
@@ -441,25 +501,30 @@ module Workspace =
             ||| flags.closeOnExec
 
         use file = own (openAtCreate fd temp createFlags createMode)
-        let mutable published = false
 
         try
             use stream = new FileStream(file, FileAccess.Write)
             stream.Write bytes
             stream.Flush()
 
-            match expected with
-            | Some(status, original) ->
-                let mode = uint32 status.mode &&& 0o7777u
-                withDescriptor file (fun raw -> check "set permissions" (fchmod (raw, mode)))
+            permissions
+            |> Option.iter (fun mode -> withDescriptor file (fun raw -> check "set permissions" (fchmod (raw, mode))))
 
-                commit fd name status original true (fun () -> check "replace file" (renameat (fd, temp, fd, name)))
-            | None -> Storage.publishNew fd temp name
+            temp
+        with _ ->
+            // boundary: the caller only owns a fully written temporary file.
+            unlinkat (fd, temp, 0) |> ignore
+            reraise ()
 
-            published <- true
-        finally
-            if not published then
-                unlinkat (fd, temp, 0) |> ignore
+    let private createNew fd name mode bytes =
+        let temp = stage fd mode None bytes
+
+        try
+            Storage.publishNew fd temp name
+        with _ ->
+            // boundary: publication failed, remove only our unpublished file.
+            unlinkat (fd, temp, 0) |> ignore
+            reraise ()
 
     let internal saveImage filesDir (bytes: byte[]) =
         let starts (header: byte[]) =
@@ -483,7 +548,7 @@ module Workspace =
 
         let id = Guid.NewGuid().ToString("N")
         Config.ensurePrivateDir filesDir
-        withParent filesDir id false (fun fd name -> publish fd name None 0o600 bytes)
+        withParent filesDir id false (fun fd name -> createNew fd name 0o600 bytes)
 
         {
             fileId = id
@@ -646,32 +711,6 @@ module Workspace =
 
         output.ToString()
 
-    let private locks =
-        ConcurrentDictionary<string, Lock>(
-            if OperatingSystem.IsMacOS() then
-                StringComparer.OrdinalIgnoreCase
-            else
-                StringComparer.Ordinal
-        )
-
-    // A waiter on a retired gate must retry before touching the path.
-    let rec private withPathLock path action =
-        let gate = locks.GetOrAdd(path, fun _ -> Lock())
-
-        let result =
-            Sync.withLock gate (fun () ->
-                match locks.TryGetValue path with
-                | true, current when obj.ReferenceEquals(current, gate) ->
-                    try
-                        ValueSome(action ())
-                    finally
-                        locks.TryRemove path |> ignore
-                | _ -> ValueNone)
-
-        match result with
-        | ValueSome value -> value
-        | ValueNone -> withPathLock path action
-
     let private encode bom (text: string) =
         if text.Contains '\000' then
             refuse "Binary content."
@@ -683,41 +722,89 @@ module Workspace =
 
         utf8.GetBytes content
 
-    let edit root (tracker: ModifiedTracker) request =
-        Storage.protect (fun () ->
-            let apply path create change =
-                let canonical = absolute root path
+    let private modify root path edits ct =
+        task {
+            let folder, name = openParent root path false
+            use lease = new LockLease(folder)
 
-                withPathLock canonical (fun () ->
-                    let before, after, hunks = withParent root path create change
-                    tracker.Record canonical
-                    diff (relative path) before after hunks)
+            let status, original, bom, text =
+                withDescriptor folder (fun fd ->
+                    use file = openEntry fd name
+                    let status = statusHandle file |> Option.get
+                    let bytes = readFile file editLimit
+                    let bom, text = decode bytes
+                    status, bytes, bom, text)
 
-            let snapshot fd name =
-                use file = openEntry fd name
-                let status = statusHandle file |> Option.get
-                let bytes = readFile file editLimit
-                let bom, text = decode bytes
-                status, bytes, bom, text
+            let acquire () =
+                DirectoryWrites.acquire lease "Edit conflict: parent directory is busy." ct
 
-            match request with
-            | EditRequest.Create(path, content) ->
-                let bytes = encode false content
+            match edits with
+            | None ->
+                do! acquire ()
 
-                apply path true (fun fd name ->
-                    if Option.isSome (statusAt fd name) then
-                        refuse "File already exists."
+                withDescriptor folder (fun fd ->
+                    commit fd name status original false (fun () -> check "delete file" (unlinkat (fd, name, 0))))
 
-                    publish fd name None 0o666 bytes
-                    None, Some content, ResizeArray [ struct (0, 0, content.Length) ])
-            | EditRequest.Delete path ->
-                apply path false (fun fd name ->
-                    let status, original, _, text = snapshot fd name
-                    commit fd name status original false (fun () -> check "delete file" (unlinkat (fd, name, 0)))
-                    Some text, None, ResizeArray [ struct (0, text.Length, -text.Length) ])
-            | EditRequest.Replace(path, edits) ->
-                apply path false (fun fd name ->
-                    let status, original, bom, text = snapshot fd name
-                    let result, hunks = replace text edits
-                    publish fd name (Some(status, original)) 0o600 (encode bom result)
-                    Some text, Some result, hunks))
+                return Some text, None, ResizeArray [ struct (0, text.Length, -text.Length) ]
+            | Some changes ->
+                let result, hunks = replace text changes
+                let mode = uint32 status.mode &&& 0o7777u
+
+                let temp =
+                    withDescriptor folder (fun fd -> stage fd 0o600 (Some mode) (encode bom result))
+
+                let mutable published = false
+
+                try
+                    do! acquire ()
+
+                    withDescriptor folder (fun fd ->
+                        commit fd name status original true (fun () ->
+                            check "replace file" (renameat (fd, temp, fd, name))))
+
+                    published <- true
+                    return Some text, Some result, hunks
+                finally
+                    if not published then
+                        withDescriptor folder (fun fd -> unlinkat (fd, temp, 0) |> ignore)
+        }
+
+    let editAsync root (tracker: ModifiedTracker) request ct =
+        backgroundTask {
+            try
+                let path =
+                    match request with
+                    | EditRequest.Create(path, _)
+                    | EditRequest.Replace(path, _)
+                    | EditRequest.Delete path -> path
+
+                let rel = relative path
+                let anchor = Storage.directoryPath root
+                let canonical = Path.GetFullPath(rel, anchor)
+                let directory = Path.Combine(anchor, relativeParent rel)
+
+                let apply () =
+                    match request with
+                    | EditRequest.Create(_, content) ->
+                        let bytes = encode false content
+
+                        withParent root path true (fun fd name ->
+                            if Option.isSome (statusAt fd name) then
+                                refuse "File already exists."
+
+                            createNew fd name 0o666 bytes)
+
+                        Task.FromResult(None, Some content, ResizeArray [ struct (0, 0, content.Length) ])
+                    | EditRequest.Delete _ -> modify root path None ct
+                    | EditRequest.Replace(_, edits) -> modify root path (Some edits) ct
+
+                let! before, after, hunks = DirectoryWrites.run directory ct apply
+
+                tracker.Record canonical
+                return Ok(diff rel before after hunks)
+            with
+            | :? IOException
+            | :? InvalidDataException
+            | :? ArgumentException
+            | :? UnauthorizedAccessException as ex -> return Error ex.Message
+        }

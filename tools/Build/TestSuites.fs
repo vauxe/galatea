@@ -155,7 +155,27 @@ let terminalLifecycle () =
     |> wait
     |> ignore
 
+let private installLock () =
+    let profile = Path.Combine(results.Value, "install-home")
+    let root = Directory.CreateDirectory(Path.Combine(profile, ".local/share/galatea"))
+    let path = Path.Combine(root.FullName, "install.lock")
+    let switching = root.CreateSubdirectory("version-switching")
+    use lease = File.Open(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None)
+
+    try
+        Build.LocalInstall.install profile (fun _ -> failwith "Concurrent publish started.")
+        failwith "Concurrent install succeeded."
+    with :? IOException ->
+        if
+            not (Directory.Exists switching.FullName)
+            || root.GetDirectories(".stage-*").Length <> 0
+        then
+            failwith "Concurrent install touched staging or version directories."
+
 let run kinds =
+    if List.contains "unit" kinds then
+        installLock ()
+
     let runKind kind =
         task {
             try

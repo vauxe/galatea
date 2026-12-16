@@ -62,6 +62,7 @@ let private snapshot =
         status = SessionStatus.Idle
         activeRunId = None
         pendingApprovals = Map.empty
+        pendingQuestions = Map.empty
         activeChildren = []
         activeProcs = []
         latestNote = Some "remember this"
@@ -117,7 +118,6 @@ let private fake (tmp: TempDir) =
                                 }
                         }
             deleteSession = fun _ _ -> failtest "Unexpected delete"
-            getBoard = fun _ _ _ -> Task.FromResult []
             getHistory =
                 fun id _ _ ->
                     Task.FromResult
@@ -135,7 +135,17 @@ let private fake (tmp: TempDir) =
                         | SessionCommand.NoticeInput _ -> CommandReply.Started runId
                         | SessionCommand.Fork _ -> CommandReply.Forked session
                         | SessionCommand.Btw _ -> CommandReply.Answer "Ephemeral"
-                        | _ -> CommandReply.Accepted
+                        | SessionCommand.Steer _
+                        | SessionCommand.Approve _
+                        | SessionCommand.AnswerQuestion _
+                        | SessionCommand.Cancel
+                        | SessionCommand.CancelRun _
+                        | SessionCommand.Compact _
+                        | SessionCommand.Rewind _
+                        | SessionCommand.Rename _
+                        | SessionCommand.UpdateSettings _
+                        | SessionCommand.KillProc _ -> CommandReply.Accepted
+                        | SessionCommand.Print _ -> CommandReply.Started runId
                     )
             uploadMedia =
                 fun _ upload _ ->
@@ -175,62 +185,48 @@ let private commands =
     testList
         "unit.commands"
         [
-            testCaseTask "board commands, broadcast alias, receipts and live transcript stay outside history"
+            testCaseTask "pending questions survive reconnect and /answer waits for resolution"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
                     let env, client, s, seen, _ = fake tmp
-                    let! empty = dispatch env client s "/board"
-                    let panel = fun body -> CommandEffect.Panel(TranscriptKind.Notice, "Board", body)
-                    Expect.equal empty (panel "No board posts.") "empty"
 
-                    let post =
+                    let q =
                         {
-                            seq = 9L
-                            ts = DateTimeOffset.UnixEpoch
-                            rootSeq = 2L
-                            author = "user"
-                            authorId = None
-                            mentionIds = []
-                            mentions = [ "a"; "b" ]
-                            text = "Switch pagination"
+                            questionId = "q1"
+                            sessionId = s.meta.id
+                            agentName = "root"
+                            prompt = "Pick a color"
+                            options = [ "blue"; "green" ]
                         }
 
-                    let client =
-                        { client with
-                            getBoard =
-                                fun id after _ ->
-                                    Expect.equal (id, after) (s.meta.id, 0L) "whole active board"
-                                    Task.FromResult [ post ]
-                            sendCommand =
-                                fun id command _ ->
-                                    seen.Add(id, command)
-                                    Task.FromResult(CommandReply.BoardPosted(post, [ "a" ], [ "b" ]))
-                        }
+                    let live = TuiState.advance (ServerEvent.QuestionRequired q) s
+                    let restored = TuiState.advance (ServerEvent.Snapshot live.history) s
+                    Expect.equal restored.history.pendingQuestions (Map [ "q1", q ]) "pending"
+                    let row = restored.transcript.Entries |> List.find (fun r -> r.id = "question-q1")
 
-                    let run = dispatch env client s
-                    let! loaded = run "/board"
-                    Expect.equal loaded (panel "Board #9 · user -> @a @b\nSwitch pagination") "board view"
+                    for term in [ q.prompt; "blue"; "green"; "/answer q1" ] do
+                        Expect.stringContains row.text term "visible"
 
-                    for line, names, text in
-                        [
-                            "/board @all Use camelCase", [ "all" ], "Use camelCase"
-                            "/board @a\t@b  Switch pagination", [ "a"; "b" ], "Switch pagination"
-                            "/board Note without mentions @a", [], "Note without mentions @a"
-                            "/agents steer all Keep\nthis", [ "all" ], "Keep\nthis"
-                        ] do
-                        let! result = run line
-                        Expect.equal result (CommandEffect.Info "Board #9 · notified a · offline b") line
-                        Expect.equal (Seq.last seen) (s.meta.id, SessionCommand.BoardPost(names, text)) line
+                    let! result = dispatch env client restored "/answer q1 sky blue"
+                    Expect.equal result CommandEffect.Sent "sent"
 
-                    Expect.stringContains SlashCommands.help "/board [@all|@name ...] [text]" "help"
-                    Expect.stringContains SlashCommands.help "steer <target|all> <message>" "alias"
-                    let updated = TuiState.advance (ServerEvent.BoardPosted post) s
-                    Expect.equal updated.history s.history "no commit or cursor change"
-                    let anchor, row = List.exactlyOne updated.notices
-                    Expect.equal (anchor, row.kind, row.text) (2L, TranscriptKind.Notice, post.text) "notice"
-                    Expect.stringContains (snd row.summary.parts.Head) "Board #9 · user -> @a @b" "heading"
+                    Expect.equal
+                        (Seq.exactlyOne seen)
+                        (s.meta.id, SessionCommand.AnswerQuestion("q1", "sky blue"))
+                        "free text"
+
+                    let resolved = TuiState.advance (ServerEvent.QuestionResolved "q1") restored
+                    Expect.equal resolved.history s.history "no committed entry"
+
+                    Expect.isFalse
+                        (resolved.transcript.Entries |> List.exists (fun r -> r.id = "question-q1"))
+                        "removed"
+
+                    let! stale = SlashCommands.dispatch env client resolved "/answer q1 late" ct
+                    Expect.isError stale "stale"
                 }
+
             testCaseTask "new and clear leave a managed checkout with its original owner"
             <| fun () ->
                 task {
@@ -391,7 +387,6 @@ let private commands =
                         {
                             procId = "proc"
                             launchCommand = "print"
-                            notifyAt = None
                         }
 
                     let s =
@@ -514,7 +509,8 @@ let private commands =
                                         ]
                         }
 
-                    let state = TuiState.advance (ServerEvent.ChildrenChanged children) s
+                    let state =
+                        List.foldBack (fun child -> TuiState.advance (ServerEvent.ChildStarted child)) children s
 
                     let run = dispatch env withBackground state
 
@@ -585,7 +581,8 @@ let private commands =
                             child "other" "session-longer"
                         ]
 
-                    let state = TuiState.advance (ServerEvent.ChildrenChanged children) s
+                    let state =
+                        List.foldBack (fun child -> TuiState.advance (ServerEvent.ChildStarted child)) children s
 
                     let run = dispatch env client state
 
@@ -1200,14 +1197,14 @@ let private screen (device: TestTerminalDevice) text =
             failtestf "No %s in:\n%s" text device.Text
     }
 
-let private approvalLayout runner width height s =
+let private arrangedApproval runner frameWidth width height s =
     let (_, shown), frame =
         TuiView.frame
             Backdrop.Off
             runner
             TerminalCapabilities.Unknown
             TerminalTheme.avatarPalette
-            (struct (100, height))
+            (struct (frameWidth, height))
             s
             None
             ignore
@@ -1226,6 +1223,9 @@ let private approvalLayout runner width height s =
         UiLayout.tryFind (fun node -> node.Element.Key = "approval") root |> Option.get
 
     root, heading, shown
+
+let private approvalLayout runner width height s =
+    arrangedApproval runner 100 width height s
 
 let private views =
     testList
@@ -1376,14 +1376,17 @@ let private views =
                         activeChildren = [ children.Head ]
                     }
 
-                let changed = step (ServerEvent.ChildrenChanged reduced.activeChildren) burst
+                let changed =
+                    children.Tail
+                    |> List.fold (fun state child -> step (ServerEvent.ChildStopped child.sessionId) state) burst
+
                 unchanged changed
 
                 for state in [ changed; step (ServerEvent.Snapshot reduced) burst ] do
                     Expect.equal state.childStreaming (Set.singleton "child-1") "pruned streams"
                     Expect.equal state.childTools (Set.singleton ("child-1", "other")) "pruned calls"
 
-                let empty = step (ServerEvent.ChildrenChanged []) changed
+                let empty = step (ServerEvent.ChildStopped children.Head.sessionId) changed
                 unchanged empty
 
                 for state in
@@ -1468,7 +1471,7 @@ let private views =
 
                 for pruned in
                     [
-                        TuiState.advance (ServerEvent.ChildrenChanged []) visible
+                        TuiState.advance (ServerEvent.ChildStopped "second") visible
                         TuiState.advance
                             (ServerEvent.Snapshot
                                 { snapshot with
@@ -1517,9 +1520,7 @@ let private views =
                     }
 
                 let focused =
-                    s
-                    |> step (ServerEvent.ChildrenChanged [ worker ])
-                    |> TuiState.focusAgent (Some id)
+                    s |> step (ServerEvent.ChildStarted worker) |> TuiState.focusAgent (Some id)
 
                 let title key (state: TuiState) =
                     let row = state.transcript.Entries |> List.find (fun row -> row.id = key)
@@ -1539,7 +1540,7 @@ let private views =
 
                 for update in
                     [
-                        (fun (h: HistorySnapshot) -> step (ServerEvent.ChildrenChanged h.activeChildren))
+                        (fun (_: HistorySnapshot) -> step (ServerEvent.ChildStarted other))
                         ServerEvent.Snapshot >> step
                     ] do
                     let duplicate (state: TuiState) =
@@ -1565,7 +1566,7 @@ let private views =
 
                 let gone =
                     running
-                    |> step (ServerEvent.ChildrenChanged [])
+                    |> step (ServerEvent.ChildStopped id)
                     |> tool (ToolEvent.Finished result)
 
                 Expect.equal (title "approval-one" gone) "worker · shell" "approval retains the submitted name"
@@ -1683,7 +1684,7 @@ let private views =
                                 pendingApprovals = Map [ "z", approval "z" ]
                             }
                     )
-                    |> TuiState.advance (ServerEvent.ChildrenChanged [])
+                    |> TuiState.advance (ServerEvent.ChildStopped child.sessionId)
 
                 Expect.equal next.approvalOrder [ "z" ] "missing and resolved IDs removed"
                 Expect.equal (TuiState.currentApproval next) (Some("z", approval "z", true)) "all deciding"
@@ -1693,6 +1694,110 @@ let private views =
                     (List.exists (fun (row: TranscriptEntry) -> row.id = "stream-child") next.transcript.Entries)
                     "no stale row"
             }
+            test "long MCP names leave visible single and batch shortcuts in narrow frames" {
+                use tmp = new TempDir()
+                let _, _, state, _, _ = fake tmp
+                let runner = AvatarDirectorRunner 120.
+
+                let add key =
+                    TuiState.advance (
+                        ServerEvent.ApprovalRequired
+                            { approval key with
+                                toolName = "mcp__" + String.replicate 80 "工具"
+                            }
+                    )
+
+                let waiting = add "one" state
+
+                for width, s, keys in
+                    [
+                        3, waiting, [ "[y]"; "[n]" ]
+                        7, waiting, [ "[y]"; "[n]" ]
+                        8, add "two" waiting, [ "[y]"; "[n]"; "[a]"; "[d]" ]
+                        30, add "two" waiting, [ "[y]"; "[n]"; "[a]"; "[d]" ]
+                    ] do
+                    let root, heading, shown = arrangedApproval runner width width 12 s
+
+                    match heading.Element.Node with
+                    | Label(lines, _) ->
+                        let text = [ for line in lines -> (List.exactlyOne line).Text ]
+
+                        for row in text do
+                            Expect.isLessThanOrEqual (TextWidth.measure row) width "fits"
+
+                        for key in keys do
+                            Expect.stringContains (String.concat " " text) key "visible key"
+                    | _ -> failtest "heading"
+
+                    let actionable =
+                        shown |> Option.bind (TuiView.visibleApproval root) |> TuiState.actionable s
+
+                    Expect.isSome actionable "actionable in committed frame"
+
+                    if keys.Length = 4 then
+                        Expect.equal actionable.Value.denyIds [ "one"; "two" ] "batch remains enabled"
+            }
+
+            test "an eight-column approval shows the action and reason before enabling decisions" {
+                use tmp = new TempDir()
+                let _, _, state, _, _ = fake tmp
+                let runner = AvatarDirectorRunner 120.
+
+                let layout action =
+                    let request =
+                        { approval "one" with
+                            action = action
+                            reason = "  required"
+                        }
+
+                    let waiting = TuiState.advance (ServerEvent.ApprovalRequired request) state
+                    let root, _, shown = arrangedApproval runner 8 8 12 waiting
+                    root, shown |> Option.bind (TuiView.visibleApproval root)
+
+                let action = """{"x":10}"""
+                let root, shown = layout action
+
+                let firstRow key =
+                    let node = UiLayout.tryFind (fun node -> node.Element.Key = key) root |> Option.get
+                    Expect.equal node.Clip.Height 1 "single visible row"
+                    node.WrappedRows.Head |> fst |> List.map _.Text |> String.concat ""
+
+                Expect.equal (firstRow "approval-action") action "action on screen"
+                Expect.equal (firstRow "approval-reason") "required" "reason on screen"
+                Expect.isSome shown "can decide"
+                Expect.isNone (layout "  " |> snd) "cannot approve a blank action"
+            }
+
+            testCaseTask "approval commands require the originally presented request and session"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let env, client, state, _, _ = fake tmp
+
+                    let waiting =
+                        state
+                        |> TuiState.advance (ServerEvent.ApprovalRequired(approval "first"))
+                        |> TuiState.advance (ServerEvent.ApprovalRequired(approval "second"))
+
+                    let next =
+                        { waiting with
+                            deciding = Set.singleton (state.meta.id, "first")
+                        }
+
+                    let first = TuiState.approvalFrame waiting (approval "first")
+                    let second = TuiState.approvalFrame next (approval "second")
+
+                    for line, decision in [ "/approve", Approve; "/deny", Deny None ] do
+                        let submitted = TuiState.edit (TextEditor line) next
+                        let! effect = dispatch env client submitted line
+                        Expect.equal effect (CommandEffect.Decide decision) "command cannot pick a new target"
+                        let target = TuiState.presentedApproval submitted
+                        Expect.isNone (target None) "no committed frame"
+                        Expect.isNone (target (Some first)) "queue moved"
+                        Expect.isNone (target (Some { second with sessionId = "other" })) "session changed"
+                        Expect.isSome (target (Some second)) "same request with a draft"
+                }
+
             test "approval shortcuts require the full heading, action and any nonempty reason in the final layout" {
                 use tmp = new TempDir()
                 let _, _, state, _, _ = fake tmp
@@ -1709,8 +1814,24 @@ let private views =
                 Expect.isNone (actionable 100 2 "") "action clipped"
                 Expect.isNone (actionable 100 3 "why") "reason clipped"
                 Expect.isSome (actionable 100 3 "") "no reason required"
+                Expect.isSome (actionable 100 3 "   ") "whitespace-only reason not required"
                 Expect.isNone (actionable 30 10 "why") "width shrank after preparing the heading"
                 Expect.isSome (actionable 100 10 "why") "all visible"
+
+                let drafted =
+                    TuiState.advance (ServerEvent.ApprovalRequired(approval "drafted")) state
+                    |> TuiState.edit (TextEditor "/approve")
+
+                let draftRoot, _, draftShown = approvalLayout runner 100 10 drafted
+                let committedDraft = draftShown |> Option.bind (TuiView.visibleApproval draftRoot)
+
+                Expect.isSome
+                    (TuiState.presentedApproval drafted committedDraft)
+                    "presented approval tracked during draft"
+
+                Expect.isNone
+                    (TuiState.actionable drafted committedDraft)
+                    "single-key shortcuts still blocked during draft"
             }
 
             testCaseTask "approval shortcuts use the committed frame even while a newer frame is writing"
@@ -2007,16 +2128,7 @@ let private views =
                         do! screen device "Renamed"
                         do! screen device "PLAN"
 
-                        emit (
-                            ServerEvent.ProcsChanged
-                                [
-                                    {
-                                        procId = "p"
-                                        launchCommand = "cat"
-                                        notifyAt = None
-                                    }
-                                ]
-                        )
+                        emit (ServerEvent.ProcStarted { procId = "p"; launchCommand = "cat" })
 
                         do! screen device "1 proc"
                         emit (ServerEvent.Delta(runId, "worker-id", "worker", "hidden delta"))
@@ -2107,6 +2219,58 @@ let private views =
                         emit (ServerEvent.ApprovalResolved "a")
                         emit (ServerEvent.ApprovalResolved "z")
                         do! screen device "Working"
+
+                        let show key =
+                            emit (
+                                ServerEvent.ApprovalRequired
+                                    { approval key with
+                                        action = $"review {key}"
+                                    }
+                            )
+
+                            screen device $"review {key}"
+
+                        do! show "original"
+                        device.Push "/approve"
+                        do! screen device "/approve"
+                        emit (ServerEvent.ApprovalResolved "original")
+                        do! show "replacement"
+                        device.Push "\r"
+                        do! screen device "Review the current approval"
+                        Expect.isFalse (requests.Reader.TryPeek() |> fst) "no decision on replacement"
+                        emit (ServerEvent.ApprovalResolved "replacement")
+                        do! screen device "Working"
+
+                        do! show "typo"
+                        device.Push "/aprove\r"
+                        do! screen device "Unknown command"
+                        device.Push "\x7f\x7f\x7f\x7fprove\r"
+                        let! recovered = next ()
+
+                        Expect.equal
+                            recovered
+                            (SessionCommand.Approve("typo", Approve))
+                            "typo recovery keeps presented approval"
+
+                        do! screen device "Deciding"
+                        emit (ServerEvent.ApprovalResolved "typo")
+                        do! screen device "Working"
+
+                        for key, line, decision in [ "allow", "/approve", Approve; "reject", "/deny", Deny None ] do
+                            emit (
+                                ServerEvent.ApprovalRequired
+                                    { approval key with
+                                        action = $"slash {key}"
+                                    }
+                            )
+
+                            do! screen device $"slash {key}"
+                            device.Push(line + "\r")
+                            let! command = next ()
+                            Expect.equal command (SessionCommand.Approve(key, decision)) line
+                            do! screen device "Deciding"
+                            emit (ServerEvent.ApprovalResolved key)
+                            do! screen device "Working"
 
                         for id, tool in
                             [
@@ -2427,14 +2591,7 @@ let private views =
                                                     parentId = s.meta.id
                                                 }
                                             ]
-                                        activeProcs =
-                                            [
-                                                {
-                                                    procId = "p"
-                                                    launchCommand = "cat"
-                                                    notifyAt = None
-                                                }
-                                            ]
+                                        activeProcs = [ { procId = "p"; launchCommand = "cat" } ]
                                         latestNote = Some "recovered"
                                         pendingApprovals = Map [ "x", approval "x" ]
                                     }
@@ -2504,7 +2661,6 @@ let private views =
                         {
                             procId = "proc"
                             launchCommand = "cat"
-                            notifyAt = None
                         }
 
                     let ready =
@@ -2532,16 +2688,16 @@ let private views =
                     )
 
                     emit (ServerEvent.MetadataChanged meta)
-                    emit (ServerEvent.ChildrenChanged [ child ])
-                    emit (ServerEvent.ProcsChanged [ proc ])
+                    emit (ServerEvent.ChildStarted child)
+                    emit (ServerEvent.ProcStarted proc)
                     let work = Interactive.pump client meta.id 2L post stop.Token
                     let! live = ready.Task.WaitAsync stop.Token
                     Expect.equal live.meta meta "title and mode"
                     Expect.equal live.history.activeChildren [ child ] "children"
                     do! Task.Delay(1100, stop.Token)
-                    emit (ServerEvent.ChildrenChanged [])
+                    emit (ServerEvent.ChildStopped child.sessionId)
                     emit (ServerEvent.StatusChanged SessionStatus.Idle)
-                    emit (ServerEvent.ProcsChanged [])
+                    emit (ServerEvent.ProcStopped proc.procId)
 
                     let note =
                         { call with

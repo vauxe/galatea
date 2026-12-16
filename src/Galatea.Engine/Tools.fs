@@ -15,15 +15,14 @@ type Bindings =
         meta: SessionMeta
         depth: int
         review: ReviewContext
-        readBoard: int64 -> BoardEntry list
-        boardPeers: unit -> string list
-        postBoard: string list -> string -> Task<Result<BoardEntry * string list * string list, string>>
         tracker: ModifiedTracker
         processes: ProcessTable
         agents: AgentTree
         hostEnv: Map<string, string>
         shellEnv: Map<string, string>
         mcp: McpManager
+        peers: unit -> (SessionId * string * SessionId option * string) list
+        notify: NotificationTarget -> string -> string -> Result<int64 * NotificationReceipt, string>
         approve: ToolCall -> string -> CancellationToken -> Task<Result<unit, ToolExecution>>
         fetch: WebFetchRequest -> CancellationToken -> Task<Result<WebFetchResult, string>>
         spill: string -> byte[] -> Task<string>
@@ -125,7 +124,7 @@ let private pathFrom b (value: string) =
     if value.Length > 4096 || value.Split('/').Length > 256 then
         invalid "Path too long."
 
-    SafetyReview.expand b.review.home b.review.sharedDir b.meta.cwd value
+    SafetyReview.expand b.review.home b.review.sharedDir b.review.writableDir b.meta.cwd value
 
 let private read b root =
     let path () = pathFrom b (getString "path" root)
@@ -182,9 +181,11 @@ let private shell b root =
                 waitMs = wait
                 pty = flagArg "pty" root
                 background = flagArg "background" root
-                notifyAfterMs = milliseconds "notify_after_ms" root
                 stallTimeoutMs = stall
-                env = Map.add "GALATEA_SHARED" b.review.sharedDir b.shellEnv
+                env =
+                    b.shellEnv
+                    |> Map.add "GALATEA_SHARED" b.review.sharedDir
+                    |> Map.add "GALATEA_SHARED_DIR" b.review.writableDir
                 logDir = b.review.filesDir
             }
 
@@ -197,27 +198,28 @@ let private shell b root =
     | "kill" -> ToolAction.ShellKill(proc ())
     | _ -> invalid "Unknown shell operation."
 
-let private board root =
-    match getString "op" root with
-    | "peers" -> ToolAction.BoardPeers
-    | "read" ->
-        let after = tryGetInt64 "after_seq" root |> Option.defaultValue 0L
-
-        if after < 0L then
-            invalid "Expected a nonnegative after_seq."
-
-        ToolAction.BoardRead after
-    | "post" -> ToolAction.BoardPost(getString "text" root, listOrEmpty "mentions" asString root)
-    | _ -> invalid "Unknown board operation."
-
 let private agent b (root: JsonElement) =
-    if root.TryGetProperty "cleanup_worktree" |> fst then
-        invalid "Unsupported agent parameter: cleanup_worktree."
-
     let op = getString "op" root
     let name () = getString "name" root
 
     match op with
+    | "peers" -> ToolAction.AgentPeers
+    | "notify" ->
+        let field key limit =
+            let value = (getString key root).Trim()
+
+            if value = "" || value.Contains '\000' || Encoding.UTF8.GetByteCount value > limit then
+                invalid $"Invalid {key} (expected nonempty text up to {limit} bytes)."
+
+            value
+
+        let target =
+            match field "target" 128 with
+            | "@all" -> NotificationTarget.All
+            | id -> NotificationTarget.Session id
+
+        ToolAction.AgentNotify(target, field "path" 4096, field "summary" 2048)
+    | _ when b.depth >= Agents.maxDepth -> invalid "Maximum depth reached. Use peers or notify."
     | "spawn" ->
         let req =
             {
@@ -287,26 +289,6 @@ let private processReply =
 
         reply content
 
-let private boardPage b after =
-    let entries = b.readBoard after
-    // Keep a complete JSON page and cursor even when large posts would trigger a tool spill.
-    let rec page count =
-        let batch = List.truncate count entries
-        let last = batch |> List.tryLast |> Option.map _.seq |> Option.defaultValue after
-
-        let bytes =
-            writeBytes (fun w ->
-                objects w "entries" batch BoardEntry.write
-                number w "last_seq" last
-                flag w "truncated" (batch.Length < entries.Length))
-
-        if bytes.Length > Spill.inlineLimit && batch.Length > 1 then
-            page (batch.Length / 2)
-        else
-            reply (Encoding.UTF8.GetString bytes)
-
-    page 64
-
 let private execute b call action approved ct =
     task {
         let files = b.review.filesDir
@@ -347,23 +329,22 @@ let private execute b call action approved ct =
                         { output image.fileId with
                             images = [ image ]
                         }
+        | (ToolAction.Edit _ | ToolAction.ShellExec _ | ToolAction.ShellSend _) when
+            SafetyReview.writeBlocked b.review action
+            ->
+            return error "Read-only directory."
         | ToolAction.Edit req ->
-            let target, change =
+            let change =
                 match req with
-                | EditRequest.Create(path, content) -> path, EditRequest.Create(relative path, content)
-                | EditRequest.Delete path -> path, EditRequest.Delete(relative path)
-                | EditRequest.Replace(path, edits) -> path, EditRequest.Replace(relative path, edits)
+                | EditRequest.Create(path, content) -> EditRequest.Create(relative path, content)
+                | EditRequest.Delete path -> EditRequest.Delete(relative path)
+                | EditRequest.Replace(path, edits) -> EditRequest.Replace(relative path, edits)
 
-            if SafetyReview.readOnlyPath b.review target then
-                return error "Read-only directory."
-            else
-                return Workspace.edit "/" b.tracker change |> result
+            let! edited = Workspace.editAsync "/" b.tracker change ct
+            return result edited
         | ToolAction.ShellExec req ->
-            if SafetyReview.readOnlyPath b.review req.cwd then
-                return error "Read-only directory."
-            else
-                let! response = b.processes.Exec(req, ct)
-                return processReply response
+            let! response = b.processes.Exec(req, ct)
+            return processReply response
         | ToolAction.ShellSend(id, input, eof, wait, _) ->
             let! response = b.processes.Send(id, input, eof, wait, ct)
             return processReply response
@@ -373,18 +354,41 @@ let private execute b call action approved ct =
         | ToolAction.ShellKill id ->
             let! killed = b.processes.Kill(id, 200)
             return result (Result.map (fun () -> "Killed.") killed)
-        | ToolAction.BoardPeers -> return reply (json (fun w -> strings w "peers" (b.boardPeers ())))
-        | ToolAction.BoardRead after -> return boardPage b after
-        | ToolAction.BoardPost(text, mentions) ->
-            let! posted = b.postBoard mentions text
-
+        | ToolAction.AgentPeers ->
             return
-                posted
-                |> Result.map (fun (entry, notified, offline) ->
+                reply (
                     json (fun w ->
-                        number w "seq" entry.seq
-                        strings w "notified" notified
-                        strings w "offline" offline))
+                        str w "writableDir" b.review.writableDir
+
+                        objects w "peers" (b.peers ()) (fun w (id, name, parent, sharedDir) ->
+                            str w "sessionId" id
+                            str w "name" name
+
+                            match parent with
+                            | None -> w.WriteNull("parentId")
+                            | Some parentId -> str w "parentId" parentId
+
+                            str w "sharedDir" sharedDir))
+                )
+        | ToolAction.AgentNotify(target, path, summary) ->
+            return
+                b.notify target path summary
+                |> Result.map (fun (seq, receipt) ->
+                    json (fun w ->
+                        number w "seq" seq
+
+                        match receipt with
+                        | NotificationReceipt.Direct status ->
+                            str
+                                w
+                                "status"
+                                (match status with
+                                 | NotificationStatus.Delivered -> "Delivered"
+                                 | NotificationStatus.QueueFull -> "QueueFull"
+                                 | NotificationStatus.Offline -> "Offline")
+                        | NotificationReceipt.Broadcast(delivered, full) ->
+                            number w "delivered" (int64 delivered)
+                            number w "queueFull" (int64 full)))
                 |> result
         | ToolAction.AgentSpawn(requested, req) ->
             let! child = b.agents.SpawnPrepared(requested, req)
@@ -426,7 +430,7 @@ let private execute b call action approved ct =
         | ToolAction.Note _ -> return reply "Saved."
         | ToolAction.MemoryRead scope -> return Memory.read b.review.home scope |> Result.map memoryText |> result
         | ToolAction.MemoryUpdate(scope, hash, content) ->
-            match Memory.update b.review.home scope hash content with
+            match! Memory.updateAsync b.review.home scope hash content ct with
             | Ok s -> return reply (memoryText s)
             | Error(MemoryError.Conflict s) -> return error ("Conflict. Latest memory: " + memoryText s)
             | Error MemoryError.TooLarge -> return error "Memory exceeds 8 KiB."
@@ -579,19 +583,16 @@ let private schema ops fields =
                 + "]}"
             | "edits" ->
                 """{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}"""
-            | "mentions"
             | "names" -> """{"type":"array","items":{"type":"string"}}"""
             | "readonly"
             | "worktree"
             | "pty"
             | "background"
             | "eof" -> """{"type":"boolean"}"""
-            | "after_seq"
             | "start_line"
             | "end_line"
             | "wait_ms"
             | "stall_timeout_ms"
-            | "notify_after_ms"
             | "timeout_ms" -> """{"type":"integer","minimum":0}"""
             | _ -> """{"type":"string"}"""
 
@@ -652,19 +653,18 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
             tool
                 "shell"
                 Serial
-                (schema
-                    "exec send wait kill"
-                    "cmd cwd wait_ms pty background notify_after_ms stall_timeout_ms proc_id input eof")
+                (schema "exec send wait kill" "cmd cwd wait_ms pty background stall_timeout_ms proc_id input eof")
                 (shell b)
-        tool "board" Serial (schema "read post peers" "after_seq text mentions") board
-        if b.depth < Agents.maxDepth then
-            tool
-                "agent"
-                Serial
-                (schema
-                    "spawn send wait kill"
-                    "name task template context worktree cwd model readonly autonomy message names mode timeout_ms")
-                (agent b)
+        let agentSchema =
+            if b.depth >= Agents.maxDepth then
+                schema "peers notify" "target path summary"
+            else
+                schema
+                    "spawn send wait kill peers notify"
+                    "name task template context worktree cwd model readonly autonomy message names mode timeout_ms target path summary"
+
+        tool "agent" Serial agentSchema (agent b)
+
         tool "note" Serial (schema "" "!content") (fun args ->
             let text = getString "content" args
 
@@ -672,6 +672,7 @@ let build (b: Bindings) (discovered: McpToolInfo list) : Tool list =
                 invalid "Expected only content, up to 4 KiB."
 
             ToolAction.Note text)
+
         let ops = if canWrite then "read update" else "read"
         tool Agents.memoryTool Serial (schema ops "!scope content sha256") (memory b)
         tool Agents.askUserTool Serial (schema "" "!prompt") (getString "prompt" >> ToolAction.AskUser)

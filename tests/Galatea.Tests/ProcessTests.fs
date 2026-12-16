@@ -32,7 +32,6 @@ let private request (dir: TempDir) cmd =
         waitMs = 5000
         pty = false
         background = false
-        notifyAfterMs = None
         stallTimeoutMs = None
         env = env
         logDir = dir.Path "files"
@@ -129,7 +128,8 @@ let tests =
             <| fun () ->
                 task {
                     use dir = new TempDir()
-                    use table = new ProcessTable()
+                    let events = Collections.Concurrent.ConcurrentQueue<ProcessChange>()
+                    use table = new ProcessTable(onChanged = events.Enqueue)
 
                     let req =
                         { request dir "read line" with
@@ -162,6 +162,26 @@ let tests =
                             "finished metadata trimmed without another Exec"
 
                     Expect.isEmpty (table.ListActive()) "all joined"
+
+                    do!
+                        waitUntil
+                            (TimeSpan.FromSeconds 5.)
+                            (fun _ -> Task.FromResult(events.Count >= all.Length * 2))
+                            "exit callbacks"
+
+                    let byId =
+                        events.ToArray()
+                        |> Array.groupBy (function
+                            | ProcessChange.Started p -> p.procId
+                            | ProcessChange.Stopped id -> id)
+
+                    Expect.equal byId.Length all.Length "all launches reported"
+
+                    for id, changes in byId do
+                        match changes with
+                        | [| ProcessChange.Started summary; ProcessChange.Stopped stopped |] ->
+                            Expect.equal (summary.procId, stopped) (id, id) "start precedes stop"
+                        | other -> failtestf "Unexpected lifecycle for %s (%d events)" id other.Length
                 }
 
             testCaseTask "96 simultaneous launches capture both streams and reap every PID"
@@ -372,6 +392,18 @@ let tests =
 
                     Expect.equal (ok run).exitCode 0 "child cannot see the file"
                 }
+            testCaseTask "a failed process start returns its slot before the next admission"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    use table = new ProcessTable(maxConcurrent = 1)
+                    let req = request tmp "exit 0"
+                    let! failed = table.Exec({ req with cwd = tmp.Path "missing" }, ct)
+                    Expect.isError failed "child did not start"
+                    let! next = table.Exec(req, ct)
+                    Expect.equal (ok next).status (ProcessStatus.Exited 0) "slot available"
+                }
+
             testCaseTask "foreground cancellation joins the launched child before releasing its slot"
             <| fun () ->
                 task {
@@ -467,13 +499,12 @@ let tests =
                     let req =
                         { request dir "printf ready; exec cat" with
                             background = true
-                            notifyAfterMs = Some 200
                         }
 
                     let! start = table.Exec(req, ct)
                     let id = (ok start).procId
                     Expect.equal (ok start).status ProcessStatus.Running "background"
-                    Expect.isSome (List.exactlyOne (table.ListActive())).notifyAt "notify deadline"
+                    Expect.equal (List.exactlyOne (table.ListActive())).procId id "active process"
                     let! refused = table.Exec(req, ct)
                     Expect.isError refused "concurrency cap"
                     do! waitFor table id "ready"
@@ -641,5 +672,42 @@ let tests =
                     let recent = table.TryGetContext(r.procId).Value.recentOutput
                     Expect.equal (Encoding.UTF8.GetByteCount recent) 4096 "review cap"
                     Expect.stringEnds recent "drained" "review tail"
+                }
+            testCaseTask "failed launches emit no lifecycle events and fast exits preserve start before stop"
+            <| fun () ->
+                task {
+                    use dir = new TempDir()
+                    let changes = System.Collections.Concurrent.ConcurrentQueue<ProcessChange>()
+                    use table = new ProcessTable(onChanged = changes.Enqueue)
+
+                    let! missing =
+                        table.Exec(
+                            { request dir "true" with
+                                cwd = Path.Combine(dir.Root, "missing")
+                            },
+                            ct
+                        )
+
+                    Expect.isError missing "missing cwd fails"
+                    Expect.isEmpty (table.ListActive()) "failed launch not active"
+                    Expect.isEmpty (changes.ToArray()) "no phantom events"
+
+                    let! ran = table.Exec(request dir "true", ct)
+                    let id = (ok ran).procId
+
+                    let! _ =
+                        task {
+                            let mutable i = 0
+
+                            while i < 50 && changes.Count < 2 do
+                                do! Task.Delay(10, ct)
+                                i <- i + 1
+                        }
+
+                    match List.ofArray (changes.ToArray()) with
+                    | [ ProcessChange.Started s; ProcessChange.Stopped stoppedId ] ->
+                        Expect.equal s.procId id "started id"
+                        Expect.equal stoppedId id "stopped id"
+                    | other -> failtest $"expected started then stopped, got {other}"
                 }
         ]

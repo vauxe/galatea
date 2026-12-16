@@ -135,7 +135,6 @@ let private io =
                         task {
                             use writer = SessionWriter.Create(tmp.Root, meta "root") |> ok
                             do! writeAll writer [ input "original"; answer ]
-                            writer.AppendBoardPost(2L, "user", [], "post") |> ignore
                         }
 
                     File.Delete path
@@ -282,352 +281,50 @@ let private io =
                     check reopened
                 }
 
-            testCaseTask "close waits for admitted board writes and refuses new posts"
+            testCaseTask "a blocked history publication bounds admission and defers close"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
                     use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
+                    let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let release =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let pause file bytes =
-                        ValueTask(
-                            task {
-                                do! release.Task.WaitAsync(Fixtures.timeout)
-                                do! Journal.writeBoard file bytes
-                            }
-                            :> Task
-                        )
+                    let first =
+                        Task.Run<Entry>(fun () ->
+                            writer.Append(
+                                input "first",
+                                fun _ commit ->
+                                    ready.SetResult()
+                                    release.Task.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+                                    commit ()
+                            ))
 
-                    let post () =
-                        writer.AppendBoardPostAsync(
-                            pause,
-                            (fun () -> 0L),
-                            "user",
-                            [],
-                            "pending",
-                            fun commit -> commit ()
-                        )
+                    do! ready.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
-                    let posts = Array.init 12 (fun _ -> post ())
-                    let closed = (writer :> IAsyncDisposable).DisposeAsync().AsTask()
+                    let pending =
+                        Array.init (Journal.maxPendingWrites - 1) (fun i -> writer.Append(input (string i)))
 
                     try
-                        Expect.isFalse closed.IsCompleted "writer lease retained"
-                        Expect.isError (SessionWriter.OpenExisting(tmp.Root, "s")) "no racing second writer"
-
                         do!
-                            throwsTask<ObjectDisposedException>
-                                (fun () -> task { let! _ = post () in return () })
-                                "closed admission"
+                            throwsTask<SessionErrorException>
+                                (fun () -> task { let! _ = writer.Append(input "extra") in () })
+                                "backpressure"
+
+                        let closing = (writer :> IAsyncDisposable).DisposeAsync()
+                        Expect.isFalse closing.IsCompleted "still writing"
+                        Expect.isError (SessionWriter.OpenExisting(tmp.Root, "s")) "lease held"
                     finally
                         release.TrySetResult() |> ignore
 
-                    let! results = Task.WhenAll posts
-                    do! closed.WaitAsync(Fixtures.timeout)
-                    use next = SessionWriter.OpenExisting(tmp.Root, "s") |> ok |> fst
-
-                    Expect.equal (next.ReadBoard()) (List.ofArray results) "all admitted writes persisted in order"
+                    let! _ = first
+                    let! _ = Task.WhenAll pending
+                    do! (writer :> IAsyncDisposable).DisposeAsync()
+                    use reopened = SessionWriter.OpenExisting(tmp.Root, "s") |> ok |> fst
+                    Expect.equal reopened.LastSeq (int64 Journal.maxPendingWrites) "all accepted writes"
                 }
 
-            testCaseTask "rewind waits for an admitted board post before selecting its window or committing history"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-                    use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
-                    do! writeAll writer [ input "one"; answer; input "two"; answer ]
-
-                    let release =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let pause file bytes =
-                        ValueTask(
-                            task {
-                                do! release.Task.WaitAsync(Fixtures.timeout)
-                                do! Journal.writeBoard file bytes
-                            }
-                            :> Task
-                        )
-
-                    let post =
-                        writer.AppendBoardPostAsync(pause, (fun () -> 4L), "user", [], "old tip", fun f -> f ())
-
-                    let rewind = writer.Append(Event.Rewind 2L)
-
-                    try
-                        Expect.isFalse rewind.IsCompleted "waiting for the board"
-                        Expect.equal writer.LastSeq 4L "no early publication"
-                        Expect.equal (Journal.readEntries writer.SessionDir) (Ok(writer.Entries())) "no early write"
-                    finally
-                        release.TrySetResult() |> ignore
-
-                    let! previous = post
-                    let! _ = rewind.WaitAsync(Fixtures.timeout)
-                    Expect.equal writer.LastBoardSeq previous.seq "discarded post still counts"
-                    Expect.equal (writer.LastSeq, writer.ReadBoard()) (5L, []) "one publication"
-                    Expect.equal (Journal.readBoard writer.SessionDir) (Ok []) "same projection"
-                }
-
-            testCaseTask "board lazy creation, private append, rewind replay and strict torn tail recovery"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-                    let dir = tmp.Path "sessions/s"
-                    let path = Path.Combine(dir, "board.jsonl")
-
-                    let openWriter () =
-                        SessionWriter.OpenExisting(tmp.Root, "s", strictFsync = true) |> ok |> fst
-
-                    do!
-                        task {
-                            use writer = SessionWriter.Create(tmp.Root, meta "s", strictFsync = true) |> ok
-                            do! writeAll writer [ input "one"; answer; input "two"; answer; input "three"; answer ]
-                        }
-
-                    let! kept =
-                        task {
-                            use writer = openWriter ()
-                            Expect.equal (Journal.readBoard dir) (Ok []) "no board yet"
-                            Expect.isFalse (File.Exists path) "empty reads are lazy"
-                            let first = writer.AppendBoardPost(2L, "user", [ "a"; "root" ], "α\nβ")
-                            let second = writer.AppendBoardPost(5L, "a", [], "discard")
-                            Expect.equal (first.seq, second.seq) (1L, 2L) "independent cursor"
-                            let prefix = File.ReadAllBytes path
-                            let! _ = writer.Append(Event.Rewind 2L)
-                            Expect.equal (mode path) 0o600 "private"
-                            let data = File.ReadAllBytes path
-                            Expect.equal data prefix "history alone records the rewind"
-                            Expect.equal (Array.last data) 10uy "LF committed"
-                            let lines = File.ReadAllLines path
-                            Expect.equal lines.Length 2 "one line per post"
-                            Expect.equal (writer.ReadBoard()) [ first ] "in-memory view"
-                            return first
-                        }
-
-                    let clean = File.ReadAllBytes path
-                    File.AppendAllBytes(path, [| 123uy; 0uy; 255uy |])
-                    Expect.equal (Journal.readBoard dir) (Ok [ kept ]) "ignore unterminated suffix"
-                    Expect.equal (FileInfo(path).Length) (int64 clean.Length + 3L) "read never truncates"
-                    use recovered = openWriter ()
-                    Expect.equal (File.ReadAllBytes path) clean "truncate on open"
-                    let next = recovered.AppendBoardPost(2L, "root", [ "all" ], "next")
-                    Expect.equal next.seq 3L "no new board record"
-                    Expect.equal (Journal.readBoard dir) (Ok [ kept; next ]) "replay does not resurrect posts"
-                }
-            testCaseTask "history rewind refills all 1024 posts from the surviving path"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-
-                    let openWriter () =
-                        SessionWriter.OpenExisting(tmp.Root, "s") |> ok |> fst
-
-                    do!
-                        task {
-                            use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
-                            do! writeAll writer [ input "one"; answer; input "two"; answer ]
-
-                            let post rootSeq i =
-                                writer.AppendBoardPostAsync(
-                                    Journal.writeBoard,
-                                    (fun () -> rootSeq),
-                                    "root",
-                                    [],
-                                    string i,
-                                    fun commit -> commit ()
-                                )
-
-                            let! _ =
-                                Array.init 1050 (fun i -> post (if i < 1030 then 2L else 4L) i) |> Task.WhenAll
-
-                            Expect.equal (writer.ReadBoard() |> List.map _.seq) [ 27L .. 1050L ] "newest posts"
-                        }
-
-                    do!
-                        task {
-                            use writer = openWriter ()
-                            let file = Path.Combine(writer.SessionDir, Journal.boardFileName)
-                            let before = File.ReadAllBytes file
-                            let! _ = writer.Append(Event.Rewind 2L)
-                            Expect.equal (File.ReadAllBytes file) before "no board marker"
-                            Expect.equal (writer.ReadBoard() |> List.map _.seq) [ 7L .. 1030L ] "exact refill"
-
-                            Expect.equal
-                                (Journal.readBoard writer.SessionDir)
-                                (Ok(writer.ReadBoard()))
-                                "read-only replay"
-
-                            Expect.equal writer.LastBoardSeq 1050L "includes invisible posts"
-                        }
-
-                    use writer = openWriter ()
-                    Expect.equal (writer.LastSeq, writer.InitialRootSeq) (5L, 2L) "distinct tips"
-                    Expect.equal (writer.ReadBoard() |> List.map _.seq) [ 7L .. 1030L ] "reopened"
-                    let next = writer.AppendBoardPost(2L, "root", [], "new")
-                    Expect.equal next.seq 1051L "resume after invisible posts"
-                    let expected = [ yield! [ 8L .. 1030L ]; 1051L ]
-                    Expect.equal (writer.ReadBoard() |> List.map _.seq) expected "live"
-                    Expect.equal (Journal.readBoard writer.SessionDir) (Ok(writer.ReadBoard())) "read-only replay"
-                }
-
-            testCaseTask "legacy markers filter only earlier posts above each target and future roots stay hidden"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-                    let dir = tmp.Path "sessions/s"
-                    let file = Path.Combine(dir, Journal.boardFileName)
-
-                    do!
-                        task {
-                            use writer = SessionWriter.Create(tmp.Root, meta "s", strictFsync = false) |> ok
-                            do! writeAll writer [ input "one"; answer; input "two"; answer; input "three"; answer ]
-                        }
-
-                    let post seq root =
-                        sprintf
-                            """{"kind":"post","seq":%d,"ts":"2025-01-01T00:00:00Z","rootSeq":%d,"author":"root","mentions":["x"],"text":"old"}"""
-                            seq
-                            root
-
-                    let marker seq target =
-                        sprintf """{"kind":"rewind","seq":%d,"ts":"2025-01-01T00:00:00Z","toRootSeq":%d}""" seq target
-
-                    File.WriteAllLines(
-                        file,
-                        [|
-                            post 1 0
-                            post 2 2
-                            post 3 4
-                            marker 4 2
-                            post 5 4
-                            post 6 6
-                            marker 7 4
-                            post 8 6
-                            post 9 7
-                            marker 10 6
-                        |]
-                    )
-
-                    let before = File.ReadAllBytes file
-                    let visible = Journal.readBoard dir |> ok
-                    Expect.equal (visible |> List.map _.seq) [ 1L; 2L; 5L; 8L ] "strict target and sequence cutoffs"
-                    Expect.equal (visible.Head.authorId, visible.Head.mentionIds) (None, []) "legacy defaults"
-
-                    use writer =
-                        SessionWriter.OpenExisting(tmp.Root, "s", strictFsync = false) |> ok |> fst
-
-                    Expect.equal (writer.ReadBoard()) visible "same writer projection"
-                    Expect.equal writer.LastBoardSeq 10L "legacy markers count for the cursor"
-                    Expect.equal (File.ReadAllBytes file) before "never backfill legacy markers"
-                    let next = writer.AppendBoardPost(6L, "root", [], "new")
-                    Expect.equal next.seq 11L "resume after marker"
-                    Expect.equal (Journal.readBoard dir) (Ok(visible @ [ next ])) "new posts survive"
-                }
-
-            testCaseTask "missing board refuses rewind without changing either journal or faulting the writer"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-                    use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
-                    do! writeAll writer [ input "one"; answer; input "two"; answer ]
-                    let kept = writer.AppendBoardPost(4L, "user", [], "old")
-                    let path = Path.Combine(writer.SessionDir, Journal.boardFileName)
-                    let history = Path.Combine(writer.SessionDir, "history.jsonl")
-                    let before = File.ReadAllBytes history
-                    File.Move(path, path + ".saved")
-
-                    do!
-                        throwsTask<IOException>
-                            (fun () -> task { let! _ = writer.Append(Event.Rewind 2L) in return () })
-                            "read failed"
-
-                    File.Move(path + ".saved", path)
-                    Expect.equal (File.ReadAllBytes history) before "no history append"
-                    Expect.equal (writer.LastSeq, writer.ReadBoard()) (4L, [ kept ]) "no publication"
-                    Expect.isFalse writer.IsFaulted "read failure is retryable"
-                    let! _ = writer.Append(Event.Rewind 2L)
-                    Expect.isEmpty (writer.ReadBoard()) "retry"
-                    Expect.equal writer.LastBoardSeq 1L "no new row"
-                }
-
-            testCaseTask "board reconciliation drops a hole even when history has advanced past it"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-
-                    let openWriter () =
-                        SessionWriter.OpenExisting(tmp.Root, "s") |> ok |> fst
-
-                    let! kept =
-                        task {
-                            use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
-                            do! writeAll writer [ input "one"; answer; input "two"; answer ]
-                            writer.AppendBoardPost(4L, "root", [], "dropped") |> ignore
-                            do! writeAll writer [ Event.Rewind 2L; input "three"; answer ]
-                            return writer.AppendBoardPost(7L, "user", [], "current")
-                        }
-
-                    let fork = Journal.forkSession tmp.Root "s" 7L (meta "copy") |> ok
-                    Expect.equal (Journal.readBoard fork) (Ok [ { kept with rootSeq = 4L } ]) "fork excludes the gap"
-
-                    for _ in 1..2 do
-                        use writer = openWriter ()
-                        Expect.equal (writer.ReadBoard()) [ kept ] "keep the later branch"
-                        Expect.equal writer.LastBoardSeq 2L "no markers"
-                }
-
-            test "board rejects symlinks on read, recovery and lazy creation" {
-                use tmp = new TempDir()
-                let outside = tmp.Write "other" "untouched"
-                let dir = tmp.Path "sessions/s"
-                let file = Path.Combine(dir, "board.jsonl")
-
-                do
-                    use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
-                    File.CreateSymbolicLink(file, outside) |> ignore
-
-                    Expect.throwsT<IOException>
-                        (fun () -> writer.AppendBoardPost(0L, "root", [], "spoof") |> ignore)
-                        "reject late link"
-
-                Expect.isError (Journal.readBoard dir) "reject read"
-                Expect.isError (SessionWriter.OpenExisting(tmp.Root, "s")) "reject recovery"
-                Expect.equal (File.ReadAllText outside) "untouched" "target unchanged"
-            }
-            testCaseTask "board forks isolate active posts, remap rewind gaps and stage only surviving rows"
-            <| fun () ->
-                task {
-                    use tmp = new TempDir()
-                    use source = SessionWriter.Create(tmp.Root, meta "s") |> ok
-
-                    do! writeAll source [ input "one"; answer; input "two"; answer ]
-
-                    let post n t =
-                        source.AppendBoardPost(n, "root", [], t)
-
-                    let _ = post 4L "dropped"
-                    do! writeAll source [ Event.Rewind 2L; input "three"; answer; input "four"; answer ]
-                    let kept = post 7L "kept"
-                    let later = post 9L "later"
-
-                    let fork name cut =
-                        Journal.forkSession tmp.Root "s" cut (meta name) |> ok
-
-                    let empty = fork "empty" 2L
-                    Expect.isFalse (File.Exists(Path.Combine(empty, "board.jsonl"))) "no surviving posts"
-                    let dir = fork "copy" 7L
-                    let path = Path.Combine(dir, "board.jsonl")
-                    Expect.equal (mode path) 0o600 "private copy"
-                    Expect.equal (File.ReadAllLines path).Length 1 "no markers or dropped records"
-                    use copy = SessionWriter.OpenExisting(tmp.Root, "copy") |> ok |> fst
-                    Expect.equal (copy.ReadBoard()) [ { kept with rootSeq = 4L } ] "same cut in renumbered history"
-                    let next = copy.AppendBoardPost(4L, "user", [], "fork only")
-                    Expect.equal next.seq (kept.seq + 1L) "resume after retained post"
-                    Expect.equal (source.ReadBoard()) [ kept; later ] "source unaffected"
-                    let _ = post 9L "source only"
-                    Expect.equal (Journal.readBoard dir) (Ok(copy.ReadBoard())) "independent copies"
-                }
             testCaseTask "every event, turn, block, scope, media and usage round trips"
             <| fun () ->
                 task {
@@ -708,9 +405,7 @@ let private io =
 
                     writer.WriteMeta latest
 
-                let board = tmp.Write "sessions/root/board.jsonl" "torn"
                 Expect.isError (SessionWriter.Create(tmp.Root, root)) "create cannot replace a session"
-                Expect.equal (File.ReadAllText board) "torn" "a failed create never opens the target board"
                 Expect.isEmpty (Directory.GetDirectories(tmp.Path "sessions", ".staging-*")) "failed publish cleaned up"
                 let link = Directory.CreateSymbolicLink(tmp.Path "alias", tmp.Root)
 
@@ -744,7 +439,7 @@ let private io =
                     Expect.equal (mode sessions) 0o755 "no partial chmod"
             }
 
-            test "legacy metadata defaults readOnly and baseCommit while retaining directory permissions" {
+            test "worktree metadata requires a base commit and still defaults readOnly" {
                 use tmp = new TempDir()
 
                 tmp.Write
@@ -755,10 +450,38 @@ let private io =
                         "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}"""
                 |> ignore
 
-                let loaded = Journal.readMeta (tmp.Path "sessions/legacy") |> ok
+                let dir = tmp.Path "sessions/legacy"
+                Expect.isError (Journal.readMeta dir) "missing base commit"
+                let path = Path.Combine(dir, "meta.json")
+                let json = File.ReadAllText path
+
+                let writeCommit commit =
+                    File.WriteAllText(
+                        path,
+                        json.Replace("\"/base\"", $"\"/base\",\"baseCommit\":\"{commit}\"", StringComparison.Ordinal)
+                    )
+
+                writeCommit ""
+                Expect.isError (Journal.readMeta dir) "empty base cannot establish a clean checkout"
+                writeCommit "abc"
+
+                let loaded = Journal.readMeta dir |> ok
                 Expect.isFalse loaded.readOnly "legacy root"
                 Expect.equal loaded.addDirs [ "/more", true ] "additional directories"
-                Expect.equal loaded.worktree.Value.baseCommit "" "unknown base commit"
+                Expect.equal loaded.worktree.Value.baseCommit "abc" "required base commit"
+
+                let blank =
+                    { loaded with
+                        worktree =
+                            Some
+                                { loaded.worktree.Value with
+                                    baseCommit = " "
+                                }
+                    }
+
+                Expect.throwsT<InvalidDataException>
+                    (fun () -> Journal.encodeMeta blank |> ignore)
+                    "no unreadable metadata"
             }
 
             test "rejected metadata releases the lease before any history repair" {
@@ -897,22 +620,18 @@ let private io =
                     File.Delete path
                     do! rejectsFifo path read
                 }
-            testCaseTask "rewind zero clears an unsettled conversation while preserving initial board posts"
+            testCaseTask "rewind zero clears an unsettled conversation"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
                     use writer = SessionWriter.Create(tmp.Root, meta "s") |> ok
-                    let initial = writer.AppendBoardPost(0L, "user", [], "keep")
                     do! writeAll writer [ input "failed" ]
-                    writer.AppendBoardPost(1L, "user", [], "drop") |> ignore
                     Expect.isFalse (History.isSettledCutpoint (writer.Entries()) 0L) "zero is not a cutpoint"
                     Expect.isError (Journal.forkSession tmp.Root "s" 0L (meta "fork")) "no fork at zero"
 
                     let! reset = writer.Append(Event.Rewind 0L)
                     Expect.equal reset.seq 2L "reset is append-only"
                     Expect.isEmpty (History.activePath (writer.Entries())) "empty conversation"
-                    Expect.equal (writer.ReadBoard()) [ initial ] "live board"
-                    Expect.equal (Journal.readBoard writer.SessionDir) (Ok [ initial ]) "replayed board"
                 }
 
             testCaseTask "rejected rewinds and mismatched metadata leave the writer usable"
@@ -1002,6 +721,38 @@ let private io =
                     do! writeAll writer [ reply "2"; Event.Compaction(2L, "old", None); input "late" ]
                     Expect.equal writer.LastSeq 7L "no sequence gaps"
                 }
+            testCaseTask "rejected rewinds retain pending IDs and settled rewinds discard only abandoned calls"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    use writer = SessionWriter.Create(tmp.Root, meta "root") |> ok
+                    let call = model (calls [ read "reused" ])
+                    do! writeAll writer [ input "first"; call; reply "reused"; input "second"; call ]
+                    do! throwsTask<ArgumentException> (fun () -> writeAll writer [ Event.Rewind 5L ]) "unsettled"
+
+                    do!
+                        throwsTask<InvalidDataException>
+                            (fun () -> writeAll writer [ input "late" ])
+                            "pending after refusal"
+
+                    do!
+                        writeAll
+                            writer
+                            [
+                                Event.Rewind 3L
+                                Event.Compaction(3L, "summary", None)
+                                input "third"
+                                answer
+                            ]
+
+                    let fork = Journal.forkSession tmp.Root "root" writer.LastSeq (meta "fork")
+                    Expect.isOk fork "settled active path"
+                    use copy = SessionWriter.OpenExisting(tmp.Root, "fork") |> ok |> fst
+                    do! writeAll copy [ input "new"; call; reply "other" ]
+                    do! throwsTask<InvalidDataException> (fun () -> writeAll copy [ input "late" ]) "unknown result"
+                    do! writeAll copy [ reply "reused"; input "accepted" ]
+                }
+
             testCaseTask "reopen repairs missing results once before new input"
             <| fun () ->
                 task {
@@ -1018,6 +769,9 @@ let private io =
                         use writer = SessionWriter.OpenExisting(tmp.Root, "s") |> ok |> fst
                         let repaired = start @ History.repair (entries start)
                         Expect.equal (Journal.readEntries writer.SessionDir) (Ok(entries repaired)) "one repair"
+
+                    use recovered = SessionWriter.OpenExisting(tmp.Root, "s") |> ok |> fst
+                    do! writeAll recovered [ Event.Compaction(4L, "settled", None); input "after recovery" ]
                 }
             testCaseTask "files are immutable, private and present before pointers"
             <| fun () ->

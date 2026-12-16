@@ -211,13 +211,16 @@ module internal TuiState =
             denyIds = ids
         }
 
-    let actionable (s: TuiState) (frame: ApprovalFrame option) =
+    let presentedApproval (s: TuiState) (frame: ApprovalFrame option) =
         match frame, currentApproval s with
-        | Some shown, Some(id, _, false) when
-            s.editor.Length = 0 && shown.sessionId = s.meta.id && shown.approvalId = id
-            ->
-            Some shown
+        | Some shown, Some(id, _, false) when shown.sessionId = s.meta.id && shown.approvalId = id -> Some shown
         | _ -> None
+
+    let actionable (s: TuiState) frame =
+        if s.editor.Length = 0 then
+            presentedApproval s frame
+        else
+            None
 
     let batchIds (s: TuiState) (shown: ApprovalFrame) decision =
         let ids =
@@ -231,12 +234,24 @@ module internal TuiState =
     // Reuse the committed rows across streaming frames. Only project the last revision of a burst.
     let stream (s: TuiState) =
         let rootId, children = s.meta.id, s.history.activeChildren
+        let questions = s.history.pendingQuestions
         let stable, streams, approval = s.stable, s.streams, currentApproval s
 
         let entries =
             lazy
                 (let tail =
                     [
+                        for KeyValue(id, q) in questions do
+                            let body =
+                                String.concat "\n" [ yield q.prompt; yield! q.options; yield $"/answer {id} <answer>" ]
+
+                            yield
+                                item
+                                    $"question-{id}"
+                                    TranscriptKind.Notice
+                                    $"{q.agentName} · Question"
+                                    body
+                                    ItemState.Complete
                         match approval with
                         | None -> ()
                         | Some(_, a, _) ->
@@ -377,6 +392,7 @@ module internal TuiState =
         elif
             next.streams.Count <> s.streams.Count
             || (relabel && Map.exists (fun id _ -> id <> s.meta.id) next.streams)
+            || not (obj.ReferenceEquals(s.history.pendingQuestions, next.history.pendingQuestions))
             || not (obj.ReferenceEquals(s.history.pendingApprovals, next.history.pendingApprovals))
             || (currentApproval next
                 |> Option.exists (fun (_, a, _) -> approvalAgent before a <> approvalAgent after a))
@@ -485,13 +501,38 @@ module internal TuiState =
                 else
                     reset restored
             | ServerEvent.MetadataChanged meta -> { s with history.meta = meta }
-            | ServerEvent.ProcsChanged procs -> { s with history.activeProcs = procs }
-            | ServerEvent.ChildrenChanged children ->
+            | ServerEvent.ProcStarted p ->
                 { s with
-                    history.activeChildren = children
+                    history.activeProcs = p :: h.activeProcs
                 }
-                |> activeStreams children
+            | ServerEvent.ProcStopped id ->
+                { s with
+                    history.activeProcs = h.activeProcs |> List.filter (fun p -> p.procId <> id)
+                }
+            | ServerEvent.ChildStarted child ->
+                { s with
+                    history.activeChildren = child :: h.activeChildren
+                }
                 |> refreshLive s
+            | ServerEvent.ChildStopped id ->
+                { s with
+                    history.activeChildren = h.activeChildren |> List.filter (fun child -> child.sessionId <> id)
+                    streams = s.streams.Remove id
+                    childStreaming = s.childStreaming.Remove id
+                    tools = s.tools |> Map.filter (fun (agent, _) _ -> agent <> id)
+                    childTools = s.childTools |> Set.filter (fun (agent, _) -> agent <> id)
+                }
+                |> refreshLive s
+            | ServerEvent.QuestionRequired q ->
+                { s with
+                    history.pendingQuestions = h.pendingQuestions.Add(q.questionId, q)
+                }
+                |> stream
+            | ServerEvent.QuestionResolved id ->
+                { s with
+                    history.pendingQuestions = h.pendingQuestions.Remove id
+                }
+                |> stream
             | ServerEvent.EntryCommitted e when e.seq <= h.snapshotSeq -> s
             | ServerEvent.EntryCommitted e ->
                 let history entries =
@@ -589,7 +630,6 @@ module internal TuiState =
                         history.activeChildren = []
                     }
             | ServerEvent.StatusChanged value -> { s with history.status = value }
-            | ServerEvent.BoardPosted entry -> panel TranscriptKind.Notice (Cli.boardTitle entry) entry.text s
             | ServerEvent.Error text -> info text s
             | ServerEvent.Completed { outcome = outcome } ->
                 let doneState = reset { s with history.activeRunId = None }
@@ -608,7 +648,10 @@ module internal TuiState =
         { next with
             director =
                 { input with
-                    HasQuestion = input.HasQuestion || not next.history.pendingApprovals.IsEmpty
+                    HasQuestion =
+                        input.HasQuestion
+                        || not next.history.pendingApprovals.IsEmpty
+                        || not next.history.pendingQuestions.IsEmpty
                     IsRunningTool = not next.tools.IsEmpty || not next.childTools.IsEmpty
                 }
         }

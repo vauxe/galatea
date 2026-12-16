@@ -31,6 +31,15 @@ type ApprovalDecision =
     | Approve
     | Deny of string option
 
+type QuestionRequest =
+    {
+        questionId: string
+        sessionId: SessionId
+        agentName: string
+        prompt: string
+        options: string list
+    }
+
 type ApprovalRequest =
     {
         approvalId: string
@@ -94,13 +103,13 @@ module SessionCreate =
     let read e : SessionCreate =
         {
             cwd = getString "cwd" e
-            title = defaultArg (tryGetString "title" e) ""
+            title = getString "title" e
             template = tryGetString "template" e
             model = tryGetString "model" e
             autonomy = Option.map Config.parseAutonomy (tryGetString "autonomy" e)
             addDirs = SessionMeta.readDirs e
-            readOnly = defaultArg (tryGetBool "readOnly" e) false
-            worktree = defaultArg (tryGetBool "worktree" e) false
+            readOnly = getBool "readOnly" e
+            worktree = getBool "worktree" e
             env =
                 match tryGetProperty "env" e with
                 | None -> Map.empty
@@ -116,6 +125,7 @@ type HistorySnapshot =
         status: SessionStatus
         activeRunId: RunId option
         pendingApprovals: Map<string, ApprovalRequest>
+        pendingQuestions: Map<string, QuestionRequest>
         activeChildren: ActiveChildSummary list
         activeProcs: ProcessSummary list
         entries: Entry list
@@ -147,7 +157,7 @@ type SessionCommand =
     | NoticeInput of text: string
     | Print of HeadlessRequest
     | Steer of string
-    | BoardPost of mentions: string list * text: string
+    | AnswerQuestion of questionId: string * answer: string
     | Approve of approvalId: string * decision: ApprovalDecision
     | Cancel
     | CancelRun of runId: RunId
@@ -166,7 +176,6 @@ type CommandReply =
     | Refused of string
     | Forked of SessionSummary
     | Answer of string
-    | BoardPosted of entry: BoardEntry * notified: string list * offline: string list
 
 type MediaUpload = { bytes: byte[] }
 
@@ -174,12 +183,15 @@ type MediaUpload = { bytes: byte[] }
 type ServerEvent =
     | Snapshot of HistorySnapshot
     | MetadataChanged of SessionMeta
-    | ChildrenChanged of ActiveChildSummary list
-    | ProcsChanged of ProcessSummary list
+    | ChildStarted of ActiveChildSummary
+    | ChildStopped of sessionId: SessionId
+    | ProcStarted of ProcessSummary
+    | ProcStopped of procId: string
+    | QuestionRequired of QuestionRequest
+    | QuestionResolved of questionId: string
     | Delta of runId: RunId * agentId: SessionId * agentName: string * text: string
     | ToolEvent of runId: RunId * agentId: SessionId * agentName: string * Galatea.Core.ToolEvent
     | EntryCommitted of Entry
-    | BoardPosted of BoardEntry
     | ApprovalRequired of ApprovalRequest
     | ApprovalResolved of approvalId: string
     | StatusChanged of SessionStatus
@@ -193,7 +205,6 @@ type EngineClient =
         listSessions: CancellationToken -> Task<SessionSummary list>
         createSession: SessionCreate -> CancellationToken -> Task<SessionSummary>
         deleteSession: SessionId -> CancellationToken -> Task<unit>
-        getBoard: SessionId -> int64 -> CancellationToken -> Task<BoardEntry list>
         getHistory: SessionId -> int64 -> CancellationToken -> Task<HistorySnapshot>
         getRun: SessionId -> RunId -> CancellationToken -> Task<RunState>
         sendCommand: SessionId -> SessionCommand -> CancellationToken -> Task<CommandReply>
@@ -460,11 +471,14 @@ type internal Subscriber(local: bool) =
                     | ServerEvent.Delta(runId, agentId, name, text) -> append runId agentId name text
                     | ServerEvent.Snapshot _
                     | ServerEvent.MetadataChanged _
-                    | ServerEvent.ChildrenChanged _
-                    | ServerEvent.ProcsChanged _
+                    | ServerEvent.ChildStarted _
+                    | ServerEvent.ChildStopped _
+                    | ServerEvent.ProcStarted _
+                    | ServerEvent.ProcStopped _
+                    | ServerEvent.QuestionRequired _
+                    | ServerEvent.QuestionResolved _
                     | ServerEvent.ToolEvent _
                     | ServerEvent.EntryCommitted _
-                    | ServerEvent.BoardPosted _
                     | ServerEvent.ApprovalRequired _
                     | ServerEvent.ApprovalResolved _
                     | ServerEvent.StatusChanged _
@@ -549,7 +563,6 @@ module private Runtime =
             approvalTtl: TimeSpan option
             scopedProcesses: ProcessTable option
             interactive: bool
-            acceptsBoard: bool
         }
 
     // Admission is already closed. Settle outstanding tool calls before appending accepted input.
@@ -572,52 +585,50 @@ module private Runtime =
             latestNote = Journal.latestNoteOnPath path
         }
 
-    let boardNotice (entry: BoardEntry) =
-        $"[board #{entry.seq} from {entry.author}{BoardEntry.mentionSuffix entry}]: {entry.text}"
-
-    let validateBoard mentions (text: string) =
-        let text = text.Trim()
-        let names = List.distinct mentions
-
-        if text = "" || text.Contains '\000' || Encoding.UTF8.GetByteCount text > 2048 then
-            Error "Board text must be nonempty, NUL-free and at most 2048 UTF-8 bytes."
-        elif names.Length > 8 then
-            Error "Mention up to 8 distinct agents."
-        else
-            Ok(names, text)
-
     [<Sealed; NoEquality; NoComparison>]
     type Session
         (
             home,
             config,
             hostEnv,
-            writeBoard,
             writer: SessionWriter,
             initial: SessionMeta,
             env: Map<string, string>,
-            createProcesses: (ProcessSummary list -> unit) -> ProcessTable,
+            createProcesses: (ProcessChange -> unit) -> ProcessTable,
             tickCount: unit -> int64
-        ) as this =
+        ) =
         let gate, order = Lock(), Lock()
         let subscriptions = HashSet<Subscriber>()
         let mutable meta = initial
 
         let mutable seqNo = writer.LastSeq
-        let mutable activeRootSeq = writer.InitialRootSeq
 
         let mutable pending: Map<string, ApprovalRequest * TaskCompletionSource<ApprovalDecision>> =
             Map.empty
 
-        let mutable children: Map<SessionId, ActiveChildSummary * (ChildCommand -> bool)> =
+        let mutable children: Map<SessionId, ActiveChildSummary * ChildControl> = Map.empty
+
+        let sharedBase = Path.Combine(home, "shared")
+        let shared = Path.Combine(sharedBase, Storage.safeName initial.id)
+
+        let writableDir id =
+            Path.Combine(shared, if id = initial.id then "root" else Storage.safeName id)
+
+        do
+            Config.ensurePrivateDir sharedBase
+            Config.ensurePrivateDir shared
+            Config.ensurePrivateDir (writableDir initial.id)
+
+        let inboxes = Dictionary<SessionId, Notifications.Inbox>()
+        let mutable noticeSeq = 0L
+        let childIndex = Agents.childIndex home initial.id
+        let mutable current: Run option = None
+        let sharedIds = HashSet<string>()
+        let scopedIds = HashSet<string>()
+
+        let mutable questions: Map<string, QuestionRequest * TaskCompletionSource<string>> =
             Map.empty
 
-        let childIndex = Agents.childIndex home initial.id
-        let broadcastsThrough = Dictionary<SessionId, int64>()
-        let mutable turnBoardStart = 0L
-        let mutable current: Run option = None
-        let mutable procsActive = false
-        let mutable scopedProcsActive = false
         let mutable prefix: Lazy<string> option = None
 
         let mutable side: (CancellationTokenSource * TaskCompletionSource<unit>) option =
@@ -633,85 +644,6 @@ module private Runtime =
         let touch () =
             Volatile.Write(&lastActivity, tickCount ())
 
-        let peerPath (info: ActiveChildSummary) =
-            if info.parentId = initial.id then
-                "root/" + info.name
-            else
-                match children.TryFind info.parentId with
-                | Some(parent, _) -> parent.name + "/" + info.name
-                | None -> info.sessionId
-
-        let peerLabel () =
-            let counts = Dictionary<string, int>()
-
-            for info, _ in children.Values do
-                counts[info.name] <- counts.GetValueOrDefault(info.name, 0) + 1
-
-            fun (info: ActiveChildSummary) ->
-                if
-                    counts[info.name] > 1
-                    || info.name = initial.id
-                    || children.ContainsKey info.name
-                then
-                    peerPath info
-                else
-                    info.name
-
-        let validMention (name: string) qualified =
-            if qualified && name.Length <= 65 then
-                match name.Split '/' with
-                | [| parent; child |] -> (parent = "root" || Agents.valid parent) && Agents.valid child
-                | _ -> false
-            else
-                Agents.valid name
-
-        // Resolve against a single live snapshot. Only broadcasts follow later registrations.
-        let resolveMentions (authorId: SessionId option) names =
-            let resolve (name: string) =
-                let qualified = name.Contains '/'
-
-                if name = "root" || name = initial.id then
-                    Ok(Some initial.id)
-                elif children.ContainsKey name then
-                    Ok(Some name)
-                elif not (validMention name qualified) then
-                    Error $"Invalid board mention '{name}'."
-                else
-                    let label = if qualified then peerPath else _.name
-
-                    let matches =
-                        [
-                            for info, _ in children.Values do
-                                if label info = name then
-                                    yield info.sessionId
-                        ]
-
-                    match matches with
-                    | [] -> Ok None
-                    | [ id ] -> Ok(Some id)
-                    | ids ->
-                        let candidates = String.concat ", " ids
-                        Error $"Ambiguous board mention '{name}'. Use a session ID ({candidates})."
-
-            // Preserve the first spelling for delivery and every spelling for offline receipts.
-            let labels = OrderedDictionary<SessionId, string>()
-
-            let rec loop acc remaining =
-                match remaining with
-                | [] -> Ok(List.rev acc, labels)
-                | "all" :: _ when authorId.IsSome && authorId <> Some initial.id ->
-                    Error "Only root and user may mention @all."
-                | "all" :: rest -> loop acc rest
-                | name :: rest ->
-                    match resolve name with
-                    | Error e -> Error e
-                    | Ok(Some id) when Some id = authorId -> Error "Cannot mention yourself."
-                    | Ok target ->
-                        target |> Option.iter (fun id -> labels.TryAdd(id, name) |> ignore)
-                        loop ((name, target) :: acc) rest
-
-            loop [] names
-
         let status () =
             sessionStatus (current.IsSome || side.IsSome) pending
 
@@ -724,7 +656,7 @@ module private Runtime =
 
         // Serialize publications, including mutations that determine snapshot boundaries.
         // Subscriber queues are always written after releasing the session lock.
-        let changeThen update afterPublish =
+        let change update =
             Sync.withLock order (fun () ->
                 let result, events, targets =
                     Sync.withLock gate (fun () ->
@@ -747,13 +679,7 @@ module private Runtime =
                     if not (List.forall s.Publish events) then
                         unregister s
 
-                afterPublish result)
-
-        let change update = changeThen update id
-
-        // A run cannot finish its last drain between selection and delivery of a board push.
-        let closeAdmission action =
-            Sync.withLock order (fun () -> Sync.withLock gate action)
+                result)
 
         let readInputs (run: Run) =
             let mutable input = Unchecked.defaultof<Input>
@@ -763,43 +689,53 @@ module private Runtime =
                     yield input
             ]
 
+        let rootOnline () =
+            current
+            |> Option.exists (fun r -> not r.cts.IsCancellationRequested && not r.steer.Reader.Completion.IsCompleted)
+
         let activeChildren () =
             [ for info, _ in children.Values -> info ]
-
-        let childrenChanged () =
-            if subscriptions.Count = 0 then
-                []
-            else
-                [ ServerEvent.ChildrenChanged(activeChildren ()) ]
 
         let scopedProcesses () =
             current |> Option.bind _.scopedProcesses
 
-        let activeProcs shared =
+        // Track publication separately from process completion. An exit may be waiting
+        // to take the session lock when a snapshot or run cleanup observes the table.
+        let processChange (scope: RunId option) event =
+            change (fun () ->
+                if scope.IsSome && scope <> Option.map (fun (r: Run) -> r.runId) current then
+                    (), []
+                else
+                    let ids = if scope.IsSome then scopedIds else sharedIds
+                    touch ()
+
+                    match event with
+                    | ProcessChange.Started p ->
+                        ids.Add p.procId |> ignore
+                        (), [ ServerEvent.ProcStarted p ]
+                    | ProcessChange.Stopped id ->
+                        ids.Remove id |> ignore
+                        (), [ ServerEvent.ProcStopped id ])
+
+        let processes = createProcesses (processChange None)
+
+        let activeProcs () =
+            let visible (table: ProcessTable) (ids: HashSet<string>) =
+                table.ListActive() |> List.filter (fun p -> ids.Contains p.procId)
+
+            let shared = visible processes sharedIds
+
             match scopedProcesses () with
-            | None -> shared, false
-            | Some table ->
-                let scoped = table.ListActive()
-                List.append scoped shared, not scoped.IsEmpty
-
-        let processes = createProcesses (fun _ -> change this.ProcsChanged)
-
-        // A process can leave the table before its exit callback takes gate.
-        // Only ProcsChanged can clear the flag and restart the idle clock.
-        let sharedProcs () =
-            let shared = processes.ListActive()
-            procsActive <- procsActive || not shared.IsEmpty
-            shared
-
-        let hasProcesses () =
-            procsActive || not (sharedProcs ()).IsEmpty
+            | None -> shared
+            | Some table -> List.append (visible table scopedIds) shared
 
         let active () =
             current.IsSome
             || side.IsSome
             || not pending.IsEmpty
             || not children.IsEmpty
-            || hasProcesses ()
+            || sharedIds.Count > 0
+            || not questions.IsEmpty
             || writer.HasPendingWrites
 
         let capture subscriber =
@@ -808,11 +744,6 @@ module private Runtime =
                     raise (ObjectDisposedException meta.id)
 
                 subscriber |> Option.iter (fun s -> subscriptions.Add s |> ignore)
-                let procs, hasScoped = activeProcs (sharedProcs ())
-
-                // A new subscriber may see a launch before its callback. Only a broadcast clears it for everyone.
-                if subscriber.IsSome && hasScoped then
-                    scopedProcsActive <- true
 
                 {
                     meta = meta
@@ -821,7 +752,8 @@ module private Runtime =
                     activeRunId = current |> Option.map _.runId
                     pendingApprovals = pending |> Map.map (fun _ (req, _) -> req)
                     activeChildren = activeChildren ()
-                    activeProcs = procs
+                    activeProcs = activeProcs ()
+                    pendingQuestions = questions |> Map.map (fun _ (req, _) -> req)
                     entries = []
                     latestNote = None
                 })
@@ -832,38 +764,24 @@ module private Runtime =
             |> List.takeWhile (fun e -> e.seq <= live.snapshotSeq)
             |> projectHistory afterSeq live
 
+        member _.Shared = shared
+        member _.WritableDir id = writableDir id
         member _.ChildIndex = childIndex
         member _.Writer = writer
         member _.Meta = Sync.withLock gate (fun () -> meta)
         member _.Summary = Sync.withLock gate (fun () -> { meta = meta; status = status () })
         member _.Processes = processes
 
-        member private _.ProcsChanged() =
-            let shared = processes.ListActive()
-            procsActive <- not shared.IsEmpty
-            touch ()
-
-            if subscriptions.Count = 0 then
-                (), []
-            else
-                let procs, hasScoped = activeProcs shared
-                scopedProcsActive <- hasScoped
-                (), [ ServerEvent.ProcsChanged procs ]
-
         member _.NewProcesses runId =
-            createProcesses (fun _ ->
-                change (fun () ->
-                    if current |> Option.exists (fun run -> run.runId = runId) then
-                        this.ProcsChanged()
-                    else
-                        (), []))
+            createProcesses (processChange (Some runId))
 
         member _.KillProcess id =
-            let owns (table: ProcessTable) =
-                table.ListActive() |> List.exists (fun p -> p.procId = id)
-
             let table =
-                Sync.withLock gate (fun () -> scopedProcesses () |> Option.filter owns |> Option.defaultValue processes)
+                Sync.withLock gate (fun () ->
+                    if scopedIds.Contains id then
+                        scopedProcesses () |> Option.defaultValue processes
+                    else
+                        processes)
 
             table.Kill(id, 200)
 
@@ -1027,126 +945,90 @@ module private Runtime =
         member _.Append event =
             writer.Append(
                 event,
-                fun entry rootSeq commit ->
+                fun entry commit ->
                     change (fun () ->
                         commit ()
                         seqNo <- entry.seq
-                        activeRootSeq <- rootSeq
                         (), [ ServerEvent.EntryCommitted entry ])
             )
 
-        member _.ReadBoard after =
-            Sync.withLock gate (fun () -> writer.ReadBoard() |> List.skipWhile (fun e -> e.seq <= after))
-
-        member _.BoardPeers caller () =
+        member _.Peers() =
             Sync.withLock gate (fun () ->
-                let label = peerLabel ()
-
                 [
-                    if caller <> initial.id && current.IsSome then
-                        "root"
-                    for info, _ in children.Values do
-                        if info.sessionId <> caller then
-                            label info
+                    if rootOnline () then
+                        yield initial.id, "root", None, writableDir initial.id
+                    for info, control in children.Values do
+                        if control.Online then
+                            yield info.sessionId, info.name, Some info.parentId, writableDir info.sessionId
                 ])
 
-        member _.PostBoard (sender: SessionMeta option) mentions text =
-            let author = sender |> Option.map agentName |> Option.defaultValue "user"
-            let authorId = sender |> Option.map _.id
-            let all = List.contains "all" mentions
-
-            let acceptsBoard (run: Run) =
-                run.acceptsBoard && not run.cts.IsCancellationRequested
-
-            let resolve (names, body) =
+        member _.Notify senderId target path summary =
+            match target with
+            | NotificationTarget.All when senderId <> initial.id -> Error "Only root may notify @all."
+            | NotificationTarget.Session id when id = senderId -> Error "Cannot notify yourself."
+            | NotificationTarget.All
+            | NotificationTarget.Session _ ->
                 Sync.withLock gate (fun () ->
-                    resolveMentions authorId names
-                    |> Result.map (fun (resolved, labels) ->
-                        let ids =
-                            [
-                                yield! labels.Keys
-                                if all then
-                                    if authorId.IsNone && Option.exists acceptsBoard current then
-                                        yield initial.id
+                    noticeSeq <- noticeSeq + 1L
 
-                                    yield! children.Keys
-                            ]
-                            |> List.distinct
+                    let notice =
+                        {
+                            seq = noticeSeq
+                            senderId = senderId
+                            path = path
+                            summary = summary
+                        }
 
-                        names, body, resolved, labels, ids))
+                    let deliver id =
+                        let inbox =
+                            match inboxes.TryGetValue id with
+                            | true, inbox -> inbox
+                            | false, _ ->
+                                let inbox = Notifications.Inbox()
+                                inboxes.Add(id, inbox)
+                                inbox
 
-            let commit (apply: unit -> BoardEntry) () =
-                let entry = apply ()
+                        Notifications.enqueue inbox notice
 
-                let targets =
-                    [
-                        match current with
-                        | Some run when
-                            acceptsBoard run
-                            && authorId <> Some initial.id
-                            && (all || List.contains initial.id entry.mentionIds)
-                            ->
-                            let source = if authorId.IsNone then User else Notice
-                            yield initial.id, "root", fun message -> run.steer.Writer.TryWrite(source, message, [])
-                        | Some _
-                        | None -> ()
+                    match target with
+                    | NotificationTarget.All ->
+                        let mutable delivered, full = 0, 0
 
-                        if all then
-                            let label = peerLabel ()
+                        for info, control in children.Values do
+                            if control.Online then
+                                match deliver info.sessionId with
+                                | NotificationStatus.Delivered -> delivered <- delivered + 1
+                                | NotificationStatus.QueueFull -> full <- full + 1
+                                | NotificationStatus.Offline -> ()
 
-                            for info, control in children.Values do
-                                yield info.sessionId, label info, ChildCommand.Board >> control
-                        else
-                            for id in entry.mentionIds do
-                                match children.TryFind id with
-                                | Some(info, control) -> yield id, info.name, ChildCommand.Board >> control
-                                | None -> ()
-                    ]
+                        Ok(noticeSeq, NotificationReceipt.Broadcast(delivered, full))
+                    | NotificationTarget.Session target ->
+                        let online =
+                            if target = initial.id then
+                                rootOnline ()
+                            else
+                                children.TryFind target |> Option.exists (fun (_, control) -> control.Online)
 
-                (entry, targets), [ ServerEvent.BoardPosted entry ]
+                        let status =
+                            if online then
+                                deliver target
+                            else
+                                NotificationStatus.Offline
 
-            let deliver resolved (labels: OrderedDictionary<SessionId, string>) (entry, targets) =
-                let message = boardNotice entry
-                let delivered = HashSet<SessionId>()
+                        Ok(noticeSeq, NotificationReceipt.Direct status))
 
-                let notified =
-                    [
-                        for id, label, push in targets do
-                            if push message then
-                                delivered.Add id |> ignore
-                                yield labels.GetValueOrDefault(id, label)
-                    ]
+        // Drained into the receiver's history only when consumed before a model turn.
+        member _.DrainNotices id =
+            let mutable inbox = Unchecked.defaultof<Notifications.Inbox>
 
-                if all then
-                    Sync.withLock gate (fun () ->
-                        for id in delivered do
-                            if id <> initial.id then
-                                broadcastsThrough[id] <- entry.seq)
-
-                let offline =
-                    [
-                        for name, target in resolved do
-                            if not (Option.exists delivered.Contains target) then
-                                yield name
-                    ]
-
-                entry, notified, offline
-
-            match validateBoard mentions text |> Result.bind resolve with
-            | Error reason -> Task.FromResult(Error reason)
-            | Ok(names, body, resolved, labels, ids) ->
-                writer.AppendBoardPostAsync(
-                    writeBoard,
-                    (fun () -> Sync.withLock gate (fun () -> activeRootSeq)),
-                    author,
-                    names,
-                    body,
-                    (fun apply -> Ok(changeThen (commit apply) (deliver resolved labels))),
-                    ?authorId = authorId,
-                    mentionIds = ids
-                )
+            if Sync.withLock gate (fun () -> inboxes.Remove(id, &inbox)) then
+                Notifications.drain inbox
+            else
+                []
 
         member _.Child (m: SessionMeta) control =
+            Config.ensurePrivateDir (writableDir m.id)
+
             change (fun () ->
                 let info =
                     {
@@ -1156,28 +1038,69 @@ module private Runtime =
                     }
 
                 children <- children.Add(m.id, (info, control))
-
-                // Replay only broadcasts from this turn that this child has not seen.
-                let through = broadcastsThrough.GetValueOrDefault(m.id, turnBoardStart)
-
-                if writer.LastBoardSeq > through then
-                    for entry in writer.ReadBoard() do
-                        if
-                            entry.seq > through
-                            && List.contains "all" entry.mentions
-                            && control (ChildCommand.Board(boardNotice entry))
-                        then
-                            broadcastsThrough[m.id] <- entry.seq
-
-                (), childrenChanged ())
+                (), [ ServerEvent.ChildStarted info ])
 
         member _.RemoveChild id =
             change (fun () ->
-                children <- children.Remove id
-                (), childrenChanged ())
+                inboxes.Remove id |> ignore
+
+                if children.ContainsKey id then
+                    children <- children.Remove id
+                    (), [ ServerEvent.ChildStopped id ]
+                else
+                    (), [])
 
         member _.FindChild id =
             Sync.withLock gate (fun () -> children.TryFind id)
+
+        member _.RequestQuestion(req: QuestionRequest, ct: CancellationToken) =
+            task {
+                let id = req.questionId
+
+                let reply =
+                    TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let admitted =
+                    change (fun () ->
+                        ct.ThrowIfCancellationRequested()
+
+                        match current with
+                        | Some run when
+                            run.interactive
+                            && not run.cts.IsCancellationRequested
+                            && not (questions.ContainsKey id)
+                            && questions.Count < 64
+                            ->
+                            questions <- questions.Add(id, (req, reply))
+                            true, [ ServerEvent.QuestionRequired req ]
+                        | Some _
+                        | None -> false, [])
+
+                if not admitted then
+                    return Error "Question unavailable."
+                else
+                    use _cancel =
+                        ct.Register(fun () ->
+                            change (fun () ->
+                                if reply.TrySetCanceled ct then
+                                    questions <- questions.Remove id
+                                    (), [ ServerEvent.QuestionResolved id ]
+                                else
+                                    (), []))
+
+                    let! answer = reply.Task
+                    return Ok answer
+            }
+
+        member _.AnswerQuestion(id, answer) =
+            change (fun () ->
+                match questions.TryFind id with
+                | None -> CommandReply.Refused "No such pending question.", []
+                | Some _ when String.IsNullOrWhiteSpace answer -> CommandReply.Refused "Answer required.", []
+                | Some(_, reply) ->
+                    questions <- questions.Remove id
+                    reply.SetResult answer
+                    CommandReply.Accepted, [ ServerEvent.QuestionResolved id ])
 
         member _.Approve(id, decision) =
             Sync.withLock gate (fun () ->
@@ -1241,16 +1164,21 @@ module private Runtime =
 
         member _.Begin run =
             change (fun () ->
-                broadcastsThrough.Clear()
-                turnBoardStart <- writer.LastBoardSeq
                 current <- Some run
                 (), [])
 
         member _.TryWrite input =
             Sync.withLock gate (fun () ->
                 match current with
-                | Some r when r.interactive && not r.cts.IsCancellationRequested -> r.steer.Writer.TryWrite input
-                | _ -> false)
+                | Some r when r.interactive && not r.cts.IsCancellationRequested ->
+                    if r.steer.Writer.TryWrite input then
+                        Delivery.Accepted
+                    elif r.steer.Reader.Completion.IsCompleted then
+                        Delivery.Closed
+                    else
+                        Delivery.QueueFull
+                | Some _
+                | None -> Delivery.Closed)
 
         member _.Cancel() =
             Sync.withLock gate (fun () ->
@@ -1267,7 +1195,7 @@ module private Runtime =
                 | None -> CommandReply.Refused "Run not active.")
 
         member _.Drain(run: Run, mode) =
-            closeAdmission (fun () ->
+            Sync.withLock gate (fun () ->
                 let inputs = readInputs run
 
                 if mode = DrainMode.FinishIfEmpty && inputs.IsEmpty then
@@ -1278,7 +1206,7 @@ module private Runtime =
         member this.Finish(run: Run, outcome: Outcome, spentTokens, remember) =
             task {
                 let queued =
-                    closeAdmission (fun () ->
+                    Sync.withLock gate (fun () ->
                         run.steer.Writer.TryComplete() |> ignore
                         readInputs run)
 
@@ -1301,16 +1229,22 @@ module private Runtime =
 
                 change (fun () ->
                     current <- None
+                    inboxes.Clear()
                     touch ()
                     let completed = ServerEvent.Completed result
 
-                    // The exit callback may still be waiting to publish when the scoped table is detached.
                     let events =
-                        if run.scopedProcesses.IsSome && scopedProcsActive then
-                            scopedProcsActive <- false
-                            [ ServerEvent.ProcsChanged(sharedProcs ()); completed ]
-                        else
-                            [ completed ]
+                        [
+                            for id in scopedIds do
+                                yield ServerEvent.ProcStopped id
+                            for KeyValue(id, (_, reply)) in questions do
+                                reply.TrySetCanceled() |> ignore
+                                yield ServerEvent.QuestionResolved id
+                            yield completed
+                        ]
+
+                    scopedIds.Clear()
+                    questions <- Map.empty
 
                     match final with
                     | Outcome.Failed e -> (), ServerEvent.Error e :: events
@@ -1349,7 +1283,7 @@ module private Runtime =
                         unregister s
             }
 
-    let systemPrefix home shared (meta: SessionMeta) catalog =
+    let systemPrefix home (session: Session) (meta: SessionMeta) catalog =
         let pinned scope =
             Memory.read home scope |> Result.map _.content |> Result.defaultValue ""
 
@@ -1359,12 +1293,13 @@ module private Runtime =
             |> Result.defaultValue ""
 
         [
-            $"You are Galatea, a coding agent. Workspace: {meta.cwd}. Shared directory: {shared}."
-            "Use $GALATEA_SHARED for structured artifacts (contract.md, <agent>-findings.md)."
-            "One writer per file. No secrets or raw logs."
-            "Use board (read, post, peers) for short summaries and $GALATEA_SHARED/<file> paths. Explicit mentions send @ notifications."
+            $"You are Galatea, a coding agent. Workspace: {meta.cwd}. Your session ID: {meta.id}."
+            $"Read shared artifacts under $GALATEA_SHARED ({session.Shared}). Your directory is $GALATEA_SHARED_DIR ({session.WritableDir meta.id})."
             if meta.readOnly then
                 "Read-only plan mode."
+            else
+                "Publish shared files with edit only under $GALATEA_SHARED_DIR. No secrets or raw logs."
+            "Use agent(op=peers) for online session IDs and paths. agent(op=notify, target, path, summary) takes a session ID or, for root only, @all. Notices appear once at the next inference and never wake agents."
             for path, ro in meta.addDirs do
                 $"Additional directory: {path} (read-only: {ro})"
             instructions home
@@ -1478,7 +1413,7 @@ module private Runtime =
             | ContentBlock.Opaque _ -> None)
         |> String.concat ""
 
-    let corrected (loop: LoopConfig) history check ct =
+    let corrected (loop: LoopConfig) (drainSteerOnly: unit -> Input list) history check ct =
         task {
             let mutable needsCorrection = false
 
@@ -1494,9 +1429,12 @@ module private Runtime =
 
                 loop.ports.append event
 
-            // A queued message takes precedence over correction. Keep admission open for the retry.
+            // A queued steer takes precedence over correction without letting notices bypass the tool-free retry.
             let drain mode =
-                loop.ports.drainInputs (if needsCorrection then DrainMode.Continue else mode)
+                if needsCorrection then
+                    drainSteerOnly ()
+                else
+                    loop.ports.drainInputs mode
 
             let first =
                 { loop with
@@ -1545,11 +1483,9 @@ module private Runtime =
 open Runtime
 
 [<Sealed; NoEquality; NoComparison>]
-type SessionEngine
-    internal (home: string, config: AppConfig, fetch, ?writeBoard, ?tickCount, ?createProcesses, ?idleTtl) =
+type SessionEngine internal (home: string, config: AppConfig, fetch, ?tickCount, ?createProcesses, ?idleTtl) =
     do UnixFileStatus.raiseOpenFileLimit ()
 
-    let writeBoard = defaultArg writeBoard Journal.writeBoard
 
     let createProcesses =
         defaultArg createProcesses (fun changed -> new ProcessTable(onChanged = changed))
@@ -1631,7 +1567,6 @@ type SessionEngine
     let gate = new SemaphoreSlim(config.maxConcurrentInfer, config.maxConcurrentInfer)
     let reviewer = new SemaphoreSlim(config.reviewConcurrency, config.reviewConcurrency)
     let dispatcher = new ProviderDispatcher(home, config, gate = gate)
-    let shared id = Path.Combine(home, "shared", id)
 
     let ensure () =
         if draining then
@@ -1670,7 +1605,7 @@ type SessionEngine
 
             finishChanges ())
 
-    let admit id (ct: CancellationToken) action =
+    let acquire id (ct: CancellationToken) =
         ct.ThrowIfCancellationRequested()
 
         let wait =
@@ -1696,26 +1631,75 @@ type SessionEngine
             | None -> ()
 
             ct.ThrowIfCancellationRequested()
+        with _ ->
+            // boundary: failed admission must release its reservation, including cancelled waiters.
+            release id acquired
+            reraise ()
+
+    let admit id ct action =
+        acquire id ct
+
+        try
             action ()
         finally
-            release id acquired
+            release id true
 
-    let register env (writer: SessionWriter, m: SessionMeta) =
+    let register env (writer: SessionWriter) (m: SessionMeta) =
+        let session =
+            Session(home, config, hostEnv, writer, m, env, createProcesses, tickCount)
+
+        Sync.withLock registry (fun () -> sessions.Add(m.id, session))
+        session
+
+    let load id env =
+        let writer, meta =
+            SessionWriter.OpenExistingOrThrow(home, id, expectedRole = SessionRole.Root)
+
         try
-            Config.ensurePrivateDir (shared m.id)
-
-            let session =
-                Session(home, config, hostEnv, writeBoard, writer, m, env, createProcesses, tickCount)
-
-            Sync.withLock registry (fun () -> sessions.Add(m.id, session))
-            session
+            register env writer meta
         with _ ->
+            // boundary: an existing session remains published if it cannot be loaded.
             (writer :> IDisposable).Dispose()
             reraise ()
 
-    let load id env =
-        SessionWriter.OpenExistingOrThrow(home, id, expectedRole = SessionRole.Root)
-        |> register env
+    let registerNew env (meta: SessionMeta) ct =
+        task {
+            let rollback () =
+                match meta.worktree with
+                | Some tree -> Agents.rollbackWorktree home tree hostEnv :> Task
+                | None -> Task.CompletedTask
+
+            let mutable admitted = false
+            let mutable fresh = None
+
+            try
+                try
+                    acquire meta.id ct
+                    admitted <- true
+                    let writer = SessionWriter.Create(home, meta) |> get
+                    fresh <- Some writer
+                    return register env writer meta
+                with ex ->
+                    // boundary: hide the new session before removing its checkout. If hiding
+                    // fails, preserve the checkout. Hold admission and flock through rollback.
+                    match fresh with
+                    | None -> do! rollback ()
+                    | Some writer ->
+                        use _lease = writer :> IAsyncDisposable
+                        do! writer.Drain()
+                        let hidden = writer.StageDelete(home, [])
+
+                        try
+                            do! rollback ()
+                        finally
+                            Directory.Delete(hidden, true)
+
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+                    return Unchecked.defaultof<Session>
+            finally
+                if admitted then
+                    release meta.id true
+        }
 
     let access id ct recoverFaulted cold action =
         admit id ct (fun () ->
@@ -1799,14 +1783,11 @@ type SessionEngine
                     else
                         None
                 cts = cts
-                steer = Channel.CreateUnbounded<Input>()
+                steer = Channel.CreateBounded<Input>(Agents.steerCapacity)
                 completion = TaskCompletionSource<RunResult>(TaskCreationOptions.RunContinuationsAsynchronously)
                 interactive = turn.IsInteractive
-                acceptsBoard = input.IsSome
             }
 
-        // A headless prompt is only committed if the loop starts. Board deliveries
-        // already accepted by the channel must survive even a failed correction.
         let mutable prompt =
             if run.interactive then
                 input |> Option.iter (fun value -> run.steer.Writer.TryWrite value |> ignore)
@@ -1831,23 +1812,31 @@ type SessionEngine
                 BudgetStatus.Ok
 
         let root = s.Meta
-        let sharedDir = shared root.id
         let schema = headless |> Option.bind _.jsonSchema
         let validation = schema |> Option.map JsonSchema.compile
 
         let notice text : Input = Notice, text, []
 
-        let drain control mode =
-            match control with
-            | Some(child: ChildControl) -> child.Drain mode |> List.map notice
-            | None ->
-                let inputs = s.Drain(run, mode)
+        let drain id control includeNotices mode =
+            let pending =
+                match mode with
+                | DrainMode.Continue when includeNotices -> s.DrainNotices id
+                | DrainMode.Continue
+                | DrainMode.FinishIfEmpty -> []
 
-                match prompt with
-                | None -> inputs
-                | Some value ->
-                    prompt <- None
-                    value :: inputs
+            let inputs =
+                match control with
+                | Some(child: ChildControl) -> child.Drain mode |> List.map notice
+                | None ->
+                    let inputs = s.Drain(run, mode)
+
+                    match prompt with
+                    | None -> inputs
+                    | Some value ->
+                        prompt <- None
+                        value :: inputs
+
+            if pending.IsEmpty then inputs else inputs @ pending
 
         // A struct tuple keeps the recursive callback a single argument after F# optimization.
         let rec drive
@@ -1859,8 +1848,7 @@ type SessionEngine
                 let name = agentName meta
                 let catalog = catalogFor meta.cwd
 
-                let prefix () =
-                    systemPrefix home sharedDir meta catalog
+                let prefix () = systemPrefix home s meta catalog
 
                 let prefix =
                     if depth > 0 then
@@ -1938,9 +1926,8 @@ type SessionEngine
                         processes = procs
                         agents = agents
                         mcp = s.Mcp
-                        readBoard = s.ReadBoard
-                        postBoard = s.PostBoard(Some meta)
-                        boardPeers = s.BoardPeers meta.id
+                        peers = s.Peers
+                        notify = s.Notify meta.id
                         approve = s.Ask run meta
                         fetch = fetch
                         spill = fun id data -> task { let! _ = writer.WriteFileAtomic id data in return id }
@@ -1949,7 +1936,8 @@ type SessionEngine
                                 home = home
                                 workspaceRoot = meta.cwd
                                 addDirs = meta.addDirs
-                                sharedDir = sharedDir
+                                sharedDir = s.Shared
+                                writableDir = s.WritableDir meta.id
                                 callerIsSubAgent = depth > 0
                                 readOnly = meta.readOnly
                                 activeProcs = procs.ListActive
@@ -1957,6 +1945,7 @@ type SessionEngine
                                 modifiedFiles = s.Tracker.Snapshot
                                 gitDirtyFiles = s.DirtyFiles token meta.cwd
                                 filesDir = files
+                                auditGate = writer.AuditGate
                                 config =
                                     { config with
                                         defaultModel = Some meta.model
@@ -1980,7 +1969,7 @@ type SessionEngine
                                 summarize = Providers.summarize dispatcher opts (Some record)
                                 estimate = Providers.estimateTokens
                                 append = if depth = 0 then s.Append else writer.Append
-                                drainInputs = drain control
+                                drainInputs = drain meta.id control true
                                 budgetStatus = budget
                                 recordSpend = record
                                 emitToolEvent = fun e -> s.Emit(ServerEvent.ToolEvent(run.runId, meta.id, name, e))
@@ -2001,7 +1990,9 @@ type SessionEngine
                     | Interactive _
                     | Headless _ ->
                         match Option.bind Result.toOption validation with
-                        | Some check -> return! corrected loop history check ct
+                        | Some check ->
+                            return!
+                                corrected loop (fun () -> drain meta.id None false DrainMode.Continue) history check ct
                         | None -> return! Loop.run loop (history ()) ct
             }
 
@@ -2065,9 +2056,7 @@ type SessionEngine
                     List.takeWhile (fun e -> e.seq <= cut) path
 
             let context =
-                Context.project
-                    (s.Prefix(fun () -> systemPrefix home (shared m.id) m (Catalog.load home (Some m.cwd))))
-                    path
+                Context.project (s.Prefix(fun () -> systemPrefix home s m (Catalog.load home (Some m.cwd)))) path
 
             let opts =
                 { Providers.options s.Files with
@@ -2113,22 +2102,17 @@ type SessionEngine
         | SessionCommand.NoticeInput text ->
             let input = Notice, text, []
 
-            if s.TryWrite input then
-                accepted
-            else
-                launch (Interactive input)
+            match s.TryWrite input with
+            | Delivery.Accepted -> accepted
+            | Delivery.QueueFull -> refuse "Steering queue full."
+            | Delivery.Closed -> launch (Interactive input)
         | SessionCommand.Print req -> launch (Headless req)
-        | SessionCommand.BoardPost(mentions, text) ->
-            task {
-                match! s.PostBoard None mentions text with
-                | Ok result -> return CommandReply.BoardPosted result
-                | Error reason -> return CommandReply.Refused reason
-            }
         | SessionCommand.Steer text ->
-            if s.TryWrite(User, text, []) then
-                accepted
-            else
-                refuse "No active turn accepting guidance."
+            match s.TryWrite(User, text, []) with
+            | Delivery.Accepted -> accepted
+            | Delivery.QueueFull -> refuse "Steering queue full."
+            | Delivery.Closed -> refuse "No active turn accepting guidance."
+        | SessionCommand.AnswerQuestion(id, answer) -> Task.FromResult(s.AnswerQuestion(id, answer))
         | SessionCommand.Approve(id, decision) -> Task.FromResult(s.Approve(id, decision))
         | SessionCommand.Cancel ->
             s.Cancel()
@@ -2218,8 +2202,8 @@ type SessionEngine
                     raise (IOException(String.concat Environment.NewLine errors))
             finally
                 try
-                    if Directory.Exists(shared root.id) then
-                        Directory.Delete(shared root.id, true)
+                    if Directory.Exists s.Shared then
+                        Directory.Delete(s.Shared, true)
                 finally
                     Directory.Delete(hidden, true)
         }
@@ -2459,30 +2443,13 @@ type SessionEngine
                     Config.filterLaunchEnv request.env
                     |> Map.fold (fun env key value -> Map.add key value env) hostEnv
 
-                try
-                    return
-                        admit m.id ct (fun () ->
-                            let writer = SessionWriter.Create(home, m) |> get
-                            (register env (writer, m)).Summary)
-                with ex ->
-                    for tree in Option.toList worktree do
-                        let! _ = Agents.cleanup home tree hostEnv
-                        ()
-
-                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
-                    return Unchecked.defaultof<SessionSummary>
+                let! session = registerNew env m ct
+                return session.Summary
             finally
                 Sync.withLock registry (fun () ->
                     creating <- creating - 1
                     finishChanges ())
         }
-
-    member _.GetBoard(id, afterSeq, ct) =
-        readSession
-            id
-            ct
-            (fun (dir, _) -> Journal.readBoardOrThrow dir |> List.skipWhile (fun e -> e.seq <= afterSeq))
-            (fun s -> s.ReadBoard afterSeq)
 
     member _.GetHistory(id, afterSeq, ct) =
         let cold (dir, meta) =
@@ -2494,6 +2461,7 @@ type SessionEngine
                     status = SessionStatus.Idle
                     activeRunId = None
                     pendingApprovals = Map.empty
+                    pendingQuestions = Map.empty
                     activeChildren = []
                     activeProcs = []
                     entries = []
@@ -2528,6 +2496,9 @@ type SessionEngine
 
     member internal _.LocalEvents(id, afterSeq, ct) = subscribe id afterSeq true ct
 
+    member internal _.RequestQuestion(request: QuestionRequest, ct: CancellationToken) =
+        withSession request.sessionId ct true (fun s -> s.RequestQuestion(request, ct))
+
     member _.SendCommand(id, command, ct: CancellationToken) =
         task {
             ct.ThrowIfCancellationRequested()
@@ -2545,21 +2516,21 @@ type SessionEngine
                                 sessions.Values |> Seq.tryPick (fun s -> s.FindChild id))
 
                     child
-                    |> Option.map (fun (_, push) ->
-                        if push guidance then
-                            CommandReply.Accepted
-                        else
-                            CommandReply.Refused "Child no longer available.")
+                    |> Option.map (fun (_, control) ->
+                        match control.Push guidance with
+                        | Delivery.Accepted -> CommandReply.Accepted
+                        | Delivery.QueueFull -> CommandReply.Refused "Child steering queue full."
+                        | Delivery.Closed -> CommandReply.Refused "Child no longer available.")
 
                 let reply =
                     match command with
                     | SessionCommand.Steer text -> control (ChildCommand.Steer text)
                     | SessionCommand.Cancel -> control ChildCommand.Cancel
                     | SessionCommand.CancelRun _
-                    | SessionCommand.BoardPost _
                     | SessionCommand.NoticeInput _
                     | SessionCommand.UserInput _
                     | SessionCommand.Print _
+                    | SessionCommand.AnswerQuestion _
                     | SessionCommand.Approve _
                     | SessionCommand.Compact _
                     | SessionCommand.Rewind _
@@ -2656,7 +2627,6 @@ module InProcessEngineClient =
             listSessions = engine.ListSessions
             createSession = fun req ct -> engine.CreateSession(req, ct)
             deleteSession = fun id ct -> engine.DeleteSession(id, ct)
-            getBoard = fun id after ct -> engine.GetBoard(id, after, ct)
             getHistory = fun id after ct -> engine.GetHistory(id, after, ct)
             getRun = fun id runId ct -> engine.GetRun(id, runId, ct)
             sendCommand = fun id command ct -> engine.SendCommand(id, command, ct)

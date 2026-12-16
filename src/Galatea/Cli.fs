@@ -547,9 +547,6 @@ let fail (message: string) =
 let private jsonLine write =
     Console.WriteLine(StrictJson.write write)
 
-let boardTitle (entry: BoardEntry) =
-    $"Board #{entry.seq} · {entry.author}{BoardEntry.mentionSuffix entry}"
-
 let private emit (sessionId: SessionId) (agentId: SessionId) (agent: string) (kind: string) body =
     jsonLine (fun w ->
         w.WriteString("type", kind)
@@ -637,7 +634,6 @@ let requireAccepted reply =
     | CommandReply.Started _
     | CommandReply.Accepted -> ()
     | CommandReply.Refused message -> raise (InvalidDataException message)
-    | CommandReply.BoardPosted _
     | CommandReply.Forked _
     | CommandReply.Answer _ -> raise (InvalidDataException "Unexpected server reply.")
 
@@ -688,9 +684,12 @@ let snapshot (stream: IAsyncEnumerator<ServerEvent>) =
         match! nextEvent stream with
         | ServerEvent.Snapshot state -> return state
         | ServerEvent.MetadataChanged _
-        | ServerEvent.ChildrenChanged _
-        | ServerEvent.ProcsChanged _
-        | ServerEvent.BoardPosted _
+        | ServerEvent.ChildStarted _
+        | ServerEvent.ChildStopped _
+        | ServerEvent.ProcStarted _
+        | ServerEvent.ProcStopped _
+        | ServerEvent.QuestionRequired _
+        | ServerEvent.QuestionResolved _
         | ServerEvent.EntryCommitted _
         | ServerEvent.Delta _
         | ServerEvent.ToolEvent _
@@ -778,7 +777,6 @@ let private runPrint (client: EngineClient) format (request: HeadlessRequest) (c
         match reply with
         | CommandReply.Refused why -> return Error why
         | CommandReply.Accepted
-        | CommandReply.BoardPosted _
         | CommandReply.Forked _
         | CommandReply.Answer _ -> return Error "Expected a run ID from the server."
         | CommandReply.Started runId ->
@@ -833,9 +831,12 @@ let private runPrint (client: EngineClient) format (request: HeadlessRequest) (c
                         | ServerEvent.ApprovalRequired _
                         | ServerEvent.EntryCommitted _
                         | ServerEvent.MetadataChanged _
-                        | ServerEvent.ChildrenChanged _
-                        | ServerEvent.ProcsChanged _
-                        | ServerEvent.BoardPosted _
+                        | ServerEvent.ChildStarted _
+                        | ServerEvent.ChildStopped _
+                        | ServerEvent.ProcStarted _
+                        | ServerEvent.ProcStopped _
+                        | ServerEvent.QuestionRequired _
+                        | ServerEvent.QuestionResolved _
                         | ServerEvent.Snapshot _
                         | ServerEvent.ApprovalResolved _
                         | ServerEvent.StatusChanged _
@@ -974,15 +975,13 @@ let logs (client: EngineClient) id follow ct =
                     streaming <- false
                 | ServerEvent.ApprovalRequired a -> Console.WriteLine($"Approval required for {display a.action}")
                 | ServerEvent.Error message -> Console.Error.WriteLine(display message)
-                | ServerEvent.BoardPosted entry ->
-                    if streaming then
-                        Console.WriteLine()
-                        streaming <- false
-
-                    Console.WriteLine(display (boardTitle entry + " · " + entry.text))
                 | ServerEvent.MetadataChanged _
-                | ServerEvent.ChildrenChanged _
-                | ServerEvent.ProcsChanged _
+                | ServerEvent.ChildStarted _
+                | ServerEvent.ChildStopped _
+                | ServerEvent.ProcStarted _
+                | ServerEvent.ProcStopped _
+                | ServerEvent.QuestionRequired _
+                | ServerEvent.QuestionResolved _
                 | ServerEvent.Delta _
                 | ServerEvent.Snapshot _
                 | ServerEvent.ToolEvent _

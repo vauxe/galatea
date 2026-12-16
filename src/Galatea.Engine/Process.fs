@@ -11,7 +11,6 @@ type ExecRequest =
         waitMs: int
         pty: bool
         background: bool
-        notifyAfterMs: int option
         stallTimeoutMs: int option
         env: Map<string, string>
         logDir: string
@@ -36,8 +35,12 @@ type ProcessSummary =
     {
         procId: string
         launchCommand: string
-        notifyAt: DateTimeOffset option
     }
+
+[<RequireQualifiedAccess>]
+type ProcessChange =
+    | Started of ProcessSummary
+    | Stopped of procId: string
 
 type ProcessContext =
     {
@@ -397,18 +400,40 @@ module internal Spawn =
                 wake shard
 
     // Linux ties PDEATHSIG to the creating thread, even in a multithreaded parent.
+    let workerCount = max 4 (min 16 Environment.ProcessorCount)
+
+    let queueCapacity = 4096
+
     let private queue =
-        let jobs = Channel.CreateUnbounded<unit -> unit>()
+        let jobs = Channel.CreateBounded<unit -> unit>(queueCapacity)
 
         let work () =
             while true do
                 let job = jobs.Reader.ReadAsync().AsTask().GetAwaiter().GetResult()
                 job ()
 
-        for i in 1 .. max 4 (min 16 Environment.ProcessorCount) do
+        for i in 1..workerCount do
             Thread(ThreadStart work, IsBackground = true, Name = $"Galatea spawn {i}").Start()
 
-        jobs
+        jobs.Writer
+
+    [<RequireQualifiedAccess>]
+    type Admission =
+        | Immediate
+        | Cleanup
+
+    let enqueue admission job (ct: CancellationToken) =
+        task {
+            match admission with
+            | Admission.Immediate -> return queue.TryWrite job
+            | Admission.Cleanup ->
+                // Critical rollback waits for space under the direct command's deadline.
+                try
+                    do! queue.WriteAsync(job, ct)
+                    return true
+                with :? OperationCanceledException when ct.IsCancellationRequested ->
+                    return false
+        }
 
     let private resolveExecutable (paths: string[]) (command: string) =
         if Path.IsPathFullyQualified command then
@@ -429,7 +454,7 @@ module internal Spawn =
 
     let hasNul = List.exists (fun (s: string) -> s.Contains '\000')
 
-    let launch streams command args (cwd: string) env (ct: CancellationToken) =
+    let launch admission streams command args (cwd: string) env (ct: CancellationToken) =
         let reply =
             TaskCompletionSource<Result<int * int[], string>>(TaskCreationOptions.RunContinuationsAsynchronously)
 
@@ -451,9 +476,13 @@ module internal Spawn =
 
             // Only the shell receives the engine-owned handoff directory.
             let shellEnv =
-                match Map.tryFind "GALATEA_SHARED" env with
-                | Some path -> Map.add "GALATEA_SHARED" path clean
-                | None -> clean
+                [ "GALATEA_SHARED"; "GALATEA_SHARED_DIR" ]
+                |> List.fold
+                    (fun vars key ->
+                        match Map.tryFind key env with
+                        | Some path -> Map.add key path vars
+                        | None -> vars)
+                    clean
 
             let mode, childEnv =
                 match streams with
@@ -482,7 +511,7 @@ module internal Spawn =
 
         let cancel () =
             if Interlocked.Exchange(&claimed, 1) = 0 then
-                reply.SetResult(Error "Launch cancelled.")
+                reply.TrySetResult(Error "Launch cancelled.") |> ignore
 
         let job () =
             if Interlocked.Exchange(&claimed, 1) = 0 then
@@ -503,7 +532,10 @@ module internal Spawn =
             use _cancel = ct.Register cancel
 
             if not reply.Task.IsCompleted then
-                do! queue.Writer.WriteAsync job
+                let! accepted = enqueue admission job ct
+
+                if not accepted then
+                    reply.TrySetResult(Error "Process launch queue full.") |> ignore
 
             return! reply.Task
         }
@@ -735,7 +767,7 @@ module Process =
                     command
 
             let! launch =
-                Spawn.launch Spawn.Separate command args cwd (Config.currentLaunchEnv ()) ct
+                Spawn.launch Spawn.Admission.Immediate Spawn.Separate command args cwd (Config.currentLaunchEnv ()) ct
 
             let streams (pid, fds) =
                 let input = Pipe(PipeOptions(useSynchronizationContext = false))
@@ -799,7 +831,7 @@ module Process =
             return Result.map streams launch
         }
 
-    let runDirect (request: DirectRequest) (ct: CancellationToken) =
+    let internal runDirectWith admission (request: DirectRequest) (ct: CancellationToken) =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
             deadline.CancelAfter(max 0 request.timeoutMs)
@@ -815,7 +847,14 @@ module Process =
                 truncated <- truncated || n > keep
 
             let! started =
-                Spawn.launch Spawn.Separate request.command request.args request.cwd request.env deadline.Token
+                Spawn.launch
+                    admission
+                    Spawn.Separate
+                    request.command
+                    request.args
+                    request.cwd
+                    request.env
+                    deadline.Token
 
             match started with
             | Error reason ->
@@ -852,6 +891,8 @@ module Process =
                     return Error "Process timed out."
         }
 
+    let runDirect = runDirectWith Spawn.Admission.Immediate
+
 type private Ring(capacity: int) =
     let data = Array.zeroCreate<byte> capacity
     let mutable next = 0
@@ -882,15 +923,8 @@ type private Ring(capacity: int) =
         result
 
 [<Sealed; NoEquality; NoComparison>]
-type private Session(id, req: ExecRequest, maxLogBytes, ct) =
-    let summary =
-        {
-            procId = id
-            launchCommand = req.cmd
-            notifyAt =
-                req.notifyAfterMs
-                |> Option.map (fun ms -> DateTimeOffset.UtcNow.AddMilliseconds(float ms))
-        }
+type private Session(id, req: ExecRequest, maxLogBytes, ct, release) =
+    let summary = { procId = id; launchCommand = req.cmd }
 
     let path = Path.Combine(req.logDir, $"proc-{id}.log")
     let gate = Lock()
@@ -920,7 +954,10 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
 
         backgroundTask {
             let mode = if req.pty then Spawn.Pty else Spawn.Merged
-            let! result = Spawn.launch mode "/bin/sh" [ "-c"; req.cmd ] req.cwd req.env ct
+
+            let! result =
+                Spawn.launch Spawn.Admission.Immediate mode "/bin/sh" [ "-c"; req.cmd ] req.cwd req.env ct
+
             return result |> Result.map (fun (pid, fds) -> Spawn.Child(pid, fds, emit))
         }
 
@@ -943,30 +980,41 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
             | Ok stream -> return! start stream
         }
 
+    let launchedTask =
+        backgroundTask {
+            match! ready with
+            | Ok _ -> return true
+            | Error _ -> return false
+        }
+
     let completed =
         backgroundTask {
-            match! opened with
-            | Error reason -> return Error reason
-            | Ok stream ->
-                try
-                    use _log = stream
+            try
+                match! opened with
+                | Error reason -> return Error reason
+                | Ok stream ->
+                    try
+                        use _log = stream
 
-                    match! ready with
-                    | Error reason ->
-                        UnixFileStatus.deleteTemp path
-                        return Error reason
-                    | Ok child ->
-                        let! status = child.Completion
+                        match! ready with
+                        | Error reason ->
+                            UnixFileStatus.deleteTemp path
+                            return Error reason
+                        | Ok child ->
+                            let! status = child.Completion
 
-                        return
-                            match logError with
-                            | Some msg -> Error msg
-                            | None -> status
-                with :? IOException as ex ->
-                    return Error ex.Message
+                            return
+                                match logError with
+                                | Some msg -> Error msg
+                                | None -> status
+                    with :? IOException as ex ->
+                        return Error ex.Message
+            finally
+                release ()
         }
 
     member _.Summary = summary
+    member _.Launched = launchedTask
     member _.Finished = completed.IsCompleted
     member _.Completion = completed
 
@@ -1016,7 +1064,9 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
             token.ThrowIfCancellationRequested()
 
             match started with
-            | Error reason -> return Error reason
+            | Error reason ->
+                let! _ = completed
+                return Error reason
             | Ok _ ->
                 let start = Environment.TickCount64
                 let deadline = start + int64 waitMs
@@ -1069,9 +1119,15 @@ type private Session(id, req: ExecRequest, maxLogBytes, ct) =
         }
 
 [<Sealed; NoEquality; NoComparison>]
-type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessSummary list -> unit) =
+type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessChange -> unit) =
     let cap = defaultArg maxLogBytes (16 * 1024 * 1024)
     let gate = Lock()
+    let limit = defaultArg maxConcurrent 2048
+    let mutable active = 0
+
+    let release () =
+        Interlocked.Decrement(&active) |> ignore
+
     let sessions = Dictionary<string, Session>()
     let finished = Queue<string>()
     let mutable shutdown: Task option = None
@@ -1084,58 +1140,52 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessSum
                         s.Summary
             ])
 
-    // Only one publisher at a time. Coalesce concurrent exits and never call back under gate.
-    let mutable changes = 0
+    let notify = defaultArg onChanged ignore
 
-    let notify () =
-        match onChanged with
-        | Some publish when Interlocked.Increment(&changes) = 1 ->
-            let mutable more = true
+    // Publish start only after launch succeeds, strictly before returning to Exec and before stop.
+    let retain (session: Session) =
+        let started =
+            TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-            while more do
-                let count = Volatile.Read &changes
+        let lifecycle =
+            task {
+                let mutable emitted = false
 
                 try
-                    publish (listActive ())
-                with _ ->
-                    Interlocked.Exchange(&changes, 0) |> ignore
-                    reraise ()
+                    let! ok = session.Launched
 
-                more <- Interlocked.Add(&changes, -count) > 0
-        | Some _
-        | None -> ()
+                    if ok then
+                        try
+                            notify (ProcessChange.Started session.Summary)
+                            emitted <- true
+                            started.TrySetResult true |> ignore
+                        with ex ->
+                            started.TrySetException ex |> ignore
+                    else
+                        started.TrySetResult false |> ignore
 
-    // Trim at completion, including when an entire burst exits after the last Exec.
-    let retain (session: Session) =
-        task {
-            try
-                let! _ = session.Completion
-                ()
-            finally
-                let changed =
+                    let! _ = session.Completion
+                    ()
+                finally
+                    started.TrySetResult false |> ignore
+                    let id = session.Summary.procId
+
                     Sync.withLock gate (fun () ->
                         if shutdown.IsNone then
-                            finished.Enqueue session.Summary.procId
+                            if emitted then
+                                finished.Enqueue id
 
-                            if finished.Count > 256 then
-                                sessions.Remove(finished.Dequeue()) |> ignore
+                                if finished.Count > 256 then
+                                    sessions.Remove(finished.Dequeue()) |> ignore
+                            else
+                                sessions.Remove id |> ignore)
 
-                        shutdown.IsNone)
+                    if emitted then
+                        notify (ProcessChange.Stopped id)
+            }
 
-                if changed then
-                    notify ()
-        }
-        |> Sync.observeFault
-
-    let atLimit limit =
-        // A wait can finish just before the retention continuation runs.
-        let mutable running = 0
-
-        for session in sessions.Values do
-            if not session.Finished then
-                running <- running + 1
-
-        running >= limit
+        Sync.observeFault lifecycle
+        started.Task
 
     let find id =
         Sync.withLock gate (fun () ->
@@ -1156,21 +1206,30 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessSum
                 Sync.withLock gate (fun () ->
                     if shutdown.IsSome then
                         Error "Process table closed."
-                    elif Option.exists atLimit maxConcurrent then
+                    elif Volatile.Read(&active) >= limit then
                         Error "Process limit reached."
                     else
                         let id = Guid.NewGuid().ToString "N"
-                        let session = Session(id, req, cap, ct)
+                        Interlocked.Increment(&active) |> ignore
+
+                        let session =
+                            try
+                                Session(id, req, cap, ct, release)
+                            with _ ->
+                                // boundary: construction failed before the completion task took the slot.
+                                release ()
+                                reraise ()
+
                         sessions.Add(id, session)
                         Ok session)
 
             match start with
             | Error reason -> return Error reason
             | Ok session ->
-                retain session
-                notify ()
+                let started = retain session
 
                 try
+                    let! _ = started.WaitAsync ct
                     return! session.Collect((if req.background then 0 else req.waitMs), req.stallTimeoutMs, false, ct)
                 with :? OperationCanceledException ->
                     let! _ = session.Kill 100
@@ -1196,20 +1255,16 @@ type ProcessTable(?maxConcurrent: int, ?maxLogBytes: int, ?onChanged: ProcessSum
     member _.TryGetContext(procId) = find procId |> Option.map _.Context
 
     member _.DisposeAsync() =
-        let work, changed =
+        let work =
             Sync.withLock gate (fun () ->
                 match shutdown with
-                | Some work -> work, false
+                | Some work -> work
                 | None ->
                     let work = Task.WhenAll [| for s in sessions.Values -> s.Kill 100 |] :> Task
                     shutdown <- Some work
-                    let changed = sessions.Count > finished.Count
                     sessions.Clear()
                     finished.Clear()
-                    work, changed)
-
-        if changed then
-            notify ()
+                    work)
 
         ValueTask work
 

@@ -1345,7 +1345,7 @@ let private administration =
                 }
             for scenario, deltas in
                 [
-                    "ends a streaming line once for consecutive board posts",
+                    "ends a streaming line once for consecutive inputs",
                     (fun id -> [ ServerEvent.Delta(Guid.Empty.ToString "N", id, "root", "partial") ])
                     "keeps interleaved child streams out of root output",
                     (fun id ->
@@ -1368,17 +1368,20 @@ let private administration =
                         let id = session.meta.id
                         let! snapshot = client.getHistory id 0L ct
 
-                        for text in [ "one"; "two" ] do
-                            let! _ = client.sendCommand id (SessionCommand.BoardPost([], text)) ct
-                            ()
-
-                        let! posts = client.getBoard id 0L ct
-
                         let subscribe _ _ _ =
                             [
                                 ServerEvent.Snapshot snapshot
                                 yield! deltas id
-                                yield! List.map ServerEvent.BoardPosted posts
+                                ServerEvent.EntryCommitted
+                                    {
+                                        seq = 1L
+                                        event = Galatea.Core.Event.Input(Galatea.Core.User, "one", [])
+                                    }
+                                ServerEvent.EntryCommitted
+                                    {
+                                        seq = 2L
+                                        event = Galatea.Core.Event.Input(Galatea.Core.User, "two", [])
+                                    }
                             ]
                             |> System.Linq.AsyncEnumerable.ToAsyncEnumerable
 
@@ -1397,10 +1400,7 @@ let private administration =
                         finally
                             Console.SetOut original
 
-                        Expect.equal
-                            (output.ToString())
-                            "partial\nBoard #1 · user · one\nBoard #2 · user · two\n"
-                            "no blank line"
+                        Expect.equal (output.ToString()) "partial\n1 user one\n2 user two\n" "no blank line"
                     })
             testCaseTask "stream-json returns on pre-start media validation failure"
             <| fun () ->
@@ -1568,7 +1568,7 @@ let private administration =
 
                     let! status = run home 0 [ "server"; "status" ]
 
-                    for key in [ "protocolVersion=2"; "binaryHash="; "activeSessions=0"; "draining=False" ] do
+                    for key in [ "protocolVersion=3"; "binaryHash="; "activeSessions=0"; "draining=False" ] do
                         Expect.stringContains status key "health"
 
                     let! id = run home 0 [ "--bg"; "--cwd"; tmp.Dir "repo"; "first" ]

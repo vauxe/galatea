@@ -638,15 +638,27 @@ let private backoff =
             let! _ = readBody limited
             Expect.equal gate.CurrentCount 0 "pending HTTP holds gate"
 
+            // The image does not exist until after the sibling has queued.
             let sibling =
-                Providers.infer dispatch opts { empty with systemPrefix = "sibling" } [] ct
+                Providers.infer
+                    dispatch
+                    opts
+                    { empty with
+                        systemPrefix = "sibling"
+                        messages = [ Message.Prompt(User, "later", [ picture ]) ]
+                    }
+                    []
+                    ct
 
+            Expect.isFalse sibling.IsCompleted "image loading waits for admission"
+            dir.Write picture.fileId "abc" |> ignore
             limited.Response.Headers.Add("Retry-After", "1")
             let timer = Diagnostics.Stopwatch.StartNew()
             reply limited 429 "application/json" "{}"
             let! next = accept listener
             let! body = readBody next
             Expect.stringContains body "sibling" "sibling admitted during backoff"
+            Expect.stringContains body "YWJj" "image read after admission"
             Expect.isLessThan timer.Elapsed.TotalMilliseconds 950. "semaphore released before sleeping"
             reply next 200 "text/event-stream" (responseText + responseDone)
             let! second = sibling.WaitAsync timeout
@@ -957,7 +969,11 @@ let private limits =
                     Expect.equal (resolve config.providers[1]) (Ok(Some "inline-key")) "inline"
                     Expect.isFalse (Map.containsKey name (Config.currentLaunchEnv ())) "excluded"
                     Environment.SetEnvironmentVariable(name, null)
-                    Expect.isError (resolve config.providers[0]) "missing"
+
+                    Expect.equal
+                        (resolve config.providers[0])
+                        (Error "Missing or invalid API key for 'a'. Set key_file, apiKeyEnv or apiKey.")
+                        "missing"
                 finally
                     Environment.SetEnvironmentVariable(name, before)
             }

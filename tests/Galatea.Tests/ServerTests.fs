@@ -12,6 +12,9 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Microsoft.AspNetCore.Server.Kestrel.Core
+open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Options
 open Galatea
 open Galatea.Core
 open Galatea.Engine
@@ -126,9 +129,12 @@ let private snapshot stream =
         | ServerEvent.StatusChanged _
         | ServerEvent.Completed _
         | ServerEvent.MetadataChanged _
-        | ServerEvent.ChildrenChanged _
-        | ServerEvent.ProcsChanged _
-        | ServerEvent.BoardPosted _
+        | ServerEvent.ChildStarted _
+        | ServerEvent.ChildStopped _
+        | ServerEvent.ProcStarted _
+        | ServerEvent.ProcStopped _
+        | ServerEvent.QuestionRequired _
+        | ServerEvent.QuestionResolved _
         | ServerEvent.Error _ -> return failtest "Expected snapshot first."
     }
 
@@ -158,6 +164,26 @@ let private transport =
     testList
         "integration.server"
         [
+            testCaseTask "Kestrel configures a bounded connection pool for both HTTP listeners"
+            <| fun () ->
+                task {
+                    use socket =
+                        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                    let app, _ = Listener.build socket (Some(IPEndPoint(IPAddress.Loopback, 0)))
+                    use _app = app :> IAsyncDisposable
+
+                    let options =
+                        app.Services.GetRequiredService<IOptions<KestrelServerOptions>>().Value
+
+                    Expect.equal options.Limits.MaxConcurrentConnections (Nullable 8192L) "connection ceiling"
+
+                    Expect.equal
+                        options.Limits.MaxRequestBodySize
+                        (Nullable(int64 Api.jsonLimit))
+                        "request limit unchanged"
+                }
+
             testCaseTask "private 100-byte socket, exclusive lock, verified UID and mode, release and restart"
             <| fun () ->
                 task {
@@ -180,7 +206,7 @@ let private transport =
                         "socket and UID"
 
                     let! health = Client.getHealth home ct
-                    Expect.equal (health.protocolVersion, health.activeSessions, health.draining) (2, 0, false) "health"
+                    Expect.equal (health.protocolVersion, health.activeSessions, health.draining) (3, 0, false) "health"
 
                     let start () =
                         task {
@@ -390,7 +416,7 @@ let private transport =
                         request
                         200
                         "application/json"
-                        """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false}"""
+                        """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false,"hasTcpListener":false}"""
 
                     do!
                         TestSupport.throwsTask<InvalidDataException>
@@ -412,7 +438,7 @@ let private transport =
                         health
                         200
                         "application/json"
-                        """{"protocolVersion":2,"binaryHash":"test","activeSessions":0,"draining":false}"""
+                        """{"protocolVersion":3,"binaryHash":"test","activeSessions":0,"draining":false,"hasTcpListener":false}"""
 
                     let! request = accept listener
 
@@ -436,7 +462,7 @@ let private transport =
                         check
                         200
                         "application/json"
-                        """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false}"""
+                        """{"protocolVersion":1,"binaryHash":"old","activeSessions":0,"draining":false,"hasTcpListener":false}"""
 
                     do!
                         TestSupport.throwsTask<InvalidDataException>
@@ -620,34 +646,30 @@ let private sessions =
                     File.Delete(Path.Combine(home, "sessions", root.meta.id, "history.jsonl"))
                     use! missingHistory = http.GetAsync $"/v1/sessions/{root.meta.id}/history"
                     Expect.equal missingHistory.StatusCode HttpStatusCode.NotFound "cold missing history"
-                    use! missingBoard = http.GetAsync $"/v1/sessions/{root.meta.id}/board"
-                    Expect.equal missingBoard.StatusCode HttpStatusCode.NotFound "cold missing history for board"
                 }
 
             testCaseTask "history reads return conflict during deletion and not found after deletion"
             <| fun () ->
                 task {
                     use tmp = new TempDir()
+                    let provider, url = LoopbackHttp.listenHttp ()
+                    use listener = provider
                     let home = tmp.Dir "home"
 
-                    let writing =
+                    let waiting =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let release =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let write file data =
-                        ValueTask(
-                            task {
-                                writing.SetResult()
-                                do! release.Task.WaitAsync limit
-                                do! Journal.writeBoard file data
-                            }
-                            :> Task
-                        )
+                    let fetch _ (_: CancellationToken) =
+                        task {
+                            waiting.SetResult()
+                            do! release.Task.WaitAsync limit
+                            return Error "stopped"
+                        }
 
-                    use engine =
-                        new SessionEngine(home, Config.parseConfig "{}"B |> ok, Web.fetch, writeBoard = write)
+                    use engine = new SessionEngine(home, config url, fetch)
 
                     use! host =
                         Host.StartAsync(home, engine, listenTcp = IPEndPoint(IPAddress.Loopback, 0))
@@ -657,91 +679,98 @@ let private sessions =
 
                     let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
                     http.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", token)
-                    let! root = engine.CreateSession(create (tmp.Dir "repo"), ct)
+
+                    let! root =
+                        engine.CreateSession(
+                            { create (tmp.Dir "repo") with
+                                autonomy = Some Autonomy.Full
+                            },
+                            ct
+                        )
+
                     let id = root.meta.id
-                    let url = $"/v1/sessions/{id}/history"
-                    let post = engine.SendCommand(id, SessionCommand.BoardPost([], "pending"), ct)
-                    do! writing.Task.WaitAsync limit
+                    let path = $"/v1/sessions/{id}/history"
+                    let! started = engine.SendCommand(id, SessionCommand.UserInput("start", []), ct)
+                    Expect.isTrue started.IsStarted "active run"
+
+                    let! _ =
+                        exchange listener (calls [ "web_fetch", """{"url":"https://example.org/"}""" ])
+
+                    do! waiting.Task.WaitAsync limit
                     let deletion = engine.DeleteSession(id, ct)
 
                     try
-                        use! response = http.GetAsync url
+                        use! response = http.GetAsync path
                         Expect.equal response.StatusCode HttpStatusCode.Conflict "deletion in progress"
                     finally
                         release.TrySetResult() |> ignore
 
-                    let! _ = post
                     do! deletion.WaitAsync limit
-                    use! missing = http.GetAsync url
+                    use! missing = http.GetAsync path
                     Expect.equal missing.StatusCode HttpStatusCode.NotFound "deleted"
                 }
 
-            hosted "board command and incremental entries over authenticated loopback HTTP and SSE" true
-            <| fun tmp _ host _ ->
+            testCaseTask "questions round trip through live HTTP, SSE and reconnect snapshots"
+            <| fun () ->
                 task {
-                    let baseUri = Uri $"http://{host.TcpEndpoint.Value}"
-                    let token = File.ReadAllText(tmp.Path "home/server.token").Trim()
-                    use connection = Client.connectRemote baseUri token
+                    use tmp = new TempDir()
+                    let listener, url = LoopbackHttp.listenHttp ()
+                    use provider = listener
+                    let home = tmp.Dir "home"
+                    use engine = new SessionEngine(home, config url)
+                    use! _host = Host.StartAsync(home, engine)
+                    use connection = Client.connectUnix home
                     let client = connection.engine
-                    let! session = client.createSession (create (tmp.Dir "repo")) ct
-                    let id = session.meta.id
-                    use timeout = new CancellationTokenSource(limit)
-                    use stream = (client.subscribe id 0L timeout.Token).GetAsyncEnumerator()
-                    let! initial = snapshot stream
-                    let! first = client.sendCommand id (SessionCommand.BoardPost([ "all" ], "α\nβ")) ct
+                    let! root = client.createSession (create (tmp.Dir "repo")) ct
+                    let id = root.meta.id
+                    do! command client id (SessionCommand.UserInput("ask", []))
+                    let! pending = accept provider
+                    let! _ = readBody pending
+                    use stream = (client.subscribe id 0L ct).GetAsyncEnumerator()
+                    let! _ = snapshot stream
 
-                    let posted result =
-                        match result with
-                        | CommandReply.BoardPosted(entry, [], []) -> entry
-                        | CommandReply.BoardPosted _
-                        | CommandReply.Started _
-                        | CommandReply.Accepted
-                        | CommandReply.Answer _
-                        | CommandReply.Forked _
-                        | CommandReply.Refused _ -> failtestf "expected idle receipt, got %O" result
+                    let q =
+                        {
+                            questionId = "q"
+                            sessionId = id
+                            agentName = "root"
+                            prompt = "Pick"
+                            options = [ "one"; "two" ]
+                        }
 
-                    let entry = posted first
-
-                    Expect.equal
-                        (entry.seq, entry.author, entry.mentions, entry.text)
-                        (1L, "user", [ "all" ], "α\nβ")
-                        "receipt"
-
-                    let! live = read stream
-                    Expect.equal live (ServerEvent.BoardPosted entry) "first SSE event"
-                    use http = new HttpClient(BaseAddress = baseUri)
-                    let url = $"/v1/sessions/{id}"
-                    use! denied = http.GetAsync(url + "/board")
-                    Expect.equal denied.StatusCode HttpStatusCode.Unauthorized "bearer required"
-                    http.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", token)
-
-                    use body =
-                        new StringContent("""{"kind":"board_post","text":"two","author":"root","mentions":[]}""")
-
-                    use! response = http.PostAsync(url + "/command", body)
-                    let! data = response.Content.ReadAsByteArrayAsync()
-                    let second = Api.decode Api.reply data |> posted
-                    Expect.equal (second.seq, second.author) (2L, "user") "client cannot assign author"
-                    let! next = read stream
-                    Expect.equal next (ServerEvent.BoardPosted second) "no status event between posts"
-                    let! page = client.getBoard id 1L ct
-                    Expect.equal page [ second ] "strict cursor"
-                    let! raw = http.GetStringAsync(url + "/board?afterSeq=0")
-                    Expect.stringStarts raw """{"entries":[""" "standard envelope"
-                    Expect.equal (Api.decode Api.board (bytes raw)) [ entry; second ] "all posts"
-
-                    for bad in [ "[]"; "{}"; """{"entries":{}}"""; """{"entries":[42]}""" ] do
-                        Expect.throwsT<Text.Json.JsonException>
-                            (fun () -> Api.decode Api.board (bytes bad) |> ignore)
-                            bad
-
+                    let waiting = engine.RequestQuestion(q, ct)
+                    let! required = read stream
+                    Expect.equal required (ServerEvent.QuestionRequired q) "required"
                     let! h = client.getHistory id 0L ct
-                    Expect.equal h initial "idle and no transcript entries"
-                    do! client.deleteSession id ct
-                    use! missing = http.GetAsync(url + "/board")
-                    Expect.equal missing.StatusCode HttpStatusCode.NotFound "deleted"
-                    Expect.isFalse (File.Exists(tmp.Path $"home/sessions/{id}/board.jsonl")) "tree cleanup"
+                    Expect.equal h.pendingQuestions (Map [ "q", q ]) "pending snapshot"
+                    use reconnect = (client.subscribe id h.snapshotSeq ct).GetAsyncEnumerator()
+                    let! snap = snapshot reconnect
+                    Expect.equal snap.pendingQuestions h.pendingQuestions "reconnected"
+                    let answerCommand = SessionCommand.AnswerQuestion("q", "free text")
+                    do! command client id answerCommand
+                    let! result = waiting.WaitAsync limit
+                    Expect.equal result (Ok "free text") "answer delivered"
+                    let! resolved = read stream
+                    Expect.equal resolved (ServerEvent.QuestionResolved "q") "resolved"
+                    let! again = client.sendCommand id answerCommand ct
+                    Expect.isTrue again.IsRefused "single use"
+                    use canceled = new CancellationTokenSource()
+                    let second = engine.RequestQuestion({ q with questionId = "other" }, canceled.Token)
+                    canceled.Cancel()
+
+                    do!
+                        TestSupport.throwsTask<OperationCanceledException>
+                            (fun () -> task { let! _ = second in () })
+                            "cancelled"
+
+                    let! after = client.getHistory id 0L ct
+                    Expect.isEmpty after.pendingQuestions "cleared"
+                    Expect.equal after.entries h.entries "ephemeral"
+                    reply pending 200 "text/event-stream" (answer "ok")
+                    let! _ = idle client id
+                    ()
                 }
+
             hosted "media route accepts a valid 1.5 MiB GIF above the JSON body limit" false
             <| fun tmp _ _ client ->
                 task {
@@ -854,7 +883,6 @@ let private sessions =
                     | CommandReply.Started _
                     | CommandReply.Accepted
                     | CommandReply.Refused _
-                    | CommandReply.BoardPosted _
                     | CommandReply.Answer _ -> failtest "fork failed"
 
                     let! killed = client.sendCommand id (SessionCommand.KillProc "unknown") ct
@@ -1037,6 +1065,20 @@ let private wire =
     testList
         "unit.server"
         [
+            test "v3 requires health, question and command fields" {
+                Expect.equal Protocol.version 3 "wire version"
+
+                let check read data =
+                    Expect.throwsT<Text.Json.JsonException> (fun () -> Api.decode read (bytes data) |> ignore) data
+
+                check Api.health """{"protocolVersion":3,"binaryHash":"test","activeSessions":0,"draining":false}"""
+                let command = Api.command "session"
+                check command """{"kind":"answer_question","answer":"yes"}"""
+                check command """{"kind":"answer_question","questionId":"q"}"""
+                check command """{"kind":"user","text":"x"}"""
+                let answer = SessionCommand.AnswerQuestion("q", "yes")
+                Expect.equal (Api.encode Api.writeCommand answer |> Api.decode command) answer "round trip"
+            }
             test "run cancellation has its own wire kind and version checks protect other listeners" {
                 let cancel = SessionCommand.CancelRun runId
                 let data = Api.encode Api.writeCommand cancel
@@ -1070,7 +1112,7 @@ let private wire =
 
                 Expect.isTrue (Protocol.canUpgrade "same" old) "old protocol alone triggers idle upgrade"
                 Expect.isFalse (Protocol.canUpgrade "new" { old with hasTcpListener = true }) "preserve TCP"
-                Expect.isFalse (Protocol.canUpgrade "new" { old with protocolVersion = 3 }) "no downgrade"
+                Expect.isFalse (Protocol.canUpgrade "new" { old with protocolVersion = 4 }) "no downgrade"
             }
             testCaseTask "single line SSE, comments and all outcome variants survive sequential parsing"
             <| fun () ->
@@ -1078,22 +1120,24 @@ let private wire =
                     let events =
                         [
                             ServerEvent.Delta(runId, "child-a", "a", "alpha\n\rβ")
-                            ServerEvent.ChildrenChanged
-                                [
-                                    {
-                                        name = "worker"
-                                        sessionId = "child"
-                                        parentId = "root"
-                                    }
-                                ]
-                            ServerEvent.ProcsChanged
-                                [
-                                    {
-                                        procId = "p"
-                                        launchCommand = "cat"
-                                        notifyAt = Some DateTimeOffset.UtcNow
-                                    }
-                                ]
+                            ServerEvent.ChildStarted
+                                {
+                                    name = "worker"
+                                    sessionId = "child"
+                                    parentId = "root"
+                                }
+                            ServerEvent.ChildStopped "child"
+                            ServerEvent.ProcStarted { procId = "p"; launchCommand = "cat" }
+                            ServerEvent.ProcStopped "p"
+                            ServerEvent.QuestionRequired
+                                {
+                                    questionId = "q"
+                                    sessionId = "root"
+                                    agentName = "root"
+                                    prompt = "Which?"
+                                    options = [ "a"; "b" ]
+                                }
+                            ServerEvent.QuestionResolved "q"
                             ServerEvent.Error "failure"
                             ServerEvent.StatusChanged SessionStatus.Working
                             ServerEvent.ToolEvent(
@@ -1247,15 +1291,9 @@ let private wire =
                         latestNote = Some "note"
                         activeRunId = Some runId
                         pendingApprovals = Map.empty
+                        pendingQuestions = Map.empty
                         activeChildren = []
-                        activeProcs =
-                            [
-                                {
-                                    procId = "p"
-                                    launchCommand = "cmd"
-                                    notifyAt = Some DateTimeOffset.UtcNow
-                                }
-                            ]
+                        activeProcs = [ { procId = "p"; launchCommand = "cmd" } ]
                         entries =
                             [
                                 {
@@ -1281,7 +1319,15 @@ let private wire =
                             ]
                     }
 
-                Expect.equal (Api.encode Api.writeHistory h |> Api.decode Api.history) h "full snapshot"
+                let raw = Api.encode Api.writeHistory h
+                Expect.equal (Api.decode Api.history raw) h "full snapshot"
+
+                let missing =
+                    Encoding.UTF8.GetString(raw).Replace("\"pendingQuestions\":{},", "", StringComparison.Ordinal)
+
+                Expect.throwsT<Text.Json.JsonException>
+                    (fun () -> Api.decode Api.history (bytes missing) |> ignore)
+                    "mandatory questions"
             }
         ]
 

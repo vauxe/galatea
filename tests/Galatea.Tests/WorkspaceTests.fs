@@ -3,6 +3,7 @@ module Galatea.Tests.WorkspaceTests
 open System
 open System.IO
 open System.Text
+open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.Engine
@@ -17,72 +18,84 @@ let private paths =
     testList
         "integration.paths"
         [
-            test "only ancestors above the existing root may be symlinks" {
-                use tmp = new TempDir()
-                let root = tmp.Dir "private/var/repo"
-                Directory.CreateSymbolicLink(tmp.Path "var", tmp.Path "private/var") |> ignore
-                let alias = tmp.Path "var/repo///"
-                let tracker = ModifiedTracker()
+            testCaseTask "only ancestors above the existing root may be symlinks"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = tmp.Dir "private/var/repo"
+                    Directory.CreateSymbolicLink(tmp.Path "var", tmp.Path "private/var") |> ignore
+                    let alias = tmp.Path "var/repo///"
+                    let tracker = ModifiedTracker()
 
-                let create dir =
-                    Workspace.edit dir tracker (EditRequest.Create("sub/x", "hello"))
+                    let create dir =
+                        Workspace.editAsync dir tracker (EditRequest.Create("sub/x", "hello")) CancellationToken.None
 
-                create alias |> ok |> ignore
-                Expect.equal (Workspace.readText alias "sub/x" None None 50 |> ok).text "1: hello\n" "OS alias"
-                Expect.equal (File.ReadAllText(tmp.Path "private/var/repo/sub/x")) "hello" "physical path"
-                Directory.CreateSymbolicLink(tmp.Path "var/link", root) |> ignore
-                Expect.isError (Workspace.listDir (tmp.Path "var/link///") "." 1) "root link with slashes"
-                Expect.isError (create (tmp.Path "var/missing/repo")) "missing anchor"
-                Expect.isFalse (Directory.Exists(tmp.Path "var/missing")) "no ancestors created"
-            }
-            test "no-follow rejects leaf and parent links for every operation" {
-                use tmp = new TempDir()
-                let root = tmp.Dir "root"
-                let files = tmp.Dir "files"
-                let outside = tmp.Write "outside/target" "secret"
-                let image = tmp.Path "outside/image"
-                File.WriteAllBytes(image, png)
-                tmp.Dir "root/docs" |> ignore
+                    let! created = create alias
+                    Expect.isOk created "alias"
+                    Expect.equal (Workspace.readText alias "sub/x" None None 50 |> ok).text "1: hello\n" "OS alias"
+                    Expect.equal (File.ReadAllText(tmp.Path "private/var/repo/sub/x")) "hello" "physical path"
+                    Directory.CreateSymbolicLink(tmp.Path "var/link", root) |> ignore
+                    Expect.isError (Workspace.listDir (tmp.Path "var/link///") "." 1) "root link with slashes"
+                    let! missing = create (tmp.Path "var/missing/repo")
+                    Expect.isError missing "missing anchor"
+                    Expect.isFalse (Directory.Exists(tmp.Path "var/missing")) "no ancestors created"
+                }
+            testCaseTask "no-follow rejects leaf and parent links for every operation"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let root = tmp.Dir "root"
+                    let files = tmp.Dir "files"
+                    let outside = tmp.Write "outside/target" "secret"
+                    let image = tmp.Path "outside/image"
+                    File.WriteAllBytes(image, png)
+                    tmp.Dir "root/docs" |> ignore
 
-                Directory.CreateSymbolicLink(tmp.Path "root/docs/link", tmp.Path "outside")
-                |> ignore
+                    Directory.CreateSymbolicLink(tmp.Path "root/docs/link", tmp.Path "outside")
+                    |> ignore
 
-                File.CreateSymbolicLink(tmp.Path "root/file", outside) |> ignore
-                File.CreateSymbolicLink(tmp.Path "root/image", image) |> ignore
-                let tracker = ModifiedTracker()
-                let edit = Workspace.edit root tracker
+                    File.CreateSymbolicLink(tmp.Path "root/file", outside) |> ignore
+                    File.CreateSymbolicLink(tmp.Path "root/image", image) |> ignore
+                    let tracker = ModifiedTracker()
 
-                for path in
-                    [
-                        "docs/link/target"
-                        "file"
-                        "../outside/target"
-                        outside
-                        "docs/link/../target"
-                        "file\000x"
-                    ] do
-                    Expect.isError (Workspace.openNoFollowUnderRoot root path) path
-                    Expect.isError (Workspace.resolveNoFollowUnderRoot root path) path
-                    Expect.isError (Workspace.readText root path None None 100) path
-                    Expect.isError (Workspace.searchText root path "secret" 1 None) path
-                    Expect.isError (edit (EditRequest.Create(path, "created"))) path
-                    Expect.isError (edit (EditRequest.Replace(path, [ change "secret" "edited" ]))) path
-                    Expect.isError (edit (EditRequest.Delete path)) path
+                    let edit request =
+                        Workspace.editAsync root tracker request CancellationToken.None
 
-                Expect.isError (edit (EditRequest.Create("docs/link/new/inside", "bad"))) "no mkdir through link"
-                Expect.isFalse (Directory.Exists(tmp.Path "outside/new")) "no outside directories"
-                Expect.isError (Workspace.listDir root "docs/link" 10) "cannot enumerate"
-                Expect.isError (Workspace.searchText root "docs/link" "secret" 10 None) "scope cannot be a link"
-                Expect.equal (Workspace.searchText root "." "secret" 10 None) (Ok []) "recursive search skips links"
+                    for path in
+                        [
+                            "docs/link/target"
+                            "file"
+                            "../outside/target"
+                            outside
+                            "docs/link/../target"
+                            "file\000x"
+                        ] do
+                        Expect.isError (Workspace.openNoFollowUnderRoot root path) path
+                        Expect.isError (Workspace.resolveNoFollowUnderRoot root path) path
+                        Expect.isError (Workspace.readText root path None None 100) path
+                        Expect.isError (Workspace.searchText root path "secret" 1 None) path
+                        let! result = edit (EditRequest.Create(path, "created"))
+                        Expect.isError result path
+                        let! result = edit (EditRequest.Replace(path, [ change "secret" "edited" ]))
+                        Expect.isError result path
+                        let! result = edit (EditRequest.Delete path)
+                        Expect.isError result path
 
-                for path in [ "image"; "docs/link/image" ] do
-                    Expect.isError (Workspace.readImage root path files 8) path
+                    let! result = edit (EditRequest.Create("docs/link/new/inside", "bad"))
+                    Expect.isError result "no mkdir through link"
+                    Expect.isFalse (Directory.Exists(tmp.Path "outside/new")) "no outside directories"
+                    Expect.isError (Workspace.listDir root "docs/link" 10) "cannot enumerate"
+                    Expect.isError (Workspace.searchText root "docs/link" "secret" 10 None) "scope cannot be a link"
+                    Expect.equal (Workspace.searchText root "." "secret" 10 None) (Ok []) "recursive search skips links"
 
-                Expect.isEmpty (Directory.GetFiles files) "no copied objects"
-                Expect.isEmpty (tracker.Snapshot()) "no modifications"
-                Expect.isTrue (File.Exists(tmp.Path "root/file")) "link still there"
-                Expect.equal (File.ReadAllText outside) "secret" "outside untouched"
-            }
+                    for path in [ "image"; "docs/link/image" ] do
+                        Expect.isError (Workspace.readImage root path files 8) path
+
+                    Expect.isEmpty (Directory.GetFiles files) "no copied objects"
+                    Expect.isEmpty (tracker.Snapshot()) "no modifications"
+                    Expect.isTrue (File.Exists(tmp.Path "root/file")) "link still there"
+                    Expect.equal (File.ReadAllText outside) "secret" "outside untouched"
+                }
             test "held descriptors survive replacement and fresh opens recheck the anchor" {
                 use tmp = new TempDir()
                 let root = tmp.Dir "root"
@@ -269,114 +282,182 @@ let private edits =
     testList
         "integration.edit"
         [
-            test "invalid creates leave no directories and valid creates respect the umask" {
-                use tmp = new TempDir()
-                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+            testCaseTask "dot edits queue on the workspace itself even at the filesystem root"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
 
-                for text in [ "bad\000"; String('é', 4194305) ] do
-                    Expect.isError (edit (EditRequest.Create("new/dir/file", text))) "invalid content"
-                    Expect.isFalse (Directory.Exists(tmp.Path "new")) "no partial path"
+                    for root in [ "/"; tmp.Root ] do
+                        let release =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                let reference = tmp.Write "normal/file" ""
-                edit (EditRequest.Create("new/dir/file", "hello")) |> ok |> ignore
-                Expect.equal (mode (tmp.Path "new/dir")) (mode (tmp.Path "normal")) "directory permissions"
-                Expect.equal (mode (tmp.Path "new/dir/file")) (mode reference) "file permissions"
-            }
-            test "LF spans match CRLF lines with physical offsets and prefer verbatim matches" {
-                use tmp = new TempDir()
-                let path = tmp.Write "x" "a\r\nb\r\nc\r\nd\r\n"
-                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+                        let held = DirectoryWrites.run root CancellationToken.None (fun () -> release.Task)
 
-                edit (EditRequest.Replace("x", [ change "a\nb\n" "A\n"; change "d" "D" ]))
-                |> ok
-                |> ignore
+                        let attempt =
+                            Workspace.editAsync
+                                root
+                                (ModifiedTracker())
+                                (EditRequest.Create(".", ""))
+                                CancellationToken.None
 
-                Expect.equal (File.ReadAllText path) "A\r\nc\r\nD\r\n" "normalized match and replacement"
-                File.WriteAllText(path, "a\r\nb\r\na\nb\n")
-                edit (EditRequest.Replace("x", [ change "a\nb\n" "X\n" ])) |> ok |> ignore
-                Expect.equal (File.ReadAllText path) "a\r\nb\r\nX\r\n" "verbatim first"
-            }
-            test "deleting a full line excludes the next untouched line from the hunk" {
-                use tmp = new TempDir()
-                let path = tmp.Write "x" "a\nb\nc\n"
-                let edit = Workspace.edit tmp.Root (ModifiedTracker())
-                let diff = edit (EditRequest.Replace("x", [ change "b\n" "" ])) |> ok
-                Expect.equal diff "--- a/x\n+++ b/x\n@@ -2,1 +1,0 @@\n-b\n" "only b"
-                Expect.equal (File.ReadAllText path) "a\nc\n" "remaining lines"
-            }
-            test "create, replace and delete produce diffs and record canonical paths once" {
-                use tmp = new TempDir()
-                let tracker = ModifiedTracker()
-                let edit = Workspace.edit tmp.Root tracker
-                let path = "a/b/c"
-                let created = edit (EditRequest.Create(path, "a\nb\nc\n")) |> ok
-                Expect.stringContains created "--- /dev/null\n+++ b/a/b/c\n@@ -0,0 +1,3 @@" "new file"
-                Expect.isError (edit (EditRequest.Create(path, "lost"))) "exclusive"
-                let diff = edit (EditRequest.Replace("a/./b//c", [ change "b" "B" ])) |> ok
-                Expect.equal diff "--- a/a/b/c\n+++ b/a/b/c\n@@ -2,1 +2,1 @@\n-b\n+B\n" "compact"
-                Expect.equal (File.ReadAllText(tmp.Path path)) "a\nB\nc\n" "applied"
-                let deleted = edit (EditRequest.Delete path) |> ok
-                Expect.stringContains deleted "+++ /dev/null" "deleted"
-                Expect.isFalse (File.Exists(tmp.Path path)) "gone"
-                Expect.equal (tracker.Snapshot()) [ tmp.Path path ] "one path"
-            }
-            test "simultaneous edits use original offsets and preserve BOM, CRLF and executable permissions" {
-                use tmp = new TempDir()
-                let path = tmp.Write "script" "\uFEFFone\r\ntwo\r\nthree\r\n"
-                File.SetUnixFileMode(path, enum<UnixFileMode> 0o751)
-                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+                        try
+                            Expect.isFalse attempt.IsCompleted "queued on root"
+                        finally
+                            release.SetResult()
 
-                edit (EditRequest.Replace("script", [ change "three" "one"; change "one" "three\nfour" ]))
-                |> ok
-                |> ignore
+                        do! held
+                        let! result = attempt
+                        Expect.isError result "cannot create over the root directory"
+                }
+            testCaseTask "invalid creates leave no directories and valid creates respect the umask"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
 
-                Expect.equal (File.ReadAllBytes path) (bytes "\uFEFFthree\r\nfour\r\ntwo\r\none\r\n") "preserved"
-                Expect.equal (mode path) 0o751 "permissions"
-                Expect.equal (Directory.GetFiles tmp.Root) [| path |] "no temporary files"
-            }
-            test "distant edits emit separate hunks at shifted line numbers" {
-                use tmp = new TempDir()
-                let gap = String.replicate 2000 "untouched\n"
-                tmp.Write "file" ("start\n" + gap + "finish") |> ignore
+                    let edit request =
+                        Workspace.editAsync tmp.Root (ModifiedTracker()) request CancellationToken.None
 
-                let request =
-                    EditRequest.Replace("file", [ change "start" "a\nb"; change "finish" "done" ])
+                    for text in [ "bad\000"; String('é', 4194305) ] do
+                        let! result = edit (EditRequest.Create("new/dir/file", text))
+                        Expect.isError result "invalid content"
+                        Expect.isFalse (Directory.Exists(tmp.Path "new")) "no partial path"
 
-                let diff = Workspace.edit tmp.Root (ModifiedTracker()) request |> ok
-                Expect.stringContains diff "@@ -1,1 +1,2 @@" "start"
-                Expect.stringContains diff "@@ -2002,1 +2003,1 @@" "second edit"
-                Expect.stringContains diff "+done\n\\ No newline at end of file" "unterminated last line"
-                Expect.isLessThan diff.Length 200 "no intervening lines"
-            }
-            test "ambiguous, missing, empty, duplicate and overlapping spans leave the original intact" {
-                use tmp = new TempDir()
-                let path = tmp.Write "x" "abcd aaa"
-                let tracker = ModifiedTracker()
-                let edit = Workspace.edit tmp.Root tracker
+                    let reference = tmp.Write "normal/file" ""
+                    let! result = edit (EditRequest.Create("new/dir/file", "hello"))
+                    Expect.isOk result "applied"
+                    Expect.equal (mode (tmp.Path "new/dir")) (mode (tmp.Path "normal")) "directory permissions"
+                    Expect.equal (mode (tmp.Path "new/dir/file")) (mode reference) "file permissions"
+                }
+            testCaseTask "LF spans match CRLF lines with physical offsets and prefer verbatim matches"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let path = tmp.Write "x" "a\r\nb\r\nc\r\nd\r\n"
 
-                for olds in
-                    [
-                        []
-                        [ "ab"; "bc" ]
-                        [ "aa" ]
-                        [ "a" ]
-                        [ "missing" ]
-                        [ "ab"; "ab" ]
-                        [ "" ]
-                        [ "ab"; "not here" ]
-                    ] do
-                    let spans = olds |> List.map (fun old -> change old "X")
-                    Expect.isError (edit (EditRequest.Replace("x", spans))) "invalid batch"
+                    let edit request =
+                        Workspace.editAsync tmp.Root (ModifiedTracker()) request CancellationToken.None
 
-                Expect.equal (File.ReadAllText path) "abcd aaa" "no partial edits"
-                Expect.isEmpty (tracker.Snapshot()) "not recorded"
+                    let! result =
+                        edit (EditRequest.Replace("x", [ change "a\nb\n" "A\n"; change "d" "D" ]))
 
-                edit (EditRequest.Replace("x", [ change "ab" "cd"; change "cd" "ab" ]))
-                |> ok
-                |> ignore
+                    Expect.isOk result "applied"
 
-                Expect.equal (File.ReadAllText path) "cdab aaa" "adjacent swaps"
-            }
+                    Expect.equal (File.ReadAllText path) "A\r\nc\r\nD\r\n" "normalized match and replacement"
+                    File.WriteAllText(path, "a\r\nb\r\na\nb\n")
+                    let! result = edit (EditRequest.Replace("x", [ change "a\nb\n" "X\n" ]))
+                    Expect.isOk result "applied"
+                    Expect.equal (File.ReadAllText path) "a\r\nb\r\nX\r\n" "verbatim first"
+                }
+            testCaseTask "deleting a full line excludes the next untouched line from the hunk"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let path = tmp.Write "x" "a\nb\nc\n"
+
+                    let edit request =
+                        Workspace.editAsync tmp.Root (ModifiedTracker()) request CancellationToken.None
+
+                    let! result = edit (EditRequest.Replace("x", [ change "b\n" "" ]))
+                    let diff = ok result
+                    Expect.equal diff "--- a/x\n+++ b/x\n@@ -2,1 +1,0 @@\n-b\n" "only b"
+                    Expect.equal (File.ReadAllText path) "a\nc\n" "remaining lines"
+                }
+            testCaseTask "create, replace and delete produce diffs and record canonical paths once"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let tracker = ModifiedTracker()
+
+                    let edit request =
+                        Workspace.editAsync tmp.Root tracker request CancellationToken.None
+
+                    let path = "a/b/c"
+                    let! result = edit (EditRequest.Create(path, "a\nb\nc\n"))
+                    let created = ok result
+                    Expect.stringContains created "--- /dev/null\n+++ b/a/b/c\n@@ -0,0 +1,3 @@" "new file"
+                    let! result = edit (EditRequest.Create(path, "lost"))
+                    Expect.isError result "exclusive"
+                    let! result = edit (EditRequest.Replace("a/./b//c", [ change "b" "B" ]))
+                    let diff = ok result
+                    Expect.equal diff "--- a/a/b/c\n+++ b/a/b/c\n@@ -2,1 +2,1 @@\n-b\n+B\n" "compact"
+                    Expect.equal (File.ReadAllText(tmp.Path path)) "a\nB\nc\n" "applied"
+                    let! result = edit (EditRequest.Delete path)
+                    let deleted = ok result
+                    Expect.stringContains deleted "+++ /dev/null" "deleted"
+                    Expect.isFalse (File.Exists(tmp.Path path)) "gone"
+                    Expect.equal (tracker.Snapshot()) [ tmp.Path path ] "one path"
+                }
+            testCaseTask "simultaneous edits use original offsets and preserve BOM, CRLF and executable permissions"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let path = tmp.Write "script" "\uFEFFone\r\ntwo\r\nthree\r\n"
+                    File.SetUnixFileMode(path, enum<UnixFileMode> 0o751)
+
+                    let edit request =
+                        Workspace.editAsync tmp.Root (ModifiedTracker()) request CancellationToken.None
+
+                    let! result =
+                        edit (EditRequest.Replace("script", [ change "three" "one"; change "one" "three\nfour" ]))
+
+                    Expect.isOk result "applied"
+
+                    Expect.equal (File.ReadAllBytes path) (bytes "\uFEFFthree\r\nfour\r\ntwo\r\none\r\n") "preserved"
+                    Expect.equal (mode path) 0o751 "permissions"
+                    Expect.equal (Directory.GetFiles tmp.Root) [| path |] "no temporary files"
+                }
+            testCaseTask "distant edits emit separate hunks at shifted line numbers"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let gap = String.replicate 2000 "untouched\n"
+                    tmp.Write "file" ("start\n" + gap + "finish") |> ignore
+
+                    let request =
+                        EditRequest.Replace("file", [ change "start" "a\nb"; change "finish" "done" ])
+
+                    let! result =
+                        Workspace.editAsync tmp.Root (ModifiedTracker()) request CancellationToken.None
+
+                    let diff = ok result
+                    Expect.stringContains diff "@@ -1,1 +1,2 @@" "start"
+                    Expect.stringContains diff "@@ -2002,1 +2003,1 @@" "second edit"
+                    Expect.stringContains diff "+done\n\\ No newline at end of file" "unterminated last line"
+                    Expect.isLessThan diff.Length 200 "no intervening lines"
+                }
+            testCaseTask "ambiguous, missing, empty, duplicate and overlapping spans leave the original intact"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let path = tmp.Write "x" "abcd aaa"
+                    let tracker = ModifiedTracker()
+
+                    let edit request =
+                        Workspace.editAsync tmp.Root tracker request CancellationToken.None
+
+                    for olds in
+                        [
+                            []
+                            [ "ab"; "bc" ]
+                            [ "aa" ]
+                            [ "a" ]
+                            [ "missing" ]
+                            [ "ab"; "ab" ]
+                            [ "" ]
+                            [ "ab"; "not here" ]
+                        ] do
+                        let spans = olds |> List.map (fun old -> change old "X")
+                        let! result = edit (EditRequest.Replace("x", spans))
+                        Expect.isError result "invalid batch"
+
+                    Expect.equal (File.ReadAllText path) "abcd aaa" "no partial edits"
+                    Expect.isEmpty (tracker.Snapshot()) "not recorded"
+
+                    let! result = edit (EditRequest.Replace("x", [ change "ab" "cd"; change "cd" "ab" ]))
+                    Expect.isOk result "applied"
+
+                    Expect.equal (File.ReadAllText path) "cdab aaa" "adjacent swaps"
+                }
             testCaseTask "parent flock protects replacement from same-inode writes and mode changes"
             <| fun () ->
                 task {
@@ -398,7 +479,7 @@ let private edits =
 
                                 Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "hold parent"
                                 let req = EditRequest.Replace("file", [ change "before" "edited" ])
-                                let pending = Task.Run(fun () -> Workspace.edit tmp.Root tracker req)
+                                let pending = Workspace.editAsync tmp.Root tracker req CancellationToken.None
 
                                 do!
                                     Galatea.TestSupport.waitUntil
@@ -428,28 +509,81 @@ let private edits =
 
                     Expect.isEmpty (tracker.Snapshot()) "conflicts not recorded"
                 }
-            test "delete times out on the parent lease and never creates a lock file" {
-                use tmp = new TempDir()
-                let path = tmp.Write "file" "keep"
-                let edit = Workspace.edit tmp.Root (ModifiedTracker())
+            testCaseTask "cancelling directory queue and flock waiters releases the staged file and all permits"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let tracker = ModifiedTracker()
+                    let path = tmp.Write "d/file" "before"
+                    let dir = tmp.Path "d"
 
-                do
+                    let update =
+                        Workspace.editAsync
+                            tmp.Root
+                            tracker
+                            (EditRequest.Replace("d/file", [ change "before" "after" ]))
+
                     use lease =
-                        new Galatea.UnixFileStatus.LockLease(Workspace.openNoFollowUnderRoot tmp.Root "." |> ok)
+                        new Galatea.UnixFileStatus.LockLease(Workspace.openNoFollowUnderRoot dir "." |> ok)
 
-                    Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "hold parent"
+                    Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "external writer"
+                    use stop = new CancellationTokenSource()
+                    let blocked = update stop.Token
+                    let queued = Array.init 128 (fun _ -> update stop.Token)
+                    Expect.isFalse blocked.IsCompleted "flock wait returned"
+                    Expect.isTrue (queued |> Array.forall (fun work -> not work.IsCompleted)) "queued"
+                    Expect.equal (Directory.GetFiles dir).Length 2 "only the head stages a file"
 
-                    Expect.equal
-                        (edit (EditRequest.Delete "file"))
-                        (Error "Edit conflict: parent directory is busy.")
-                        "bounded wait"
+                    let! other =
+                        Workspace.editAsync
+                            tmp.Root
+                            tracker
+                            (EditRequest.Create("other/file", "ok"))
+                            CancellationToken.None
 
-                    Expect.equal (Directory.GetFiles tmp.Root) [| path |] "original only"
-                    Expect.equal (File.ReadAllText path) "keep" "deletion refused"
-                    Expect.isOk (edit (EditRequest.Create("new", "ok"))) "no-clobber create needs no lease"
+                    Expect.isOk other "different directory"
+                    stop.Cancel()
 
-                Expect.isOk (edit (EditRequest.Delete "file")) "released"
-            }
+                    do!
+                        Galatea.TestSupport.throwsTask<OperationCanceledException>
+                            (fun () -> task { let! _ = Task.WhenAll(Array.append queued [| blocked |]) in return () })
+                            "all cancelled"
+
+                    Expect.equal (Directory.GetFiles dir) [| path |] "staging removed"
+                    Expect.equal (File.ReadAllText path) "before" "cancelled before commit"
+                    (lease :> IDisposable).Dispose()
+                    let! retry = update CancellationToken.None
+                    Expect.isOk retry "retry"
+                }
+
+            testCaseTask "delete times out on the parent lease and never creates a lock file"
+            <| fun () ->
+                task {
+                    use tmp = new TempDir()
+                    let path = tmp.Write "file" "keep"
+
+                    let edit request =
+                        Workspace.editAsync tmp.Root (ModifiedTracker()) request CancellationToken.None
+
+                    do!
+                        task {
+                            use lease =
+                                new Galatea.UnixFileStatus.LockLease(Workspace.openNoFollowUnderRoot tmp.Root "." |> ok)
+
+                            Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "hold parent"
+
+                            let! blocked = edit (EditRequest.Delete "file")
+                            Expect.equal blocked (Error "Edit conflict: parent directory is busy.") "bounded wait"
+
+                            Expect.equal (Directory.GetFiles tmp.Root) [| path |] "original only"
+                            Expect.equal (File.ReadAllText path) "keep" "deletion refused"
+                            let! result = edit (EditRequest.Create("new", "ok"))
+                            Expect.isOk result "no-clobber create needs no lease"
+                        }
+
+                    let! result = edit (EditRequest.Delete "file")
+                    Expect.isOk result "released"
+                }
             testCaseTask "concurrent edits through path aliases preserve every disjoint change"
             <| fun () ->
                 task {
@@ -459,11 +593,26 @@ let private edits =
                     let tracker = ModifiedTracker()
 
                     let update i text =
-                        Task.Run(fun () ->
-                            let rel = if i % 2 = 0 then "./d/file" else "d//./file"
-                            Workspace.edit tmp.Root tracker (EditRequest.Replace(rel, [ change text "ok" ])))
+                        let rel = if i % 2 = 0 then "./d/file" else "d//./file"
 
-                    let! results = tokens |> Array.mapi update |> Task.WhenAll
+                        Workspace.editAsync
+                            tmp.Root
+                            tracker
+                            (EditRequest.Replace(rel, [ change text "ok" ]))
+                            CancellationToken.None
+
+                    let pending =
+                        use lease =
+                            new Galatea.UnixFileStatus.LockLease(
+                                Workspace.openNoFollowUnderRoot (tmp.Path "d") "." |> ok
+                            )
+
+                        Expect.isTrue (Galatea.UnixFileStatus.tryExclusiveLock lease) "delay first edit"
+                        let writes = tokens |> Array.mapi update
+                        Expect.isTrue (writes |> Array.forall (fun work -> not work.IsCompleted)) "all pending"
+                        writes
+
+                    let! results = Task.WhenAll pending
 
                     for result in results do
                         ok result |> ignore

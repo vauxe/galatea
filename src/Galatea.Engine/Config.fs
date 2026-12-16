@@ -165,7 +165,7 @@ module internal Storage =
 
             UnixFileStatus.unlinkat (fd, source, 0) |> ignore
 
-    let openRegular (path: string) access create =
+    let openRegularHandle (path: string) access create =
         if path.Contains '\000' then
             invalidArg "path" "Invalid file path."
 
@@ -192,6 +192,15 @@ module internal Storage =
             if UnixFileStatus.handleType file <> 0x8000 then
                 raise (IOException "Expected a regular file.")
 
+            file
+        with _ ->
+            file.Dispose()
+            reraise ()
+
+    let openRegular path access create =
+        let file = openRegularHandle path access create
+
+        try
             new FileStream(file, access)
         with _ ->
             file.Dispose()
@@ -297,7 +306,7 @@ module Config =
                 |> List.tryFind (fun k -> kindName k = kind)
                 |> Option.defaultWith (fun () -> invalid "Unknown provider.")
             baseUrl = tryGetString "baseUrl" item
-            keyFile = tryGetString "key_file" item |> Option.orElse (tryGetString "keyFile" item)
+            keyFile = tryGetString "key_file" item
             apiKeyEnv = tryGetString "apiKeyEnv" item
             apiKey = tryGetString "apiKey" item
             authFile = tryGetString "auth_file" item

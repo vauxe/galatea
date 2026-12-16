@@ -25,6 +25,11 @@ type ReviewDecision =
         latencyMs: int64
     }
 
+[<RequireQualifiedAccess>]
+type NotificationTarget =
+    | Session of SessionId
+    | All
+
 /// Paths retain their requested spelling, including links, until policy has checked both spellings.
 [<RequireQualifiedAccess; NoEquality; NoComparison>]
 type ToolAction =
@@ -38,9 +43,8 @@ type ToolAction =
     | ShellSend of procId: string * input: string * eof: bool * waitMs: int * context: ProcessContext option
     | ShellWait of procId: string * waitMs: int * stallTimeoutMs: int option
     | ShellKill of procId: string
-    | BoardPeers
-    | BoardRead of afterSeq: int64
-    | BoardPost of text: string * mentions: string list
+    | AgentPeers
+    | AgentNotify of target: NotificationTarget * path: string * summary: string
     | AgentSpawn of requestedCwd: string * effective: SpawnRequest
     | AgentSend of name: string * message: string
     | AgentWait of names: string list option * mode: WaitMode * timeoutMs: int option
@@ -61,6 +65,7 @@ type ReviewContext =
         workspaceRoot: string
         addDirs: (string * bool) list
         sharedDir: string
+        writableDir: string
         callerIsSubAgent: bool
         readOnly: bool
         activeProcs: unit -> ProcessSummary list
@@ -68,6 +73,7 @@ type ReviewContext =
         modifiedFiles: unit -> string list
         gitDirtyFiles: CancellationToken -> Task<Result<string list, string>>
         filesDir: string
+        auditGate: Lock
         config: AppConfig
         reviewSemaphore: SemaphoreSlim
         dispatcher: ProviderDispatcher
@@ -103,7 +109,7 @@ module SafetyReview =
 
         HostPaths.resolveRealPath path |> Result.defaultWith (IOException >> raise)
 
-    let internal expand home shared cwd (value: string) =
+    let internal expand home shared writable cwd (value: string) =
         let prefix, suffix =
             match value.IndexOf '/' with
             | -1 -> value, ""
@@ -120,6 +126,8 @@ module SafetyReview =
             | "${GALATEA_HOME}" -> home
             | "$GALATEA_SHARED"
             | "${GALATEA_SHARED}" -> shared
+            | "$GALATEA_SHARED_DIR"
+            | "${GALATEA_SHARED_DIR}" -> writable
             | other when other.StartsWith("~", StringComparison.Ordinal) ->
                 raise (IOException "Unknown home directory.")
             | other -> other
@@ -159,12 +167,27 @@ module SafetyReview =
            |> List.exists (fun root ->
                String.Equals(Path.GetDirectoryName path, root, StringComparison.OrdinalIgnoreCase))
 
+    // Check both spellings even if the workspace or an extra writable root overlaps shared.
+    let private sharedReadOnly (ctx: ReviewContext) target =
+        let root = Path.Combine(ctx.home, "shared")
+        let canonical = real target
+
+        let denied path =
+            (under root path || under ctx.sharedDir path)
+            && not (under ctx.writableDir path)
+
+        denied target
+        || denied canonical
+        || (under ctx.writableDir target && not (under ctx.writableDir canonical))
+
     let internal readOnlyPath (ctx: ReviewContext) target =
-        let target = expand ctx.home ctx.sharedDir ctx.workspaceRoot target
-        List.exists (fun (dir, ro) -> ro && HostPaths.protects dir target) ctx.addDirs
+        let target = expand ctx.home ctx.sharedDir ctx.writableDir ctx.workspaceRoot target
+
+        sharedReadOnly ctx target
+        || List.exists (fun (dir, ro) -> ro && HostPaths.protects dir target) ctx.addDirs
 
     let private eitherPath ctx check requested =
-        let path = expand ctx.home ctx.sharedDir ctx.workspaceRoot requested
+        let path = expand ctx.home ctx.sharedDir ctx.writableDir ctx.workspaceRoot requested
         check path || check (real path)
 
     let private homeRoots home =
@@ -309,12 +332,11 @@ module SafetyReview =
 
             let targets = [ requested; defaultArg req.cwd requested ] |> List.distinct
             info "agent.spawn" targets FastPolicy.Spawn write
+        | ToolAction.AgentPeers -> simple "agent.peers"
+        | ToolAction.AgentNotify _ -> simple "agent.notify"
         | ToolAction.AgentSend _ -> simple "agent.send"
         | ToolAction.AgentWait _ -> simple "agent.wait"
         | ToolAction.AgentKill _ -> simple "agent.kill"
-        | ToolAction.BoardPeers
-        | ToolAction.BoardRead _
-        | ToolAction.BoardPost _ -> simple "board"
         | ToolAction.Note _ -> simple "note"
         | ToolAction.MemoryRead _ -> simple Agents.memoryTool
         | ToolAction.MemoryUpdate _ -> simple Agents.memoryTool |> mutating
@@ -390,7 +412,7 @@ module SafetyReview =
     let isSensitiveForReviewerRead home (candidatePath: string) =
         not (Path.IsPathFullyQualified candidatePath)
         || (Storage.protect (fun () ->
-               let path = expand home (Path.Combine(home, "shared")) "/" candidatePath
+               let path = expand home "" "" "/" candidatePath
                sensitiveRead home path (real path))
             |> Result.defaultValue true)
 
@@ -529,25 +551,73 @@ module SafetyReview =
                | Some p -> predicate p.launchCommand || predicate (tail p.recentStdin + cmd)
                | None -> false)
 
-    // Direct references to the engine journal are forbidden even in Full.
-    let private targetsBoard ctx (info: ActionInfo) =
-        let boardName (path: string) =
-            String.Equals(Path.GetFileName path, Journal.boardFileName, HostPaths.comparison)
+    let private redirectTail (text: string) =
+        let mutable quote = '\000'
+        let mutable escaped = false
+        let mutable i = 0
+        let mutable found = -1
 
-        let journal path =
-            boardName path && HostPaths.protects (Path.Combine(ctx.home, "sessions")) path
+        while i < text.Length && found < 0 do
+            let c = text[i]
 
-        let candidate path =
-            boardName path && journal (expand ctx.home ctx.sharedDir info.cwd path)
+            if escaped then
+                escaped <- false
+            elif quote = '\'' then
+                if c = '\'' then
+                    quote <- '\000'
+            elif quote = '"' then
+                if c = '\\' then
+                    escaped <- true
+                elif c = '"' then
+                    quote <- '\000'
+            elif c = '\\' then
+                escaped <- true
+            elif c = '\'' || c = '"' then
+                quote <- c
+            elif c = '>' then
+                found <- i
 
-        let word (value: string) =
-            value.Contains(Journal.boardFileName, HostPaths.comparison)
-            && pathCandidate candidate value
+            i <- i + 1
 
-        Storage.protect (fun () ->
-            (info.fast.IsEdit && info.targets |> List.exists (eitherPath ctx journal))
-            || commandMatches (existsShellWord word) info)
-        |> Result.defaultValue true
+        if quote <> '\000' || escaped then text
+        elif found < 0 then ""
+        else text[found + 1 ..]
+
+    // Static review covers explicit operands, redirects and stdin sent to a shell.
+    // Arbitrary code executed by a process requires OS-level confinement.
+    let private shellReadOnly ctx cwd (text: string) =
+        let operands =
+            match argv (text.Trim()) with
+            | args when
+                args.Length > 0
+                && List.contains args[0] [ "cat"; "head"; "tail"; "ls"; "stat"; "wc"; "echo"; "printf" ]
+                && text.IndexOfAny(";&|\n\r()`".ToCharArray()) < 0
+                ->
+                // Ordinary inputs may be shared. Check output redirects even on readers.
+                redirectTail text
+            | _ -> text
+
+        let realCwd = real cwd
+        let sharedRoot = real (Path.Combine(ctx.home, "shared"))
+        let cwdAboveShared = under realCwd sharedRoot || under realCwd (real ctx.sharedDir)
+
+        let candidate (word: string) =
+            (cwdAboveShared
+             || word.Contains '/'
+             || word.StartsWith("$GALATEA_", StringComparison.Ordinal)
+             || word.StartsWith("${GALATEA_", StringComparison.Ordinal)
+             || word = ".."
+             || not (isNull (FileInfo(Path.Combine(cwd, word)).LinkTarget)))
+            && sharedReadOnly ctx (expand ctx.home ctx.sharedDir ctx.writableDir cwd word)
+
+        existsShellWord (pathCandidate candidate) operands
+
+    let private blockedWrite ctx (info: ActionInfo) =
+        ((info.fast.IsEdit || info.fast.IsShell)
+         && List.exists (readOnlyPath ctx) info.targets)
+        || commandMatches (shellReadOnly ctx info.cwd) info
+
+    let internal writeBlocked ctx action = blockedWrite ctx (classify ctx action)
 
     let private risky =
         Regex(
@@ -604,7 +674,7 @@ module SafetyReview =
             let blocked path =
                 protectedPath path || protectedPath (real path)
 
-            let resolve = expand ctx.home ctx.sharedDir info.cwd
+            let resolve = expand ctx.home ctx.sharedDir ctx.writableDir info.cwd
 
             blocked (resolve ".")
             || List.exists (eitherPath ctx protectedPath) info.targets
@@ -628,15 +698,16 @@ module SafetyReview =
             inScope path && inScope (real path)
 
         let inside path =
-            let path = expand ctx.home ctx.sharedDir ctx.workspaceRoot path
+            let path = expand ctx.home ctx.sharedDir ctx.writableDir ctx.workspaceRoot path
 
             let within (root: string) =
                 Path.IsPathFullyQualified root && HostPaths.within root path
 
-            within ctx.workspaceRoot
-            || within ctx.sharedDir
-            || (info.fast.IsRead && readable path)
-            || List.exists (fun (root, ro) -> (not ro || info.fast.IsRead) && within root) ctx.addDirs
+            (info.fast.IsRead || not (sharedReadOnly ctx path))
+            && (within ctx.workspaceRoot
+                || within (if info.fast.IsRead then ctx.sharedDir else ctx.writableDir)
+                || (info.fast.IsRead && readable path)
+                || List.exists (fun (root, ro) -> (not ro || info.fast.IsRead) && within root) ctx.addDirs)
 
         match info.fast with
         | FastPolicy.Fixed allowed -> allowed
@@ -725,7 +796,7 @@ module SafetyReview =
         let read _ path (_: CancellationToken) =
             let result =
                 Storage.protect (fun () ->
-                    let requested = expand ctx.home ctx.sharedDir cwd path
+                    let requested = expand ctx.home ctx.sharedDir ctx.writableDir cwd path
                     let canonical = anchored requested
 
                     if sensitiveRead ctx.home requested canonical then
@@ -766,7 +837,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
     let private evidence (ctx: ReviewContext) (info: ActionInfo) dirty =
         let targetPaths =
             info.targets
-            |> List.collect (expand ctx.home ctx.sharedDir ctx.workspaceRoot >> aliases)
+            |> List.collect (expand ctx.home ctx.sharedDir ctx.writableDir ctx.workspaceRoot >> aliases)
             |> List.distinct
 
         let prompts recent e =
@@ -894,34 +965,61 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
         let initial = Event.Input(User, evidence ctx info dirty, [])
         Loop.run config [ { seq = 1L; event = initial } ] ct
 
-    let private auditGate = Lock()
-
-    let private audit (ctx: ReviewContext) (info: ActionInfo) source decision reason (ct: CancellationToken) =
+    let private audit
+        (ctx: ReviewContext)
+        (info: ActionInfo)
+        source
+        verdict
+        inspected
+        reason
+        (timer: Stopwatch)
+        (ct: CancellationToken)
+        =
         let verdict =
-            match decision.verdict with
+            match verdict with
             | ReviewVerdict.Allow -> "allow"
             | ReviewVerdict.AskUser _ -> "ask_user"
             | ReviewVerdict.Deny _ -> "deny"
 
-        let line =
-            json (fun w ->
-                str w "timestamp" (DateTimeOffset.UtcNow.ToString "O")
-                str w "tool" info.name
-                str w "source" source
-                str w "verdict" verdict
-                strings w "inspected" (List.map _.canonicalPath decision.inspected)
-                str w "reason" reason
-                number w "latencyMs" decision.latencyMs)
-
         Config.ensurePrivateDir ctx.filesDir
 
-        Sync.withLock auditGate (fun () ->
+        Sync.withLock ctx.auditGate (fun () ->
             ct.ThrowIfCancellationRequested()
 
             use log =
-                Storage.openRegular (Path.Combine(ctx.filesDir, "review.log")) FileAccess.ReadWrite true
+                Storage.openRegularHandle (Path.Combine(ctx.filesDir, "review.log")) FileAccess.ReadWrite true
 
-            log.Write(Encoding.UTF8.GetBytes(line + "\n")))
+            // After verifying a regular file, clear O_NONBLOCK before .NET caches the
+            // handle as sequential. Otherwise a positional read can return the first byte.
+            if
+                UnixFileStatus.withDescriptor log (fun fd -> UnixFileStatus.setNonBlocking fd false)
+                <> 0
+            then
+                raise (IOException "Cannot seek in the review log.")
+
+            use record = new MemoryStream()
+            let length = RandomAccess.GetLength log
+
+            if length > 0L then
+                let tail = Array.zeroCreate<byte> 1
+
+                if RandomAccess.Read(log, tail, length - 1L) <> 1 || tail[0] <> 10uy then
+                    record.WriteByte 10uy
+
+            use w = new Utf8JsonWriter(record)
+            w.WriteStartObject()
+            str w "timestamp" (DateTimeOffset.UtcNow.ToString "O")
+            str w "tool" info.name
+            str w "source" source
+            str w "verdict" verdict
+            strings w "inspected" (List.map _.canonicalPath inspected)
+            str w "reason" reason
+            // The decision also includes the final write and close.
+            number w "latencyMs" timer.ElapsedMilliseconds
+            w.WriteEndObject()
+            w.Flush()
+            record.WriteByte 10uy
+            RandomAccess.Write(log, record.GetBuffer().AsSpan(0, int record.Length), length))
 
     let decide ctx autonomy action (ct: CancellationToken) =
         task {
@@ -944,9 +1042,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                     try
                         ct.ThrowIfCancellationRequested()
 
-                        if targetsBoard ctx info then
-                            return "board", deny "Use the board tool. The journal is engine-owned."
-                        elif
+                        if
                             info.fast.IsRead
                             && info.targets |> List.exists (eitherPath ctx (isAudit (fileRoots ctx)))
                         then
@@ -955,10 +1051,7 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
                             return "scope", deny "Root-only tool."
                         elif ctx.readOnly && info.isMutating then
                             return "scope", deny "Read-only session."
-                        elif
-                            (info.fast.IsEdit || info.fast.IsShell)
-                            && info.targets |> List.exists (readOnlyPath ctx)
-                        then
+                        elif blockedWrite ctx info then
                             return "scope", deny "Read-only directory."
                         else
                             match autonomy with
@@ -989,19 +1082,21 @@ Return only {"verdict":"allow"|"ask_user"|"deny","reason":"brief reason without 
 
             ct.ThrowIfCancellationRequested()
 
-            let decision =
+            let inspected = List.ofSeq inspected
+
+            let recorded =
+                Storage.protect (fun () -> audit ctx info source verdict inspected reason timer ct)
+
+            let finalVerdict =
+                match recorded, verdict with
+                | Error _, ReviewVerdict.Allow -> ReviewVerdict.AskUser "Cannot record safety review."
+                | Ok _, _
+                | Error _, (ReviewVerdict.AskUser _ | ReviewVerdict.Deny _) -> verdict
+
+            return
                 {
-                    verdict = verdict
-                    inspected = List.ofSeq inspected
+                    verdict = finalVerdict
+                    inspected = inspected
                     latencyMs = timer.ElapsedMilliseconds
                 }
-
-            match Storage.protect (fun () -> audit ctx info source decision reason ct) with
-            | Error _ when decision.verdict = ReviewVerdict.Allow ->
-                return
-                    { decision with
-                        verdict = ReviewVerdict.AskUser "Cannot record safety review."
-                    }
-            | Ok()
-            | Error _ -> return decision
         }

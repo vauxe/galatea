@@ -50,8 +50,7 @@ module internal Api =
             binaryHash = getString "binaryHash" e
             activeSessions = (property "activeSessions" e).GetInt32()
             draining = getBool "draining" e
-            // Older daemons may have a TCP listener whose configuration we cannot recover.
-            hasTcpListener = tryGetBool "hasTcpListener" e |> Option.defaultValue true
+            hasTcpListener = getBool "hasTcpListener" e
         }
 
     let writeModels w (models: ModelInfo list) =
@@ -94,7 +93,7 @@ module internal Api =
     let summary e : SessionSummary =
         {
             status = status e
-            meta = SessionMeta.read (property "meta" e)
+            meta = SessionMeta.read true (property "meta" e)
         }
 
     let writeSessions w sessions =
@@ -134,17 +133,30 @@ module internal Api =
             reason = t "reason"
         }
 
-    let private writeChildren w (children: ActiveChildSummary list) =
-        objects w "activeChildren" children (fun w c ->
-            str w "name" c.name
-            str w "sessionId" c.sessionId
-            str w "parentId" c.parentId)
+    let private writeQuestion w (q: QuestionRequest) =
+        str w "questionId" q.questionId
+        str w "sessionId" q.sessionId
+        str w "agentName" q.agentName
+        str w "prompt" q.prompt
+        strings w "options" q.options
 
-    let private writeProcs w (procs: ProcessSummary list) =
-        objects w "activeProcs" procs (fun w p ->
-            str w "procId" p.procId
-            str w "launchCommand" p.launchCommand
-            p.notifyAt |> Option.iter (fun t -> w.WriteString("notifyAt", t)))
+    let private question e =
+        {
+            questionId = getString "questionId" e
+            sessionId = getString "sessionId" e
+            agentName = getString "agentName" e
+            prompt = getString "prompt" e
+            options = getList "options" asString e
+        }
+
+    let private writeChild w (c: ActiveChildSummary) =
+        str w "name" c.name
+        str w "sessionId" c.sessionId
+        str w "parentId" c.parentId
+
+    let private writeProc w (p: ProcessSummary) =
+        str w "procId" p.procId
+        str w "launchCommand" p.launchCommand
 
     let private child c =
         {
@@ -157,7 +169,6 @@ module internal Api =
         {
             procId = getString "procId" p
             launchCommand = getString "launchCommand" p
-            notifyAt = tryGetProperty "notifyAt" p |> Option.map _.GetDateTimeOffset()
         }
 
     let writeHistory w (h: HistorySnapshot) =
@@ -168,13 +179,14 @@ module internal Api =
         optStr w "latestNote" h.latestNote
         fields w "pendingApprovals" (fun w -> h.pendingApprovals |> Map.iter (fun k -> nested w k writeApproval))
 
-        writeChildren w h.activeChildren
-        writeProcs w h.activeProcs
+        fields w "pendingQuestions" (fun w -> h.pendingQuestions |> Map.iter (fun k -> nested w k writeQuestion))
+        objects w "activeChildren" h.activeChildren writeChild
+        objects w "activeProcs" h.activeProcs writeProc
         objects w "entries" h.entries Entry.write
 
     let history e =
         {
-            meta = SessionMeta.read (property "meta" e)
+            meta = SessionMeta.read true (property "meta" e)
             status = status e
             activeRunId = tryGetString "activeRunId" e |> Option.map validRunId
             snapshotSeq = getInt64 "snapshotSeq" e
@@ -182,17 +194,23 @@ module internal Api =
             entries = getList "entries" Entry.read e
             activeChildren = getList "activeChildren" child e
             activeProcs = getList "activeProcs" proc e
+            pendingQuestions =
+                [
+                    for p in (property "pendingQuestions" e).EnumerateObject() do
+                        let q = question p.Value
+
+                        if p.Name <> q.questionId then
+                            invalid "Mismatched question ID."
+
+                        yield p.Name, q
+                ]
+                |> Map.ofList
             pendingApprovals =
                 [
                     for p in (property "pendingApprovals" e).EnumerateObject() -> p.Name, approval p.Value
                 ]
                 |> Map.ofList
         }
-
-    let writeBoard w entries =
-        objects w "entries" entries BoardEntry.write
-
-    let board e = getList "entries" BoardEntry.read e
 
     let private taggedString w kind name text =
         tag w kind
@@ -216,10 +234,10 @@ module internal Api =
 
             req.maxTokens |> Option.iter (number w "maxTokens")
             strings w "fallbackModels" req.fallbackModels
-        | SessionCommand.BoardPost(mentions, text) ->
-            value "board_post" "text" text
-            strings w "mentions" mentions
         | SessionCommand.Steer t -> value "steer" "text" t
+        | SessionCommand.AnswerQuestion(id, answer) ->
+            value "answer_question" "questionId" id
+            str w "answer" answer
         | SessionCommand.Approve(id, d) ->
             value "approve" "approvalId" id
 
@@ -267,7 +285,7 @@ module internal Api =
         let t k = getString k e
 
         match kind e with
-        | "user" -> SessionCommand.UserInput(t "text", listOrEmpty "media" MediaRef.read e)
+        | "user" -> SessionCommand.UserInput(t "text", getList "media" MediaRef.read e)
         | "notice" -> SessionCommand.NoticeInput(t "text")
         | "print" ->
             let limit = tryGetInt64 "maxTokens" e
@@ -285,14 +303,14 @@ module internal Api =
                 {
                     sessionId = sessionId
                     prompt = t "text"
-                    media = listOrEmpty "media" MediaRef.read e
+                    media = getList "media" MediaRef.read e
                     jsonSchema = tryGetString "jsonSchema" e
                     maxTime = tryGetInt64 "maxTimeMs" e |> Option.map duration
                     maxTokens = limit
-                    fallbackModels = listOrEmpty "fallbackModels" asString e
+                    fallbackModels = getList "fallbackModels" asString e
                 }
-        | "board_post" -> SessionCommand.BoardPost(listOrEmpty "mentions" asString e, t "text")
         | "steer" -> SessionCommand.Steer(t "text")
+        | "answer_question" -> SessionCommand.AnswerQuestion(t "questionId", t "answer")
         | "approve" ->
             let d =
                 match t "decision" with
@@ -329,11 +347,6 @@ module internal Api =
         | CommandReply.Started id -> taggedString w "started" "runId" id
         | CommandReply.Refused reason -> taggedString w "refused" "reason" reason
         | CommandReply.Answer text -> taggedString w "answer" "text" text
-        | CommandReply.BoardPosted(entry, notified, offline) ->
-            tag w "board_posted"
-            nested w "entry" BoardEntry.write entry
-            strings w "notified" notified
-            strings w "offline" offline
         | CommandReply.Forked s ->
             tag w "forked"
             writeSummary w s
@@ -344,12 +357,6 @@ module internal Api =
         | "started" -> CommandReply.Started(runId e)
         | "refused" -> CommandReply.Refused(getString "reason" e)
         | "answer" -> CommandReply.Answer(getString "text" e)
-        | "board_posted" ->
-            CommandReply.BoardPosted(
-                BoardEntry.read (property "entry" e),
-                getList "notified" asString e,
-                getList "offline" asString e
-            )
         | "forked" -> CommandReply.Forked(summary e)
         | _ -> invalid "Unknown command reply."
 
@@ -419,8 +426,12 @@ module internal Api =
     let private eventFields =
         function
         | ServerEvent.MetadataChanged m -> "metadata_changed", fun w -> nested w "meta" SessionMeta.write m
-        | ServerEvent.ChildrenChanged children -> "children_changed", fun w -> writeChildren w children
-        | ServerEvent.ProcsChanged procs -> "procs_changed", fun w -> writeProcs w procs
+        | ServerEvent.ChildStarted c -> "child_started", fun w -> writeChild w c
+        | ServerEvent.ChildStopped id -> "child_stopped", fun w -> str w "sessionId" id
+        | ServerEvent.ProcStarted p -> "proc_started", fun w -> writeProc w p
+        | ServerEvent.ProcStopped id -> "proc_stopped", fun w -> str w "procId" id
+        | ServerEvent.QuestionRequired q -> "question_required", fun w -> writeQuestion w q
+        | ServerEvent.QuestionResolved id -> "question_resolved", fun w -> str w "questionId" id
         | ServerEvent.Snapshot h -> "snapshot", fun w -> writeHistory w h
         | ServerEvent.Delta(id, agentId, a, t) ->
             "delta",
@@ -439,7 +450,6 @@ module internal Api =
                 match tool with
                 | ToolEvent.Started c -> nested w "started" ToolCall.write c
                 | ToolEvent.Finished r -> nested w "finished" ToolResult.write r
-        | ServerEvent.BoardPosted entry -> "board_posted", fun w -> BoardEntry.write w entry
         | ServerEvent.EntryCommitted r -> "entry_committed", fun w -> Entry.write w r
         | ServerEvent.ApprovalRequired a -> "approval_required", fun w -> writeApproval w a
         | ServerEvent.ApprovalResolved id -> "approval_resolved", fun w -> str w "approvalId" id
@@ -457,9 +467,13 @@ module internal Api =
 
     let private event name e =
         match name with
-        | "metadata_changed" -> ServerEvent.MetadataChanged(SessionMeta.read (property "meta" e))
-        | "children_changed" -> ServerEvent.ChildrenChanged(getList "activeChildren" child e)
-        | "procs_changed" -> ServerEvent.ProcsChanged(getList "activeProcs" proc e)
+        | "metadata_changed" -> ServerEvent.MetadataChanged(SessionMeta.read true (property "meta" e))
+        | "child_started" -> ServerEvent.ChildStarted(child e)
+        | "child_stopped" -> ServerEvent.ChildStopped(getString "sessionId" e)
+        | "proc_started" -> ServerEvent.ProcStarted(proc e)
+        | "proc_stopped" -> ServerEvent.ProcStopped(getString "procId" e)
+        | "question_required" -> ServerEvent.QuestionRequired(question e)
+        | "question_resolved" -> ServerEvent.QuestionResolved(getString "questionId" e)
         | "snapshot" -> ServerEvent.Snapshot(history e)
         | "delta" -> ServerEvent.Delta(runId e, agentId e, getString "agentName" e, getString "text" e)
         | "tool" ->
@@ -469,7 +483,6 @@ module internal Api =
                 | None -> ToolEvent.Finished(ToolResult.read (property "finished" e))
 
             ServerEvent.ToolEvent(runId e, agentId e, getString "agentName" e, tool)
-        | "board_posted" -> ServerEvent.BoardPosted(BoardEntry.read e)
         | "entry_committed" -> ServerEvent.EntryCommitted(Entry.read e)
         | "approval_required" -> ServerEvent.ApprovalRequired(approval e)
         | "approval_resolved" -> ServerEvent.ApprovalResolved(getString "approvalId" e)
