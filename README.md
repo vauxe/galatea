@@ -11,11 +11,11 @@
 
 </div>
 
-Galatea is a single-user terminal coding agent built in F#/.NET 11 NativeAOT for Linux, WSL2, and macOS. It pairs a reflection-free JSONL session engine, a thin local HTTP+SSE daemon, task-based sub-agent trees with a persistent session blackboard, and an interactive terminal UI with optional 2D companion and 3D PMX/VRM avatar backdrops.
+Galatea is a single-user terminal coding agent built in F#/.NET 11 NativeAOT for Linux, WSL2, and macOS. It pairs a reflection-free JSONL session engine, a thin local HTTP+SSE daemon, task-based sub-agent trees with isolated shared handoff directories, a transparent external OS sandbox, and an interactive terminal UI with optional 2D companion and 3D PMX/VRM avatar backdrops.
 
 ## Quick start
 
-Prerequisites: Linux, WSL2, or macOS, the .NET 11 SDK ([global.json](global.json)), and a C compiler with `ar` (`cc`, `ar`) for the native spawn shim.
+Prerequisites: Linux, WSL2, or macOS, the .NET 11 SDK ([global.json](global.json)), a C compiler with `ar` (`cc`, `ar`) for the native spawn shim, and `bwrap` (bubblewrap) on Linux/WSL2 for confined shell execution (macOS uses built-in `/usr/bin/sandbox-exec`).
 
 Optional toolchains:
 - **Linux clipboard/image paste**: `wl-clipboard` or `xclip`.
@@ -62,20 +62,20 @@ galatea setup | auth login|status|logout | doctor | clean [--all | --session ID]
 
 Run `galatea --help` for the full flag reference (additional directories, remote daemon/TCP options, images, model fallbacks, and token/time budgets).
 
-Inside the TUI: `Enter` sends or steers mid-turn, `Tab` completes `/` commands and `@path`, `y`/`n` approves or denies prompts (`a`/`d` batch-approves the current tool type or denies all when multiple prompts are pending), `!cmd` runs local shell commands (`Ctrl+S` toggles sharing output), `Ctrl+E` opens `$VISUAL`/`$EDITOR`, `Ctrl+V` pastes text or images, and `/help` lists all slash commands.
+Inside the TUI: `Enter` sends or steers mid-turn, `Tab` completes `/` commands and `@path`, `y`/`n` approves or denies prompts (`a`/`d` batch-approves the current tool type or denies all when multiple prompts are pending, with `/approve`, `/deny`, and `/answer` slash fallbacks), `!cmd` runs local shell commands (`Ctrl+S` toggles sharing output), `Ctrl+E` opens `$VISUAL`/`$EDITOR`, `Ctrl+V` pastes text or images, and `/help` lists all slash commands.
 
 ## Security model
 
-Galatea runs directly with your OS user permissions and does not ship an OS sandbox. Use a container (Docker, Podman, or devcontainer) when working on untrusted or hostile repositories.
+Galatea confines ordinary shell commands transparently inside a thin external OS sandbox (`bwrap` on Linux/WSL2, `/usr/bin/sandbox-exec` Seatbelt on macOS) — offline by default, with private `/tmp`/`HOME`/`XDG_CACHE_HOME`, masked host credentials and `$GALATEA_HOME`, read-only `.git` metadata, and fail-closed capability and PTY checks. Use a container or VM when working on untrusted or hostile repositories where you might approve unsandboxed escalations.
 
-- **`Auto` (default)**: allows in-workspace `read`/`edit`, configured `safeCommands`, and allowlisted `web_fetch` after static hard-blocks on host credentials, git hooks/config, and persistence files. Other shell commands, out-of-workspace access, non-allowlisted `web_fetch`, and mutating MCP calls go through a read-only LLM `SafetyReview` before executing or prompting.
-- **`Ask`**: prompts directly for edits, non-allowlisted shell commands and `web_fetch`, out-of-workspace access, and mutating MCP calls.
-- **`Full`**: skips safety review and approval prompts (intended for containers or trusted unattended runs); `--add-dir --ro` still blocks `edit` targets and `shell.exec` working directories, and `--readonly` / `/plan` restrictions still apply.
-- **Host boundaries**: child processes, hooks, and stdio MCP servers receive a non-secret environment allowlist; repository `.galatea/` files cannot grant provider or tool authority; the local server binds a `0600` Unix socket by default, and optional loopback TCP (`--listen`) requires a `0600` Bearer token. See [Architecture](ARCHITECTURE.md#8-safety-review-and-autonomy) for the full pipeline and server security invariants.
+- **`Auto` (default)**: runs default and unknown shell commands inside the offline workspace OS sandbox with zero review, and allows in-workspace `read`/`edit`, per-agent `$GALATEA_SHARED/<sessionId>/` writes, `note`, read-only MCP (`mcp_read`), and allowlisted `web_fetch`. Explicit escalation candidates (Git writes/remotes, network commands, out-of-workspace targets), mutating MCP (`mcp_call`), and non-allowlisted `web_fetch` pass through hard-invariant checks, a bounded read-only LLM `SafetyReview`, `pre_tool_use` hooks, and post-hook SHA-256 file verification before executing or prompting (fail-closed).
+- **`Ask`**: prompts directly for edits, shell commands (keeping non-escalated commands confined after approval), non-allowlisted `web_fetch`, out-of-workspace access, and mutating MCP calls.
+- **`Full`**: skips safety review and approval prompts (intended for containers or trusted unattended runs) while preserving read-only session mode (`--readonly` / `/plan`), engine-file and `.git` write blocks, and read-only `--add-dir` / peer `$GALATEA_SHARED` write enforcement.
+- **Host boundaries**: child processes, hooks, and stdio MCP servers receive a non-secret environment allowlist (`shellPassEnv` filters injection, Git/OpenSSL/profiling, and credential variables); repository `.galatea/` files cannot grant provider or tool authority; the local server binds a `0600` Unix socket by default, and optional loopback TCP (`--listen`) requires a `0600` Bearer token. See [Architecture](ARCHITECTURE.md#8-os-sandbox-safety-review-and-autonomy) for the full pipeline and server security invariants.
 
 ## Documentation
 
-- [Architecture](ARCHITECTURE.md) — system design, project layering, server API, storage/recovery invariants, multi-agent blackboard, and safety review.
+- [Architecture](ARCHITECTURE.md) — system design, project layering, server API, storage/recovery invariants, multi-agent trees and shared workspace, OS sandbox, and safety review.
 - [Agent guide](AGENTS.md) — coding rules, compiler/NativeAOT gates, build targets, and verification workflow.
 
 ## License
