@@ -1,4 +1,4 @@
-// Static geometry and sparse per-vertex Morph entries (position + primary UV) stay resident.
+// Static geometry and sparse per-vertex Morph entries (position, normal, primary UV) stay resident.
 struct RestVertex {
     position:vec4<f32>, normalBits:vec4<u32>, bones:vec4<u32>, weights:vec4<f32>,
     morphRange:vec2<u32>, uv:vec2<f32>,
@@ -50,22 +50,25 @@ fn unpack_oct(packed:u32)->vec3<f32> {
     let v=rest[i];
     var p=v.position.xyz;
     var uv=v.uv;
-    let restNormal=bitcast<vec3<f32>>(v.normalBits.xyz);
+    var restNormal=bitcast<vec3<f32>>(v.normalBits.xyz);
     let rawOct=v.normalBits.w;
-    let restOutline=select(unpack_oct(rawOct),restNormal,rawOct==0u);
     let weightStart=4u+u32(pose[0])*20u;
     for(var j=0u;j<v.morphRange.y;j++) {
         let m=morphs[v.morphRange.x+j];
-        let morphIdx=m.w&0x7fffffffu;
+        let morphIdx=m.w&0x3fffffffu;
         let w=pose[weightStart+morphIdx];
-        if w>0.0 {
-            if (m.w&0x80000000u)!=0u {
-                uv+=vec2(bitcast<f32>(m.x),bitcast<f32>(m.y))*w;
-            } else {
+        if w!=0.0 {
+            let kind=m.w>>30u;
+            if kind==0u {
                 p+=bitcast<vec3<f32>>(m.xyz)*w;
+            } else if kind==1u {
+                restNormal+=bitcast<vec3<f32>>(m.xyz)*w;
+            } else {
+                uv+=bitcast<vec2<f32>>(m.xy)*w;
             }
         }
     }
+    let restOutline=select(unpack_oct(rawOct),restNormal,rawOct==0u);
     var position=vec3(0.0);var normal=vec3(0.0);var outlineNormal=vec3(0.0);
     if v.sdefCenter.w!=0.0 {
         let quaternionStart=4u+u32(pose[0])*16u;
@@ -76,15 +79,30 @@ fn unpack_oct(packed:u32)->vec3<f32> {
                  +(b*vec4(v.sdefControl1.xyz,1.0)).xyz*v.weights.y;
         normal=rotate(q,restNormal);
         outlineNormal=rotate(q,restOutline);
-    } else { for(var j=0u;j<4u;j++) {
-        if v.weights[j]!=0.0 {
-            // System.Numerics rows become WGSL columns (row-vector convention).
-            let matrix=bone_matrix(v.bones[j]);
-            position+=(matrix*vec4(p,1.0)).xyz*v.weights[j];
-            normal+=(matrix*vec4(restNormal,0.0)).xyz*v.weights[j];
-            outlineNormal+=(matrix*vec4(restOutline,0.0)).xyz*v.weights[j];
+    } else {
+        var m=mat3x3<f32>();
+        for(var j=0u;j<4u;j++) {
+            if v.weights[j]!=0.0 {
+                // System.Numerics rows become WGSL columns (row-vector convention).
+                let matrix=bone_matrix(v.bones[j]);
+                position+=(matrix*vec4(p,1.0)).xyz*v.weights[j];
+                m+=mat3x3(matrix[0].xyz,matrix[1].xyz,matrix[2].xyz)*v.weights[j];
+            }
         }
-    } }
+        // A uniform rescale preserves direction and keeps the cofactor test relative.
+        let largest=max(abs(m[0]),max(abs(m[1]),abs(m[2])));
+        let k=max(largest.x,max(largest.y,largest.z));
+        if k>0.0 { m=m*(1.0/k); }
+        let yz=cross(m[1],m[2]);
+        let det=dot(m[0],yz);
+        if abs(det)>1e-12 {
+            m=mat3x3(yz,cross(m[2],m[0]),cross(m[0],m[1]))*sign(det);
+        }
+        normal=m*restNormal;
+        outlineNormal=m*restOutline;
+        normal=normal/max(1e-20,max(abs(normal.x),max(abs(normal.y),abs(normal.z))));
+        outlineNormal=outlineNormal/max(1e-20,max(abs(outlineNormal.x),max(abs(outlineNormal.y),abs(outlineNormal.z))));
+    }
     normal=safe_normalize(normal,vec3(0.0,0.0,-1.0));
     outlineNormal=safe_normalize(outlineNormal,normal);
     vertices[i]=Vertex(

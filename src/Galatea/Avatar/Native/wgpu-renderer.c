@@ -64,7 +64,7 @@ typedef struct {
   DrawRegion region;
   float diffuse[4];
   float alpha_scale, alpha_add;
-  float data[80];
+  float data[88];
   Texture roughness, normal_map, sdf_map;
   WGPUBuffer buffer;
   WGPUBindGroup group;
@@ -939,7 +939,7 @@ static int choose_device(Renderer *r, const char *selector, const char *wsl_name
   return fail(r, message);
 }
 
-API Renderer *avatar_gpu_create_from_assets_v4(const AvatarAsset *assets, int asset_count,
+API Renderer *avatar_gpu_create_from_assets_v5(const AvatarAsset *assets, int asset_count,
     int textures, int materials, const char *selection, char *error, int capacity) {
   if (!error || capacity < 1) return NULL;
   Renderer *r = calloc(1, sizeof(*r));
@@ -1256,7 +1256,9 @@ API int avatar_gpu_skinning(Renderer *r, const uint32_t *rest, int vertex_count,
     }
   }
   for(int i=0;i<entries;i++) {
-    if((morphs[(size_t)i*4+3] & 0x7fffffffu)>=(uint32_t)morph_count) return fail(r,"Invalid Morph index.");
+    uint32_t tag = morphs[(size_t)i*4+3];
+    if ((tag >> 30) == 3 || (tag & 0x3fffffffu) >= (uint32_t)morph_count)
+      return fail(r,"Invalid Morph kind or index.");
     for(int j=0;j<3;j++) {float v;memcpy(&v,morphs+(size_t)i*4+j,4);
       if(!isfinite(v)) return fail(r,"Non-finite Morph delta.");}
   }
@@ -1535,18 +1537,18 @@ typedef struct AvatarMaterialDesc {
   int alpha_policy;
   float alpha_cutoff;
   int cull_mode, render_queue;
-  float shade_color[3], shade_shift, shade_toony, matcap_factor;
+  float shade_color[3], shade_shift, shade_toony, matcap_factor[3];
   int authored_shading, authored_compositing, outline_mode;
   float outline_width;
-  int outline_mixed;
+  float outline_lighting_mix;
 } AvatarMaterialDesc;
-_Static_assert(sizeof(AvatarMaterialDesc) == 332, "Avatar material ABI layout");
+_Static_assert(sizeof(AvatarMaterialDesc) == 340, "Avatar material ABI layout");
 _Static_assert(offsetof(AvatarMaterialDesc, region) == 264, "DrawRegion offset");
 _Static_assert(offsetof(AvatarMaterialDesc, fringe_count) == 268, "FringeCount offset");
 
 _Static_assert(offsetof(AvatarMaterialDesc, alpha_policy) == 272, "AlphaPolicy offset");
 _Static_assert(offsetof(AvatarMaterialDesc, shade_color) == 288, "ShadeColor offset");
-_Static_assert(offsetof(AvatarMaterialDesc, outline_mixed) == 328, "OutlineMixed offset");
+_Static_assert(offsetof(AvatarMaterialDesc, outline_lighting_mix) == 336, "OutlineLightingMix offset");
 
 API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *desc) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
@@ -1560,11 +1562,13 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   if (desc->alpha_policy < Inferred || desc->alpha_policy > BlendWithDepth ||
       desc->cull_mode < 0 || desc->cull_mode > 2 || desc->outline_mode < 0 || desc->outline_mode > 3 ||
       !isfinite(desc->alpha_cutoff) || desc->alpha_cutoff < 0 || desc->alpha_cutoff > 1 ||
-      !isfinite(desc->shade_shift) || !isfinite(desc->shade_toony) || !isfinite(desc->matcap_factor) ||
+      !isfinite(desc->shade_shift) || !isfinite(desc->shade_toony) || !isfinite(desc->outline_lighting_mix) ||
+      desc->outline_lighting_mix < 0 || desc->outline_lighting_mix > 1 ||
       !isfinite(desc->outline_width) || desc->outline_width < 0)
     return fail(r, "Invalid material policy or shading parameters.");
   for (int i = 0; i < 3; i++)
-    if (!isfinite(desc->shade_color[i])) return fail(r, "Invalid shade color.");
+    if (!isfinite(desc->shade_color[i]) || !isfinite(desc->matcap_factor[i]))
+      return fail(r, "Invalid shade or matcap color.");
   if (desc->region < Ordinary || desc->region > OtherHair ||
       desc->fringe_count < 0 || desc->fringe_count > count || desc->fringe_count % 3 ||
       (desc->region == FrontFringe) != (desc->fringe_count > 0))
@@ -1623,7 +1627,7 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   free_texture(&m->normal_map);
   free_texture(&m->sdf_map);
   memcpy(m->diffuse, diffuse, 16);
-  float data[80] = {0};
+  float data[88] = {0};
   data[0] = srgb_decode(diffuse[0]);
   data[1] = srgb_decode(diffuse[1]);
   data[2] = srgb_decode(diffuse[2]);
@@ -1635,13 +1639,14 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   data[68] = (float)desc->alpha_policy;
   data[69] = desc->alpha_cutoff;
   data[70] = (float)desc->authored_shading;
-  data[71] = desc->matcap_factor;
+  memcpy(data + 80, desc->matcap_factor, sizeof(desc->matcap_factor));
+  data[84] = data[85] = 1.f;
   data[72] = desc->shade_shift;
   data[73] = desc->shade_toony;
   data[74] = (float)desc->outline_mode;
   data[75] = desc->outline_width;
   memcpy(data + 76, desc->shade_color, sizeof(desc->shade_color));
-  data[79] = (float)desc->outline_mixed;
+  data[79] = desc->outline_lighting_mix;
   memcpy(m->data, data, sizeof(data));
   values = desc->pmx;
   for (int i = 0; i < 3; i++) {
@@ -1840,22 +1845,37 @@ API int avatar_gpu_normal_map(Renderer *r, int index, int width, int height, con
  * 4:subsurface, 5..7:sssRGB, 8:sheen, 9..11:sheenRGB,
  * 12:hairSpecular, 13:hairShift, 14:normalStrength, 15:roleCode. */
 
-/* Dynamic per-frame Material Morph scale (0..3) and additive delta (4..7). */
-API int avatar_gpu_material_morph(Renderer *r, int index, const float *factors) {
+/* Same seven vec4s as GpuRaster.MaterialFactors. Only PMX uses the
+ * multiply/add pair in isolation. MToon shares the existing uniform. */
+typedef struct {
+  float mul[4], add[4], color[4], shade[4], outline[4], matcap[4], uv[4];
+} MaterialFactors;
+_Static_assert(sizeof(MaterialFactors) == 112, "Material morph ABI layout");
+
+API int avatar_gpu_material_morph(Renderer *r, int index, const MaterialFactors *f) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (!factors || index < 0 || index >= r->material_count || !r->materials[index].buffer)
+  if (!f || index < 0 || index >= r->material_count || !r->materials[index].buffer)
     return fail(r, "Invalid material morph index.");
-  for (int i = 0; i < 8; i++)
-    if (!isfinite(factors[i])) return fail(r, "Non-finite material morph factor.");
+  float values[28];
+  memcpy(values, f, sizeof(values));
+  for (int i = 0; i < 28; i++)
+    if (!isfinite(values[i])) return fail(r, "Non-finite material morph factor.");
   Material *m = &r->materials[index];
-  m->alpha_scale = factors[3];
-  m->alpha_add = factors[7];
-  memcpy(m->data + 60, factors, 8 * sizeof(float));
-  wgpuQueueWriteBuffer(r->queue, m->buffer, 60 * sizeof(float), m->data + 60, 8 * sizeof(float));
+  m->alpha_scale = f->mul[3];
+  m->alpha_add = f->add[3];
+  memcpy(m->data + 60, f, 8 * sizeof(float));
+  if (m->data[70] != 0.f) {
+    memcpy(m->data, f->color, 4 * sizeof(float));
+    memcpy(m->data + 13, f->outline, 3 * sizeof(float));
+    memcpy(m->data + 76, f->shade, 3 * sizeof(float));
+    memcpy(m->data + 80, f->matcap, 3 * sizeof(float));
+    memcpy(m->data + 84, f->uv, 4 * sizeof(float));
+    wgpuQueueWriteBuffer(r->queue, m->buffer, 0, m->data, sizeof(m->data));
+  } else {
+    wgpuQueueWriteBuffer(r->queue, m->buffer, 60 * sizeof(float), m->data + 60, 8 * sizeof(float));
+  }
   return !atomic_load(&r->lifecycle.failed);
 }
-
-
 
 API int avatar_gpu_post(Renderer *r, const float *values) {
   if (atomic_load(&r->lifecycle.failed)) return 0;

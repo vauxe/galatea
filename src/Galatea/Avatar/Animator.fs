@@ -9,6 +9,7 @@ open System.Numerics
 type Pose =
     {
         Matrices: Matrix4x4 array
+        mutable HeadTransform: Matrix4x4
         MorphWeights: float32 array
     }
 
@@ -42,6 +43,18 @@ module Animator =
             let halfAngle = atan2 vecLen (max 0.f q.W) * weight
             let axis = Vector3(q.X, q.Y, q.Z) / vecLen
             Quaternion.Normalize(Quaternion(axis * sin halfAngle, cos halfAngle))
+
+    let private fromTo (a: Vector3) (b: Vector3) =
+        let cross = Vector3.Cross(a, b)
+        let dot = Vector3.Dot(a, b)
+
+        if cross.LengthSquared() > 1e-14f then
+            Quaternion.CreateFromAxisAngle(Vector3.Normalize cross, atan2 (cross.Length()) dot)
+        elif dot < 0.f then
+            let other = if abs a.X < 0.9f then Vector3.UnitX else Vector3.UnitY
+            Quaternion(Vector3.Normalize(Vector3.Cross(a, other)), 0.f)
+        else
+            Quaternion.Identity
 
     /// One render worker owns this evaluator and its reusable scratch arrays.
     type Evaluator internal (rig: RuntimeRig, ?motion: SecondaryMotion.Source, ?vmd: Vmd.Clip) =
@@ -89,7 +102,17 @@ module Animator =
         let translations = Array.zeroCreate<Vector3> bones.Length
         let locals = Array.create bones.Length Matrix4x4.Identity
         let world = Array.create bones.Length Matrix4x4.Identity
-        let skin = Array.create bones.Length Matrix4x4.Identity
+        let steps = rig.Bindings.Constraints
+        let constrained = steps.Length > 0
+
+        let localRotations =
+            Array.zeroCreate<Quaternion>(if constrained then bones.Length else 0)
+
+        let worldRotations = Array.zeroCreate<Quaternion> localRotations.Length
+
+        let skin =
+            Array.create (BindLayout.count bones.Length rig.BindLayout) Matrix4x4.Identity
+
         let weights = Array.zeroCreate<float32> morphs.Length
         let scratchWeights = Array.zeroCreate<float32> morphs.Length
         let mutable lastVmdLoop = -1
@@ -112,6 +135,7 @@ module Animator =
         let result =
             {
                 Matrices = skin
+                HeadTransform = Matrix4x4.Identity
                 MorphWeights = weights
             }
 
@@ -200,8 +224,61 @@ module Animator =
                    else
                        bones[b.Parent].Position))
 
-        let inverseBind =
-            bones |> Array.map (fun b -> Matrix4x4.CreateTranslation(-b.Position))
+        let applyExpressionRules () =
+            let rules = rig.Bindings.ExpressionRules
+            let mutable blink = 1.f
+            let mutable look = 1.f
+            let mutable mouth = 1.f
+
+            let isBlink i =
+                i = e.Blink || i = e.BlinkLeft || i = e.BlinkRight
+
+            let isLook i =
+                i = e.LookUp || i = e.LookDown || i = e.LookLeft || i = e.LookRight
+
+            let isMouth i =
+                i = e.MouthA || i = e.MouthI || i = e.MouthU || i = e.MouthE || i = e.MouthO
+
+            let attenuate factor w mode =
+                match mode with
+                | ExpressionOverride.None -> factor
+                | ExpressionOverride.Block -> 0.f
+                | ExpressionOverride.Blend -> max 0.f (factor - w)
+
+            for rule in rules do
+                let i = rule.MorphIndex
+
+                let w =
+                    if rule.IsBinary then
+                        if weights[i] > 0.5f then 1.f else 0.f
+                    else
+                        Math.Clamp(weights[i], 0.f, 1.f)
+
+                weights[i] <- w
+
+                if w > 0.f then
+                    if not (isBlink i) then
+                        blink <- attenuate blink w rule.OverrideBlink
+
+                    if not (isLook i) then
+                        look <- attenuate look w rule.OverrideLookAt
+
+                    if not (isMouth i) then
+                        mouth <- attenuate mouth w rule.OverrideMouth
+
+            for rule in rules do
+                let i = rule.MorphIndex
+
+                let factor =
+                    if isBlink i then blink
+                    elif isLook i then look
+                    elif isMouth i then mouth
+                    else 1.f
+
+                if factor < 1.f then
+                    weights[i] <- if rule.IsBinary then 0.f else weights[i] * factor
+
+            look
 
         let expandGroupMorphs () =
             if hasGroupMorphs then
@@ -232,13 +309,120 @@ module Animator =
                     pass <- pass + 1
 
         let updateWorldFk i =
+            let parent = bones[i].Parent
+
             let local =
-                Matrix4x4.CreateFromQuaternion(rotations[i])
-                * Matrix4x4.CreateTranslation(offsets[i] + translations[i])
+                match rig.BindLayout with
+                | BindLayout.TranslationOnly ->
+                    if constrained then
+                        localRotations[i] <- rotations[i]
+
+                    Matrix4x4.CreateFromQuaternion(rotations[i])
+                    * Matrix4x4.CreateTranslation(offsets[i] + translations[i])
+                | BindLayout.Affine bind ->
+                    if rotations[i] = Quaternion.Identity && translations[i] = Vector3.Zero then
+                        if constrained then
+                            localRotations[i] <- bind.LocalRotation[i]
+
+                        bind.RestLocal[i]
+                    else
+                        // Hamilton products reverse row-matrix order. In rows this is L * P * delta * P^-1.
+                        let p =
+                            if parent < 0 then
+                                Quaternion.Identity
+                            else
+                                bind.RestWorldRotation[parent]
+
+                        let q =
+                            Quaternion.Normalize(Quaternion.Conjugate(p) * rotations[i] * bind.RestWorldRotation[i])
+
+                        if constrained then
+                            localRotations[i] <- q
+
+                        let translation =
+                            if parent >= 0 && translations[i] <> Vector3.Zero then
+                                Vector3.TransformNormal(translations[i], bind.InverseRestWorld[parent])
+                            else
+                                translations[i]
+
+                        Matrix4x4.CreateScale(bind.LocalScale[i])
+                        * Matrix4x4.CreateFromQuaternion(q)
+                        * Matrix4x4.CreateTranslation(bind.LocalTranslation[i] + translation)
 
             locals[i] <- local
-            let parent = bones[i].Parent
             world[i] <- if parent < 0 then local else local * world[parent]
+
+        let restRotation i =
+            match rig.BindLayout with
+            | BindLayout.TranslationOnly -> Quaternion.Identity
+            | BindLayout.Affine bind -> bind.LocalRotation[i]
+
+        let parentRotation parent =
+            if parent < 0 then
+                Quaternion.Identity
+            else
+                worldRotations[parent]
+
+        let applyConstraints () =
+            for step in steps do
+                match step with
+                | ConstraintStep.UpdateWorld i ->
+                    let p = bones[i].Parent
+                    world[i] <- if p < 0 then locals[i] else locals[i] * world[p]
+                    worldRotations[i] <- Quaternion.Normalize(parentRotation p * localRotations[i])
+                | ConstraintStep.Apply c ->
+                    let src, dst = c.Source, c.Destination
+                    let rest = restRotation dst
+
+                    let target =
+                        match c.Kind with
+                        | ConstraintKind.Rotation ->
+                            rest * (Quaternion.Conjugate(restRotation src) * localRotations[src])
+                        | ConstraintKind.Roll axis ->
+                            // VRMC converts the local delta via parent space. Projecting
+                            // its vector part removes swing. The axis sign cancels, and
+                            // the source quaternion already contains the Z reflection.
+                            let inParent = localRotations[src] * Quaternion.Conjugate(restRotation src)
+                            let delta = Quaternion.Conjugate(rest) * inParent * rest
+                            let projection = Vector3.Dot(axis, Vector3(delta.X, delta.Y, delta.Z))
+                            let twist = Quaternion(axis * projection, delta.W)
+
+                            if twist.LengthSquared() < 1e-12f then
+                                rest
+                            else
+                                rest * Quaternion.Normalize twist
+                        | ConstraintKind.Aim axis ->
+                            let p = bones[dst].Parent
+                            let parent = parentRotation p
+
+                            let origin =
+                                if p < 0 then
+                                    locals[dst].Translation
+                                else
+                                    Vector3.Transform(locals[dst].Translation, world[p])
+
+                            let toSource = world[src].Translation - origin
+
+                            if toSource.LengthSquared() < 1e-12f then
+                                rest
+                            else
+                                let posed = parent * rest
+                                let aim = fromTo (Vector3.Transform(axis, posed)) (Vector3.Normalize toSource)
+                                Quaternion.Conjugate(parent) * aim * posed
+
+                    let q =
+                        Quaternion.Normalize(Quaternion.Slerp(rest, Quaternion.Normalize target, c.Weight))
+
+                    localRotations[dst] <- q
+                    let rotation = Matrix4x4.CreateFromQuaternion q
+
+                    let mutable local =
+                        match rig.BindLayout with
+                        | BindLayout.TranslationOnly -> rotation
+                        | BindLayout.Affine bind -> Matrix4x4.CreateScale(bind.LocalScale[dst]) * rotation
+
+                    local.Translation <- locals[dst].Translation
+                    locals[dst] <- local
 
         let updateSliceFk (slice: int array) =
             for idx = 0 to slice.Length - 1 do
@@ -247,10 +431,6 @@ module Animator =
         let updateForwardKinematics () =
             for idx = 0 to order.Length - 1 do
                 updateWorldFk order[idx]
-
-        let updateSkinMatrices () =
-            for i = 0 to skin.Length - 1 do
-                skin[i] <- inverseBind[i] * world[i]
 
         let limitAxisAngles (link: IkLink) angle =
             let midpoint = link.MinimumAngle + link.MaximumAngle
@@ -380,13 +560,20 @@ module Animator =
 
                     updateSliceFk postSlice
 
-        let secondary =
-            motion |> Option.map (fun source -> SecondaryMotion.Solver(rig, source, order))
+        let palette = Skinning.Palette rig
 
-        let needsPrimarySkin =
-            match secondary with
-            | Some solver when solver.HasSprings -> false
-            | _ -> true
+        let secondary =
+            motion
+            |> Option.map (fun source -> SecondaryMotion.Solver(rig, source, order, palette))
+
+        let ranges = rig.Bindings.Ranges
+
+        let mapped range input fallback =
+            match range with
+            | None -> fallback
+            | Some r ->
+                let fraction = Math.Clamp(input * (180.f / MathF.PI) / r.InputMaxValue, -1.f, 1.f)
+                fraction * r.OutputScale
 
         let vmdDrivesBones =
             match vmd with
@@ -553,11 +740,27 @@ module Animator =
                     (headBlend (0.014f * sway) -0.071f + 0.035f * wave - 0.027f * welcomeTilt)
 
                 let gaze i =
-                    bone
-                        i
-                        ((-state.Gaze.Y * 0.09f - microGazeY) * awake)
-                        ((state.Gaze.X * 0.1f + microGazeX) * awake)
-                        0.f
+                    let pitch = -state.Gaze.Y * 0.09f - microGazeY
+                    let yaw = state.Gaze.X * 0.1f + microGazeX
+
+                    let vertical =
+                        if pitch < 0.f then
+                            ranges.VerticalUp
+                        else
+                            ranges.VerticalDown
+
+                    let horizontal =
+                        if (i = h.LeftEye) = (yaw > 0.f) then
+                            ranges.HorizontalInner
+                        else
+                            ranges.HorizontalOuter
+
+                    let angle range input =
+                        match range with
+                        | None -> input
+                        | Some _ -> mapped range input 0.f * (MathF.PI / 180.f)
+
+                    bone i (angle vertical pitch * awake) (angle horizontal yaw * awake) 0.f
 
                 match rig.Bindings.Gaze with
                 | GazeMode.Bone when h.BothEyes >= 0 -> gaze h.BothEyes
@@ -616,10 +819,21 @@ module Animator =
 
             if rig.Bindings.Gaze = GazeMode.Expression && not vmdDrivesBones then
                 let gaze = state.Gaze * awake
-                morph e.LookLeft (-gaze.X)
-                morph e.LookRight gaze.X
-                morph e.LookUp gaze.Y
-                morph e.LookDown (-gaze.Y)
+                let x = mapped ranges.HorizontalOuter (gaze.X * 0.1f) gaze.X
+
+                let y =
+                    mapped
+                        (if gaze.Y > 0.f then
+                             ranges.VerticalUp
+                         else
+                             ranges.VerticalDown)
+                        (gaze.Y * 0.09f)
+                        gaze.Y
+
+                morph e.LookLeft (-x)
+                morph e.LookRight x
+                morph e.LookUp y
+                morph e.LookDown (-y)
 
             let wakeWarmth =
                 if state.Expression = Expression.Neutral then
@@ -688,6 +902,20 @@ module Animator =
                 morph e.MouthU (0.14f * envU)
                 morph e.MouthE (0.12f * envE)
 
+            if rig.Bindings.ExpressionRules.Length > 0 then
+                let look = applyExpressionRules ()
+
+                if look < 1.f && not vmdDrivesBones && rig.Bindings.Gaze = GazeMode.Bone then
+                    let damp i =
+                        if i >= 0 then
+                            rotations[i] <- Quaternion.Slerp(Quaternion.Identity, rotations[i], look)
+
+                    if h.BothEyes >= 0 then
+                        damp h.BothEyes
+                    else
+                        damp h.LeftEye
+                        damp h.RightEye
+
             expandGroupMorphs ()
 
             if hasBoneMorphs then
@@ -731,8 +959,8 @@ module Animator =
 
                 updateForwardKinematics ()
 
-            if needsPrimarySkin then
-                updateSkinMatrices ()
+            if constrained then
+                applyConstraints ()
 
             struct (locals, world, skin)
 
@@ -760,7 +988,9 @@ module Animator =
                 | _ -> ()
 
                 solver.Evaluate(state, evaluatePrimary)
+                result.HeadTransform <- solver.HeadTransform
                 result
             | _ ->
                 evaluatePrimary state |> ignore
+                result.HeadTransform <- palette.Evaluate(world, skin)
                 result

@@ -91,11 +91,20 @@ module Scene =
             let lows = Array.create chunks (Vector3(Single.PositiveInfinity))
             let highs = Array.create chunks (Vector3(Single.NegativeInfinity))
 
+            // Affine VRM palettes may be much larger than the skeleton. Their
+            // LBS evaluator is read-only. PMX needs a private SDEF cache per chunk.
+            let evaluator =
+                match model.BindLayout with
+                | BindLayout.TranslationOnly -> fun () -> Skinning.Evaluator(skin)
+                | BindLayout.Affine _ ->
+                    let shared = Skinning.Evaluator(skin)
+                    fun () -> shared
+
             Parallel.For(
                 0,
                 chunks,
                 fun c ->
-                    let chunkSkinning = Skinning.Evaluator(skin)
+                    let chunkSkinning = evaluator ()
                     let startIdx = c * chunkSize
                     let endIdx = min n (startIdx + chunkSize) - 1
                     let mutable lo = Vector3(Single.PositiveInfinity)

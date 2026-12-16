@@ -10,9 +10,11 @@ struct Material {
     pbr: vec4<f32>, finish: vec4<f32>, layers: vec4<f32>, paint: vec4<f32>,
     shade: vec4<f32>, band: vec4<f32>, sss: vec4<f32>, sheenTint: vec4<f32>,
     morphMul: vec4<f32>, morphAdd: vec4<f32>,
-    policy: vec4<f32>, // alpha policy, cutoff, authored shading, matcap factor
+    policy: vec4<f32>, // alpha policy, cutoff, authored shading, reserved
     mtoon: vec4<f32>,  // shift, toony, outline mode, width
-    shadeColor: vec4<f32>, // linear shadow multiplier, mixed outline
+    shadeColor: vec4<f32>, // linear shadow multiplier, outline lighting mix
+    matcapColor: vec4<f32>,
+    uvTransform: vec4<f32>, // scale.xy, offset.zw
 }
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var filtering: sampler;
@@ -71,9 +73,13 @@ fn safe_unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return select(fallback, v * inverseSqrt(len2), len2 > 1e-12);
 }
 
+fn material_uv(uv: vec2<f32>) -> vec2<f32> {
+    return uv * material.uvTransform.xy + material.uvTransform.zw;
+}
+
 struct ShadowVertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex fn shadow_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> ShadowVertex {
-    return ShadowVertex(vec4(light_position(position), 1.0), uv);
+    return ShadowVertex(vec4(light_position(position), 1.0), material_uv(uv));
 }
 
 const INFERRED = 0.0;
@@ -84,6 +90,16 @@ const BLEND = 3.0;
 fn mtoon_lit(ndl: f32) -> f32 {
     let halfWidth = 1.0 - material.mtoon.y;
     return clamp((ndl + material.mtoon.x + halfWidth) / max(2.0 * halfWidth, 1e-4), 0.0, 1.0);
+}
+
+// MToon shares binding 4 with PMX's ramp. Shade maps are uploaded opaque.
+fn shade_sample(uv: vec2<f32>) -> vec3<f32> {
+    return textureSample(toonMap, filtering, uv).rgb;
+}
+
+fn mtoon_color(base: vec3<f32>, shade: vec3<f32>, lit: f32) -> vec3<f32> {
+    // The surface and outline both supply white when there is no shade map.
+    return mix(shade * material.shadeColor.rgb, base, lit);
 }
 
 fn effective_alpha(texAlpha: f32) -> f32 {
@@ -174,7 +190,7 @@ fn project(view: vec3<f32>) -> vec4<f32> {
 }
 
 @vertex fn scene_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) outline: vec4<f32>) -> Vertex {
-    return Vertex(project(view_position(position)), normal, uv, position.y, position, outline.w);
+    return Vertex(project(view_position(position)), normal, material_uv(uv), position.y, position, outline.w);
 }
 
 // PMX faces -Z. The CPU orthonormalizes the two animated axes, including head roll.
@@ -204,7 +220,7 @@ fn fringe_light(localLight: vec3<f32>) -> f32 {
     let shift = tangent * (maxShift * (1.0 - exp(-9.0 * len)) / max(len, 1e-5));
     let pullBack = min(max(0.0, local.z - 0.50) * 0.25, 0.035);
     let offset = axes * vec3(shift, -pullBack) * (radius * weight);
-    return ShadowVertex(project(view_position(position + offset)), uv);
+    return ShadowVertex(project(view_position(position + offset)), material_uv(uv));
 }
 
 @fragment fn fringe_shadow_fragment(v: ShadowVertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -231,7 +247,7 @@ fn fringe_light(localLight: vec3<f32>) -> f32 {
 ) -> OutlineVertex {
     let view = view_position(position);
     let rawEdge = material.surface.z * clamp(outline.w, 0.0, 4.0);
-    if rawEdge == 0.0 || material.mtoon.z == 1.0 { return OutlineVertex(project(view), uv, 0.0, 0.0); }
+    if rawEdge == 0.0 || material.mtoon.z == 1.0 { return OutlineVertex(project(view), material_uv(uv), 0.0, 0.0); }
 
     let on = safe_unit(outline.xyz, safe_unit(normal, vec3(0.0, 0.0, -1.0)));
     if material.mtoon.z >= 2.0 {
@@ -239,12 +255,12 @@ fn fringe_light(localLight: vec3<f32>) -> f32 {
         let ndl = dot(on, normalize(frame.key.xyz));
         let direction = camera_rotation(on);
         if material.mtoon.z == 2.0 {
-            return OutlineVertex(project(view + direction * width), uv, width, ndl);
+            return OutlineVertex(project(view + direction * width), material_uv(uv), width, ndl);
         }
         let clip = project(view);
         let offset = direction.xy / max(length(direction.xy), 1e-4)
             * (2.0 * width * frame.viewport.y * clip.w) / frame.viewport.xy;
-        return OutlineVertex(vec4(clip.xy + offset, clip.zw), uv, width, ndl);
+        return OutlineVertex(vec4(clip.xy + offset, clip.zw), material_uv(uv), width, ndl);
     }
     let nx = frame.camera.x * on.x + frame.camera.y * on.z;
     let nz = -frame.camera.y * on.x + frame.camera.x * on.z;
@@ -270,7 +286,7 @@ fn fringe_light(localLight: vec3<f32>) -> f32 {
     let pushOffset = bias * min(safeDepth / projY, frame.projection.w * 0.35);
     let pushed = project(vec3(view.xy * (1.0 + pushOffset / safeDepth), view.z + pushOffset));
     let offset = dir2 * pxWidth * (2.0 / frame.viewport.xy) * pushed.w;
-    return OutlineVertex(vec4(pushed.xy + offset, pushed.zw), uv, rawEdge, 0.0);
+    return OutlineVertex(vec4(pushed.xy + offset, pushed.zw), material_uv(uv), rawEdge, 0.0);
 }
 
 fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -280,6 +296,8 @@ fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
 @fragment fn outline_fragment(v: OutlineVertex) -> @location(0) vec4<f32> {
     let texel = textureSample(albedo, filtering, v.uv);
     let alpha = effective_alpha(texel.a);
+    var shade = vec3(1.0);
+    if material.policy.z != 0.0 && material.maps.z != 0.0 { shade = shade_sample(v.uv); }
     let edgeAlpha = clamp(material.surface.w, 0.0, 1.0);
     if v.edge <= 0.0 || edgeAlpha <= 0.001 { discard; }
     if material.policy.x >= BLEND {
@@ -289,8 +307,7 @@ fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
     let unpremul = clamp(texel.rgb / max(texel.a, 0.00001) * material.morphMul.rgb + material.morphAdd.rgb, vec3(0.0), vec3(1.5));
     let surfBase = mix(unpremul, decode_srgb(material.paint.rgb), material.paint.w) * material.diffuse.rgb;
     if material.mtoon.z >= 2.0 {
-        let response = mix(material.shadeColor.rgb, vec3(1.0), mtoon_lit(v.ndl));
-        let mixed = surfBase * (response * frame.key.w + vec3(frame.environment.x));
+        let mixed = mtoon_color(surfBase, shade, mtoon_lit(v.ndl)) * frame.key.w + surfBase * frame.environment.x;
         let ink = material.edge.yzw * mix(vec3(1.0), mixed, material.shadeColor.w);
         let opacity = edgeAlpha * select(1.0, alpha, material.policy.x >= BLEND);
         return vec4(ink * opacity, opacity);
@@ -540,9 +557,6 @@ fn studio_surface(
     let hasSdf = (u32(material.ambient.w) & 2u) != 0u;
     if material.policy.z != 0.0 {
         terminatorLit = mtoon_lit(shapeNdl);
-        shadowTint = material.shadeColor.rgb;
-        diffuseResponse = mix(shadowTint, vec3(1.0), terminatorLit);
-        toonOwned = true;
     } else if hasSdf {
         let horizontal = (light * head_axes()).xz;
         let cosFront = horizontal.y / max(length(horizontal), 1e-5);
@@ -647,7 +661,8 @@ fn studio_surface(
 
     // Ramp-owned diffuse falls to its shadow tint inside cast shadows instead of to black.
     let castResponse = select(diffuseResponse * effectiveVis, mix(min(shadowTint, diffuseResponse), diffuseResponse, effectiveVis), toonOwned);
-    let directDiffuse = diffuse * castResponse * frame.key.w + subsurfaceGlow * mix(0.35, 1.0, effectiveVis) + eyeBonus;
+    let directBase = select(diffuse * castResponse, mtoon_color(diffuse, toonShadow, terminatorLit * effectiveVis), material.policy.z != 0.0);
+    let directDiffuse = directBase * frame.key.w + subsurfaceGlow * mix(0.35, 1.0, effectiveVis) + eyeBonus;
     let hairHalo = kajiya_hair_specular(b, n, view, light, base, uv, du) * frame.key.w * effectiveVis;
 
     var sheenTerm = vec3(0.0);
@@ -798,7 +813,9 @@ fn sample_fragment_inputs(v: Vertex, front: bool) -> SampledInputs {
     // MMD Toon lookup: v = 0.5 - 0.5 * N.L; the bottom row is the authored shadow color.
     var toonSample = vec3(1.0);
     var toonShadow = vec3(1.0);
-    if material.maps.z != 0.0 {
+    if material.policy.z != 0.0 && material.maps.z != 0.0 {
+        toonShadow = shade_sample(sampleUv);
+    } else if material.maps.z != 0.0 {
         toonSample = textureSampleLevel(toonMap, filtering, vec2(0.5, clamp(0.5 - 0.5 * ndl, 0.0, 1.0)), 0.0).rgb;
         toonShadow = textureSampleLevel(toonMap, filtering, vec2(0.5, 1.0), 0.0).rgb;
     }
@@ -827,9 +844,9 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
             let sphStrength = select(0.72, 0.18, s.evalRole == 1u || s.evalRole == 2u);
             studioBase *= mix(vec3(1.0), s.sphereSample, sphStrength);
         } else {
-            rgb += s.sphereSample * material.policy.w;
+            rgb += s.sphereSample * material.matcapColor.rgb;
             let spaScale = select(1.0, 0.22, s.evalRole == 1u || s.evalRole == 2u);
-            sphereAdd = s.sphereSample * select(spaScale, material.policy.w, material.policy.z != 0.0);
+            sphereAdd = s.sphereSample * select(vec3(spaScale), material.matcapColor.rgb, material.policy.z != 0.0);
         }
     }
     if material.maps.z != 0.0 {
@@ -847,8 +864,8 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
     let visible = visibility(v.world, s.geomNormal, s.d);
     // Studio blends against the same shaded MToon color as the unprofiled path.
     if material.policy.z != 0.0 {
-        let response = mix(material.shadeColor.rgb, vec3(1.0), mtoon_lit(s.ndl) * visible);
-        rgb = studioBase * response * frame.key.w + diffuse_fill(studioBase, s.normal) + sphereAdd;
+        let direct = mtoon_color(studioBase, s.toonShadow, mtoon_lit(s.ndl) * visible);
+        rgb = direct * frame.key.w + diffuse_fill(studioBase, s.normal) + sphereAdd;
     }
     if material.finish.z != 0.0 {
         // Reuse fwidth(uv.x) from the uniform derivative stage, before alpha discard.

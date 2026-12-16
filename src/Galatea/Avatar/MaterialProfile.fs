@@ -273,7 +273,7 @@ module MaterialProfile =
             let mutable accW = 0.f
 
             for s = 0 to v.Bones.Length - 1 do
-                let b = v.Bones[s]
+                let b = BindLayout.node model.BindLayout v.Bones[s]
 
                 if b >= 0 && b < boneCount && isRigidAccessoryBone[b] then
                     accW <- accW + v.Weights[s]
@@ -930,7 +930,7 @@ module MaterialProfile =
 
         for v in model.Vertices do
             for bSlot in 0 .. v.Bones.Length - 1 do
-                let b = v.Bones[bSlot]
+                let b = BindLayout.node model.BindLayout v.Bones[bSlot]
 
                 if b >= 0 && b < boneCount && isEyeBone[b] && v.Weights[bSlot] >= 0.20f then
                     eyeFrontZ <- min eyeFrontZ v.Position.Z
@@ -1081,7 +1081,7 @@ module MaterialProfile =
                                 faceMorphHits <- faceMorphHits + 1
 
                             for bSlot in 0 .. v.Bones.Length - 1 do
-                                let b = v.Bones[bSlot]
+                                let b = BindLayout.node model.BindLayout v.Bones[bSlot]
                                 let w = v.Weights[bSlot]
 
                                 if b >= 0 && b < boneCount && w > 0.f then
@@ -1420,7 +1420,7 @@ module MaterialProfile =
 
             lighting, [| 0.32f; 0.14f; 0.35f; 0.f |], [||]
 
-    let tryLoad model materialProfile =
+    let private tryLoadRest (model: Model) materialProfile =
         let landmarks = model.Portrait
 
         result {
@@ -1447,6 +1447,15 @@ module MaterialProfile =
                     UploadIndices = upload
                 }
         }
+
+    let internal loadRest model materialProfile =
+        tryLoadRest model materialProfile
+        |> Result.defaultWith (invalidArg "materialProfile")
+
+    let tryLoad (model: Model) materialProfile =
+        let palette = BindLayout.restPalette model.BindLayout
+        let vertices = Skinning.restVertices palette model.Vertices
+        tryLoadRest { model with Vertices = vertices } materialProfile
 
     let load model materialProfile =
         tryLoad model materialProfile

@@ -493,9 +493,19 @@ module SecondaryMotion =
             Length: float32
         }
 
+    let private validLimit limit =
+        let angle a = a >= 0.f && a <= MathF.PI
+        let unitRotation (q: Quaternion) = abs (q.LengthSquared() - 1.f) < 1e-4f
+
+        match limit with
+        | SpringLimit.Free -> true
+        | SpringLimit.Cone(a, q)
+        | SpringLimit.Hinge(a, q) -> angle a && unitRotation q
+        | SpringLimit.Spherical(p, y, q) -> angle p && y >= 0.f && y <= MathF.PI / 2.f && unitRotation q
+
     // Validate independently of the animator's parent-first traversal. A caller can
     // also construct a Vrm source directly, so the solver uses this same planner.
-    let private tryPlanVerlet (bones: Bone array) (rig: SpringRig) =
+    let private tryPlanVerlet layout (bones: Bone array) (rig: SpringRig) =
         result {
             let validNode node = node >= 0 && node < bones.Length
 
@@ -528,7 +538,8 @@ module SecondaryMotion =
                              && nonnegative joint.Stiffness
                              && ProfileJson.between 0.f 1.f joint.DragForce
                              && bounded joint.GravityPower
-                             && boundedVector joint.GravityDir)
+                             && boundedVector joint.GravityDir
+                             && validLimit joint.Limit)
                             "Invalid VRM spring joint."
 
                 for j in 0 .. joints.Length - 2 do
@@ -549,7 +560,12 @@ module SecondaryMotion =
                             ValueSome
                                 {
                                     Joint = joint
-                                    Axis = delta / length
+                                    Axis =
+                                        match layout with
+                                        | BindLayout.TranslationOnly -> delta / length
+                                        | BindLayout.Affine bind ->
+                                            Vector3.TransformNormal(delta, bind.InverseRestWorld[node])
+                                            |> Vector3.Normalize
                                     Length = length
                                 }
 
@@ -569,7 +585,7 @@ module SecondaryMotion =
         let rig = model.Rig.Springs
 
         if rig.Chains.Length > 0 || rig.ColliderGroups.Length > 0 then
-            tryPlanVerlet model.Bones rig |> Result.map (fun _ -> Vrm rig)
+            tryPlanVerlet model.BindLayout model.Bones rig |> Result.map (fun _ -> Vrm rig)
         else
             tryFromPmx model |> Result.map Acceleration
 
@@ -903,13 +919,7 @@ module SecondaryMotion =
 
             root + limited * length
 
-        let apply
-            (localTransforms: Matrix4x4 array)
-            (primaryWorld: Matrix4x4 array)
-            (skin: Matrix4x4 array)
-            initialize
-            simulate
-            =
+        let apply (localTransforms: Matrix4x4 array) (primaryWorld: Matrix4x4 array) initialize simulate =
             for i = 0 to capCount - 1 do
                 let c = profile.Colliders[i]
                 let a = Vector3.Transform(c.Start, primaryWorld[c.Bone])
@@ -998,8 +1008,6 @@ module SecondaryMotion =
 
                     world[bone] <- poseSpring posed root rest point
 
-                skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
-
             // Horizontal skirt/cloth cross-joints (横ジョイント): couple sibling pleat tips with PBD distance bounds.
             if crossPairs.Length > 0 then
                 if initialize then
@@ -1042,7 +1050,7 @@ module SecondaryMotion =
 
                                 world[bone] <- poseSpring posed root rest point
 
-                            skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
+            world
 
         apply
 
@@ -1122,9 +1130,9 @@ module SecondaryMotion =
 
             i)
 
-    let private planVerlet (bones: Bone array) (rig: SpringRig) (order: int array) =
+    let private planVerlet layout (bones: Bone array) (rig: SpringRig) (order: int array) =
         let segments, owner, groups =
-            tryPlanVerlet bones rig |> Result.defaultWith (invalidArg "motion")
+            tryPlanVerlet layout bones rig |> Result.defaultWith (invalidArg "motion")
 
         let hierarchyDeps = Array.init rig.Chains.Length (fun _ -> SortedSet<int>())
         let colliderDeps = Array.init rig.Chains.Length (fun _ -> SortedSet<int>())
@@ -1162,6 +1170,50 @@ module SecondaryMotion =
 
         segments, chainOrder hierarchyDeps colliderDeps |> Array.map (fun i -> plans[i])
 
+    // Limit space has +Y along the unbent segment. Remove inherited scale
+    // from the other two axes before measuring angles.
+    let private limitFrame (segment: Segment) (posed: Matrix4x4) (axis: Vector3) =
+        match segment.Joint.Limit with
+        | SpringLimit.Free -> Matrix4x4.Identity
+        | SpringLimit.Cone(_, q)
+        | SpringLimit.Hinge(_, q)
+        | SpringLimit.Spherical(_, _, q) ->
+            let align =
+                if segment.Axis.Y < -0.9999f then
+                    Quaternion(1.f, 0.f, 0.f, 0.f)
+                else
+                    rotation Vector3.UnitY segment.Axis
+
+            let right = Vector3.TransformNormal(Vector3.Transform(Vector3.UnitX, align), posed)
+            let z = Vector3.Normalize(Vector3.Cross(right, axis))
+            let x = Vector3.Cross(axis, z)
+
+            Matrix4x4.CreateFromQuaternion(q)
+            * Matrix4x4(x.X, x.Y, x.Z, 0.f, axis.X, axis.Y, axis.Z, 0.f, z.X, z.Y, z.Z, 0.f, 0.f, 0.f, 0.f, 1.f)
+
+    let private constrainLimit limit frame (v: Vector3) =
+        let d = Vector3.TransformNormal(v, Matrix4x4.Transpose frame)
+        let pitch = if d.Y < 0.f && d.Z = 0.f then -MathF.PI else atan2 d.Z d.Y
+
+        let spherical p y =
+            Vector3(sin y, cos y * cos p, cos y * sin p)
+
+        let limited =
+            match limit with
+            | SpringLimit.Free -> d
+            | SpringLimit.Cone(angle, _) ->
+                if d.Y >= cos angle then
+                    d
+                else
+                    let tangent = direction (-Vector3.UnitZ) (Vector3(d.X, 0.f, d.Z))
+                    Vector3.UnitY * cos angle + tangent * sin angle
+            | SpringLimit.Hinge(angle, _) -> spherical (Math.Clamp(pitch, -angle, angle)) 0.f
+            | SpringLimit.Spherical(p, y, _) ->
+                let yaw = asin (Math.Clamp(d.X, -1.f, 1.f))
+                spherical (Math.Clamp(pitch, -p, p)) (Math.Clamp(yaw, -y, y))
+
+        Vector3.TransformNormal(limited, frame)
+
     let private collide
         (world: Matrix4x4 array)
         (groups: SpringCollider array array)
@@ -1170,8 +1222,19 @@ module SecondaryMotion =
         (axis: Vector3)
         (candidate: Vector3)
         =
+        let frame = limitFrame segment world[segment.Joint.Node] axis
+
         let project point =
-            head + direction axis (point - head) * segment.Length
+            let unit = direction axis (point - head)
+
+            let constrained =
+                match segment.Joint.Limit with
+                | SpringLimit.Free -> unit
+                | SpringLimit.Cone _
+                | SpringLimit.Hinge _
+                | SpringLimit.Spherical _ -> constrainLimit segment.Joint.Limit frame unit
+
+            head + constrained * segment.Length
 
         let mutable point = project candidate
         let mutable hit = groups.Length > 0
@@ -1208,20 +1271,15 @@ module SecondaryMotion =
 
         point
 
-    let private verlet (bones: Bone array) rig order (dt: float32) =
-        let segments, chains = planVerlet bones rig order
+    let private verlet layout (bones: Bone array) rig order (dt: float32) =
+        let segments, chains = planVerlet layout bones rig order
         let tips = Array.zeroCreate<Vector3> bones.Length
         let previous = Array.zeroCreate<Vector3> bones.Length
         let world = Array.zeroCreate<Matrix4x4> bones.Length
 
-        let apply
-            (locals: Matrix4x4 array)
-            (primaryWorld: Matrix4x4 array)
-            (skin: Matrix4x4 array)
-            initialize
-            simulate
-            =
+        let apply (locals: Matrix4x4 array) (primaryWorld: Matrix4x4 array) initialize simulate =
             // Animator has already run parent-first FK for this exact fixed step.
+            // Each chain owns its passive descendants and visits them parent-first.
             Array.Copy(primaryWorld, world, world.Length)
 
             for chain in chains do
@@ -1237,7 +1295,13 @@ module SecondaryMotion =
                 | None -> ()
 
                 for node in chain.Nodes do
-                    let posed = poseBone locals[node] world bones[node].Parent
+                    let local =
+                        match layout with
+                        | BindLayout.Affine bind when segments[node].IsSome -> bind.RestLocal[node]
+                        | BindLayout.Affine _
+                        | BindLayout.TranslationOnly -> locals[node]
+
+                    let posed = poseBone local world bones[node].Parent
                     world[node] <- posed
 
                     match segments[node] with
@@ -1274,16 +1338,12 @@ module SecondaryMotion =
                         if not initialize then
                             world[node] <- poseSpring posed head rest point
 
-            for node in order do
-                if segments[node].IsNone then
-                    world[node] <- poseBone locals[node] world bones[node].Parent
-
-                skin[node] <- Matrix4x4.CreateTranslation(-bones[node].Position) * world[node]
+            world
 
         apply
 
     /// One animator owns the solver. Time is in seconds; all lengths use model units.
-    type Solver internal (rig: RuntimeRig, source: Source, order: int array) =
+    type Solver internal (rig: RuntimeRig, source: Source, order: int array, palette: Skinning.Palette) =
         let step, apply =
             match source with
             | Acceleration profile ->
@@ -1291,14 +1351,18 @@ module SecondaryMotion =
                 step, acceleration rig.Bones rig.Height rig.RigidBodies rig.Joints profile order step
             | Vrm springs ->
                 let step = 1. / 60.
-                step, verlet rig.Bones springs order (float32 step)
+                step, verlet rig.BindLayout rig.Bones springs order (float32 step)
 
+        let mutable headTransform = Matrix4x4.Identity
         let maxSteps = int (0.25 / step)
         let mutable tick: float option = None
         let mutable lastTime = 0.
 
-        new(model: Model, source: Source, order: int array) = Solver(RuntimeRig.ofModel model, source, order)
+        new(model: Model, source: Source, order: int array) =
+            let rig = RuntimeRig.ofModel model
+            Solver(rig, source, order, Skinning.Palette rig)
 
+        member internal _.HeadTransform = headTransform
         member _.HasSprings = source.HasSprings
         member _.Reset() = tick <- None
 
@@ -1311,9 +1375,13 @@ module SecondaryMotion =
             if not source.HasSprings then
                 primary state |> ignore
             else
+                let mutable finalWorld = Array.empty
+                let mutable output = Array.empty
+
                 let runStep s init sim =
                     let struct (locals, baseWorld, skin) = primary s
-                    apply locals baseWorld skin init sim
+                    finalWorld <- apply locals baseWorld init sim
+                    output <- skin
 
                 match tick with
                 | None ->
@@ -1335,4 +1403,5 @@ module SecondaryMotion =
                     if count = 0 || abs (state.Time - nextTick) > 1e-7 then
                         runStep state false false
 
+                headTransform <- palette.Evaluate(finalWorld, output)
                 lastTime <- state.Time

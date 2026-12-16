@@ -23,13 +23,7 @@ module Camera =
         match model.Portrait with
         | Some rig -> model.Bones[rig.Head].Position
         | None ->
-            let mutable low = Vector3(Single.PositiveInfinity)
-            let mutable high = Vector3(Single.NegativeInfinity)
-
-            for vertex in model.Vertices do
-                low <- Vector3.Min(low, vertex.Position)
-                high <- Vector3.Max(high, vertex.Position)
-
+            let struct (low, high) = BindLayout.restBounds model.BindLayout model.Vertices
             let center = (low + high) * 0.5f
             Vector3(center.X, low.Y + (high.Y - low.Y) * 0.885f, center.Z)
 

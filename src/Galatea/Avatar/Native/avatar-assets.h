@@ -16,7 +16,7 @@ typedef struct Renderer Renderer;
 extern "C" {
 #endif
 /* The entry point version covers assets, visual options and frame submission. */
-Renderer *avatar_gpu_create_from_assets_v4(const AvatarAsset *assets, int asset_count,
+Renderer *avatar_gpu_create_from_assets_v5(const AvatarAsset *assets, int asset_count,
     int textures, int materials, const char *selection, char *error, int capacity);
 #ifdef __cplusplus
 }

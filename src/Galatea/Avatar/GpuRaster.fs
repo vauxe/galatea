@@ -139,12 +139,24 @@ module GpuRaster =
             ShadeColor: Vector3
             ShadeShift: float32
             ShadeToony: float32
-            MatcapFactor: float32
+            MatcapFactor: Vector3
             AuthoredShading: int
             AuthoredCompositing: int
             OutlineMode: int
             OutlineWidth: float32
-            OutlineMixed: int
+            OutlineLightingMix: float32
+        }
+
+    [<Struct; StructLayout(LayoutKind.Sequential); NoComparison>]
+    type internal MaterialFactors =
+        {
+            mutable Mul: Vector4
+            mutable Add: Vector4
+            mutable Color: Vector4
+            mutable Shade: Vector4
+            mutable Outline: Vector4
+            mutable Matcap: Vector4
+            mutable UvTransform: Vector4
         }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
@@ -178,7 +190,7 @@ module GpuRaster =
         let Library = "galatea-avatar-gpu"
 
         [<DllImport(Library)>]
-        extern nativeint avatar_gpu_create_from_assets_v4(
+        extern nativeint avatar_gpu_create_from_assets_v5(
             [<In>] AvatarAsset[] assets,
             int assetCount,
             int textures,
@@ -239,7 +251,7 @@ module GpuRaster =
         extern int avatar_gpu_post(Handle renderer, float32[] settings)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_material_morph(Handle renderer, int index, float32[] factors)
+        extern int avatar_gpu_material_morph(Handle renderer, int index, MaterialFactors& factors)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_roughness(Handle renderer, int index, int width, int height, byte[] values)
@@ -308,7 +320,7 @@ module GpuRaster =
         [<DllImport(Library)>]
         extern void avatar_gpu_cancel_cells(Handle renderer)
 
-    let internal nativeEntryPoint = nameof Native.avatar_gpu_create_from_assets_v4
+    let internal nativeEntryPoint = nameof Native.avatar_gpu_create_from_assets_v5
 
     /// Graphics pixels cover each cell at its reported pixel size, scaled down uniformly to fit
     /// 8,388,608 pixels and 8192 pixels per side.
@@ -369,7 +381,7 @@ module GpuRaster =
 
             let pointer =
                 try
-                    Native.avatar_gpu_create_from_assets_v4 (
+                    Native.avatar_gpu_create_from_assets_v5 (
                         table,
                         table.Length,
                         textureCount,
@@ -429,12 +441,12 @@ module GpuRaster =
                 invalidOp "The GPU renderer must be used and disposed on its creating thread."
 
         let modelHeight = model.Height
-        let boneCount = model.Bones.Length
+        let paletteCount = BindLayout.count model.Bones.Length model.BindLayout
         let morphCount = model.Morphs.Length
 
         let poseData =
-            let data = Array.zeroCreate<float32>(4 + boneCount * 20 + morphCount)
-            data[0] <- float32 boneCount
+            let data = Array.zeroCreate<float32>(4 + paletteCount * 20 + morphCount)
+            data[0] <- float32 paletteCount
             data
 
         let sdefBones =
@@ -453,21 +465,43 @@ module GpuRaster =
 
         let materialMorphs = model.Morphs |> Array.map Morph.materials
 
+        let materialRules =
+            model.Rig.ExpressionRules
+            |> Array.filter (fun r -> r.MaterialColorBinds.Length > 0 || r.TextureTransformBinds.Length > 0)
+
         let hasMaterialMorphs =
-            materialMorphs |> Array.exists (fun offsets -> offsets.Length > 0)
+            materialRules.Length > 0 || Array.exists (Array.isEmpty >> not) materialMorphs
 
-        let baseAlpha = model.Materials |> Array.map (fun material -> material.Diffuse.W)
+        let baseFactors =
+            model.Materials
+            |> Array.map (fun m ->
+                let shade, matcap, uv =
+                    match m.Surface with
+                    | MaterialSurface.AuthoredMToon t -> t.ShadeColor, t.MatcapFactor, t.UvTransform
+                    | MaterialSurface.PmxInferred -> Vector3.One, Vector3.One, MToon.identityUv
 
-        let materialFactors =
-            baseAlpha
-            |> Array.map (fun alpha -> [| 1.f; 1.f; 1.f; alpha; 0.f; 0.f; 0.f; 0.f |])
+                let d = m.Diffuse
 
-        let morphDiffMulA = Array.create baseAlpha.Length 1.f
-        let morphDiffAddA = Array.zeroCreate<float32> baseAlpha.Length
-        let morphTexMulA = Array.create baseAlpha.Length 1.f
-        let morphTexAddA = Array.zeroCreate<float32> baseAlpha.Length
+                {
+                    Mul = Vector4(Vector3.One, d.W)
+                    Add = Vector4.Zero
+                    Color = Vector4(MToon.linear d.X, MToon.linear d.Y, MToon.linear d.Z, d.W)
+                    Shade = Vector4(shade, 0.f)
+                    Outline = m.EdgeColor
+                    Matcap = Vector4(matcap, 0.f)
+                    UvTransform = uv
+                })
 
-        let mutable materialMorphDirty = false
+        let materialFactors = Array.copy baseFactors
+        let morphDiffMulA = Array.create baseFactors.Length 1.f
+        let morphDiffAddA = Array.zeroCreate<float32> baseFactors.Length
+        let morphTexMulA = Array.create baseFactors.Length 1.f
+        let morphTexAddA = Array.zeroCreate<float32> baseFactors.Length
+
+        // The native descriptor starts with identity UVs, even on a static material.
+        let mutable materialMorphDirty =
+            materialRules.Length > 0
+            || Array.exists (fun f -> f.UvTransform <> MToon.identityUv) baseFactors
 
         let headBone, face, headLandmark, headRadiusBase =
             match model.Portrait with
@@ -497,7 +531,12 @@ module GpuRaster =
                     Materials = materials
                 }
 
-            let profile = MaterialProfile.load model materialProfile
+            let palette = BindLayout.restPalette model.BindLayout
+            let posed = Skinning.restVertices palette model.Vertices
+
+            let profile =
+                MaterialProfile.loadRest { model with Vertices = posed } materialProfile
+
             let handle = create model.Textures.Length model.Materials.Length (defaultArg gpu "")
             let check result = check handle result
 
@@ -592,18 +631,19 @@ module GpuRaster =
                             ShadeColor = value _.ShadeColor Vector3.One
                             ShadeShift = value _.ShadeShift 0.f
                             ShadeToony = value _.ShadeToony 0.f
-                            MatcapFactor = value _.MatcapFactor 1.f
+                            MatcapFactor = value _.MatcapFactor Vector3.One
                             AuthoredShading = if authored.IsSome then 1 else 0
                             AuthoredCompositing = if value _.AuthoredCompositing false then 1 else 0
                             OutlineMode = outline
                             OutlineWidth = width
-                            OutlineMixed = if value _.OutlineMixed false then 1 else 0
+                            OutlineLightingMix = value _.OutlineLightingMixFactor 0.f
                             First = material.First
                             Count = material.Count
                             Texture = material.Texture
                             Sphere = material.SphereTexture
                             SphereMode = material.SphereMode
-                            ToonTexture = material.ToonTexture
+                            // Binding 4 is a UV shade map for MToon and a lighting ramp for PMX.
+                            ToonTexture = value _.ShadeTexture material.ToonTexture
                             Profiled = if settings.IsSome then 1 else 0
                             Diffuse = c
                             Specular = specular
@@ -657,6 +697,9 @@ module GpuRaster =
                         let struct (vertex, _) = (Morph.vertices morph)[k]
                         morphCounts[vertex] <- morphCounts[vertex] + 1
 
+                    for struct (vertex, _) in Morph.normals morph do
+                        morphCounts[vertex] <- morphCounts[vertex] + 1
+
                     for k = 0 to (Morph.uvs morph).Length - 1 do
                         let struct (vertex, _) = (Morph.uvs morph)[k]
                         morphCounts[vertex] <- morphCounts[vertex] + 1
@@ -678,17 +721,18 @@ module GpuRaster =
 
                 let bits = BitConverter.SingleToUInt32Bits
 
-                for m = 0 to model.Morphs.Length - 1 do
-                    let offsets = (Morph.vertices model.Morphs[m])
-
-                    for k = 0 to offsets.Length - 1 do
-                        let struct (vertex, delta) = offsets[k]
+                let writeDeltas tag (offsets: struct (int * Vector3) array) =
+                    for struct (vertex, delta) in offsets do
                         let dst = morphCursors[vertex] * 4
                         morphCursors[vertex] <- morphCursors[vertex] + 1
                         morphs[dst] <- bits delta.X
                         morphs[dst + 1] <- bits delta.Y
                         morphs[dst + 2] <- bits delta.Z
-                        morphs[dst + 3] <- uint32 m
+                        morphs[dst + 3] <- tag
+
+                for m = 0 to model.Morphs.Length - 1 do
+                    writeDeltas (uint32 m) (Morph.vertices model.Morphs[m])
+                    writeDeltas (uint32 m ||| 0x40000000u) (Morph.normals model.Morphs[m])
 
                 for m = 0 to model.Morphs.Length - 1 do
                     let uvOffsets = (Morph.uvs model.Morphs[m])
@@ -720,7 +764,7 @@ module GpuRaster =
                     ((kx * 73856093) ^^^ (ky * 19349663) ^^^ (kz * 83492791)) &&& bucketMask
 
                 for i = vCount - 1 downto 0 do
-                    let p = model.Vertices[i].Position
+                    let p = posed[i].Position
                     let kx = int (MathF.Round(p.X * weldScale))
                     let ky = int (MathF.Round(p.Y * weldScale))
                     let kz = int (MathF.Round(p.Z * weldScale))
@@ -762,7 +806,7 @@ module GpuRaster =
                         let v = model.Vertices[i]
                         let offset = i * 32
                         let kx, ky, kz = keyX[i], keyY[i], keyZ[i]
-                        let mutable smoothSum = v.Normal
+                        let mutable smoothSum = posed[i].Normal
                         let mutable j = bucketHead[weldHash kx ky kz]
                         let mutable matched = 0
 
@@ -771,9 +815,9 @@ module GpuRaster =
                                 matched <- matched + 1
 
                                 if j <> i then
-                                    let nj = model.Vertices[j].Normal
+                                    let nj = posed[j].Normal
 
-                                    if Vector3.Dot(v.Normal, nj) > -0.15f then
+                                    if Vector3.Dot(posed[i].Normal, nj) > -0.15f then
                                         smoothSum <- smoothSum + nj
 
                             j <- nextInBucket[j]
@@ -785,6 +829,14 @@ module GpuRaster =
                         rest[offset + 4] <- bits v.Normal.X
                         rest[offset + 5] <- bits v.Normal.Y
                         rest[offset + 6] <- bits v.Normal.Z
+                        // Undo the rest normal transform before the compute pass applies the full palette.
+                        if palette.Length > 0 then
+                            let m = BindLayout.blend palette v
+
+                            smoothSum <-
+                                Vector3.TransformNormal(smoothSum, Matrix4x4.Transpose m)
+                                |> SpringMath.direction v.Normal
+
                         rest[offset + 7] <- packOctNormal smoothSum
 
                         for bSlot = 0 to v.Bones.Length - 1 do
@@ -826,7 +878,15 @@ module GpuRaster =
                     )
                     |> ignore
 
-                Native.avatar_gpu_skinning (handle, rest, model.Vertices.Length, morphs, count, boneCount, morphCount)
+                Native.avatar_gpu_skinning (
+                    handle,
+                    rest,
+                    model.Vertices.Length,
+                    morphs,
+                    count,
+                    paletteCount,
+                    morphCount
+                )
                 |> check
 
                 Native.avatar_gpu_lighting (handle, profile.Lighting) |> check
@@ -863,25 +923,41 @@ module GpuRaster =
         let check result = check handle result
         let mutable disposed = false
 
+        let applyMaterialRule (rule: ExpressionRule) (w: float32) =
+            // Accumulate differences from the authored linear colors, independent
+            // of expression order. Only diffuse has an alpha channel in VRM.
+            for bind in rule.MaterialColorBinds do
+                let start = baseFactors[bind.Material]
+                let f = &materialFactors[bind.Material]
+                let t = bind.TargetValue
+
+                match bind.BindType with
+                | MaterialColorType.Color -> f.Color <- f.Color + (t - start.Color) * w
+                | MaterialColorType.ShadeColor -> f.Shade <- f.Shade + (t - start.Shade) * w
+                | MaterialColorType.OutlineColor -> f.Outline <- f.Outline + (t - start.Outline) * w
+                | MaterialColorType.MatcapColor -> f.Matcap <- f.Matcap + (t - start.Matcap) * w
+
+            for bind in rule.TextureTransformBinds do
+                let f = &materialFactors[bind.Material]
+                let target = Vector4(bind.Scale, bind.Offset.X, bind.Offset.Y)
+                f.UvTransform <- f.UvTransform + (target - baseFactors[bind.Material].UvTransform) * w
+
         let updateMaterialMorphs (weights: float32 array) =
-            if hasMaterialMorphs then
+            if hasMaterialMorphs || materialMorphDirty then
                 let mutable anyActive = false
 
                 for m in 0 .. weights.Length - 1 do
                     if weights[m] > 0.f && materialMorphs[m].Length > 0 then
                         anyActive <- true
 
+                for rule in materialRules do
+                    if weights[rule.MorphIndex] > 0.f then
+                        anyActive <- true
+
                 if anyActive || materialMorphDirty then
+                    Array.Copy(baseFactors, materialFactors, baseFactors.Length)
+
                     for i in 0 .. materialFactors.Length - 1 do
-                        let f = materialFactors[i]
-                        f[0] <- 1.f
-                        f[1] <- 1.f
-                        f[2] <- 1.f
-                        f[3] <- baseAlpha[i]
-                        f[4] <- 0.f
-                        f[5] <- 0.f
-                        f[6] <- 0.f
-                        f[7] <- 0.f
                         morphDiffMulA[i] <- 1.f
                         morphDiffAddA[i] <- 0.f
                         morphTexMulA[i] <- 1.f
@@ -902,34 +978,42 @@ module GpuRaster =
                                             mo.Material
 
                                     for idx in lo..hi do
-                                        let f = materialFactors[idx]
+                                        let f = &materialFactors[idx]
 
                                         if mo.IsAdditive then
-                                            f[4] <- f[4] + (mo.Diffuse.X + mo.TextureTint.X) * w
-                                            f[5] <- f[5] + (mo.Diffuse.Y + mo.TextureTint.Y) * w
-                                            f[6] <- f[6] + (mo.Diffuse.Z + mo.TextureTint.Z) * w
+                                            f.Add <- f.Add + (mo.Diffuse + mo.TextureTint) * w
                                             morphDiffAddA[idx] <- morphDiffAddA[idx] + mo.Diffuse.W * w
                                             morphTexAddA[idx] <- morphTexAddA[idx] + mo.TextureTint.W * w
                                         else
                                             let rgb = multiplyMorphRgb w mo.Diffuse mo.TextureTint
-                                            f[0] <- f[0] * rgb.X
-                                            f[1] <- f[1] * rgb.Y
-                                            f[2] <- f[2] * rgb.Z
+                                            f.Mul <- f.Mul * Vector4(rgb, 1.f)
                                             morphDiffMulA[idx] <- morphDiffMulA[idx] * (1.f + (mo.Diffuse.W - 1.f) * w)
 
                                             morphTexMulA[idx] <-
                                                 morphTexMulA[idx] * (1.f + (mo.TextureTint.W - 1.f) * w)
 
-                        for i in 0 .. materialFactors.Length - 1 do
-                            let effDiffA =
-                                Math.Clamp(baseAlpha[i] * morphDiffMulA[i] + morphDiffAddA[i], 0.f, 1.f)
+                        for rule in materialRules do
+                            let w = weights[rule.MorphIndex]
 
-                            let f = materialFactors[i]
-                            f[3] <- effDiffA * morphTexMulA[i]
-                            f[7] <- effDiffA * morphTexAddA[i]
+                            if w > 0.f then
+                                applyMaterialRule rule w
+
+                        for i in 0 .. materialFactors.Length - 1 do
+                            let f = &materialFactors[i]
+
+                            if materialRules.Length > 0 then
+                                f.Color <- Vector4.Clamp(f.Color, Vector4.Zero, Vector4.One)
+                                f.Shade <- Vector4.Clamp(f.Shade, Vector4.Zero, Vector4.One)
+                                f.Outline <- Vector4.Clamp(f.Outline, Vector4.Zero, Vector4.One)
+                                f.Matcap <- Vector4.Max(f.Matcap, Vector4.Zero)
+
+                            let effDiffA = Math.Clamp(f.Color.W * morphDiffMulA[i] + morphDiffAddA[i], 0.f, 1.f)
+
+                            f.Mul.W <- effDiffA * morphTexMulA[i]
+                            f.Add.W <- effDiffA * morphTexAddA[i]
 
                     for i in 0 .. materialFactors.Length - 1 do
-                        Native.avatar_gpu_material_morph (handle, i, materialFactors[i]) |> check
+                        Native.avatar_gpu_material_morph (handle, i, &materialFactors[i]) |> check
 
                     materialMorphDirty <- anyActive
 
@@ -951,7 +1035,7 @@ module GpuRaster =
 
             let matrices, weights = pose.Matrices, pose.MorphWeights
 
-            if matrices.Length <> boneCount || weights.Length <> morphCount then
+            if matrices.Length <> paletteCount || weights.Length <> morphCount then
                 invalidArg "pose" "Pose dimensions do not match the uploaded model."
 
             MemoryMarshal.Cast<Matrix4x4, float32>(matrices.AsSpan()).CopyTo(poseData.AsSpan(4))
@@ -979,8 +1063,8 @@ module GpuRaster =
                 | Composition.Close -> Math.Clamp(0.36f / Math.Clamp(state.Zoom, 0.5f, 1.5f), 0.22f, 0.75f)
 
             let struct (headPos, headRadius, headFwd, headUp) =
-                if headBone >= 0 && headBone < matrices.Length then
-                    let m = matrices[headBone]
+                if headBone >= 0 then
+                    let m = pose.HeadTransform
                     let pos = Vector3.Transform(headLandmark, m)
                     let struct (forward, up) = headAxes m
                     struct (pos, headRadiusBase, forward, up)

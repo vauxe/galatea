@@ -142,9 +142,15 @@ module internal Glb =
                     let n = BinaryPrimitives.ReadSingleLittleEndian data
                     require (Single.IsFinite n) "Non-finite accessor value."
                     n
+                | 5120 when a.Normalized -> max -1.f (float32 (sbyte data[0]) / 127.f)
+                | 5122 when a.Normalized -> max -1.f (float32 (BinaryPrimitives.ReadInt16LittleEndian data) / 32767.f)
                 | 5121 when a.Normalized -> float32 data[0] / 255.f
                 | 5123 when a.Normalized -> float32 (BinaryPrimitives.ReadUInt16LittleEndian data) / 65535.f
-                | _ -> invalid "Expected FLOAT or normalized unsigned components."
+                | 5120 -> float32 (sbyte data[0])
+                | 5121 -> float32 data[0]
+                | 5122 -> float32 (BinaryPrimitives.ReadInt16LittleEndian data)
+                | 5123 -> float32 (BinaryPrimitives.ReadUInt16LittleEndian data)
+                | _ -> invalid "Expected FLOAT or byte/short components."
 
         member a.Vec3 i =
             Vector3(a.Float(i, 0), a.Float(i, 1), a.Float(i, 2))

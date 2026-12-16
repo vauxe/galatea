@@ -56,14 +56,25 @@ type MToon =
         AlphaPolicy: AlphaPolicy
         CullMode: CullMode
         RenderQueue: int
+        UvTransform: Vector4
+        ShadeTexture: int
         ShadeColor: Vector3
         ShadeShift: float32
         ShadeToony: float32
-        MatcapFactor: float32
+        MatcapFactor: Vector3
         AuthoredCompositing: bool
         Outline: OutlineMode
-        OutlineMixed: bool
+        OutlineLightingMixFactor: float32
     }
+
+module MToon =
+    let identityUv = Vector4(1.f, 1.f, 0.f, 0.f)
+
+    let linear x =
+        if x <= 0.04045f then
+            x / 12.92f
+        else
+            ((x + 0.055f) / 1.055f) ** 2.4f
 
 [<RequireQualifiedAccess; NoComparison>]
 type MaterialSurface =
@@ -156,6 +167,7 @@ type MaterialMorphOffset =
 [<NoComparison>]
 type MorphData =
     | Vertex of struct (int * Vector3) array
+    | VertexNormal of positions: struct (int * Vector3) array * normals: struct (int * Vector3) array
     | Uv of struct (int * Vector2) array
     | Bone of BoneMorphOffset array
     | Group of struct (int * float32) array
@@ -228,6 +240,7 @@ type Humanoid =
 [<NoComparison>]
 type ExpressionBindings =
     {
+        Neutral: int
         Blink: int
         BlinkLeft: int
         BlinkRight: int
@@ -256,6 +269,29 @@ type GazeMode =
     | Expression
 
 [<Struct; NoComparison>]
+type GazeRange =
+    {
+        InputMaxValue: float32
+        OutputScale: float32
+    }
+
+[<NoComparison>]
+type GazeRanges =
+    {
+        HorizontalInner: GazeRange option
+        HorizontalOuter: GazeRange option
+        VerticalUp: GazeRange option
+        VerticalDown: GazeRange option
+    }
+
+[<RequireQualifiedAccess; NoComparison>]
+type SpringLimit =
+    | Free
+    | Cone of angle: float32 * rotation: Quaternion
+    | Hinge of angle: float32 * rotation: Quaternion
+    | Spherical of pitch: float32 * yaw: float32 * rotation: Quaternion
+
+[<Struct; NoComparison>]
 type SpringJoint =
     {
         Node: int
@@ -264,6 +300,7 @@ type SpringJoint =
         GravityPower: float32
         GravityDir: Vector3
         DragForce: float32
+        Limit: SpringLimit
     }
 
 [<Struct; NoComparison>]
@@ -302,12 +339,76 @@ type PortraitLandmarks =
         HasTorso: bool
     }
 
+[<RequireQualifiedAccess>]
+type ExpressionOverride =
+    | None
+    | Block
+    | Blend
+
+[<RequireQualifiedAccess>]
+type MaterialColorType =
+    | Color
+    | ShadeColor
+    | MatcapColor
+    | OutlineColor
+
+[<Struct; NoComparison>]
+type MaterialColorBind =
+    {
+        Material: int
+        BindType: MaterialColorType
+        TargetValue: Vector4
+    }
+
+[<Struct; NoComparison>]
+type TextureTransformBind =
+    {
+        Material: int
+        Scale: Vector2
+        Offset: Vector2
+    }
+
+[<NoComparison>]
+type ExpressionRule =
+    {
+        MorphIndex: int
+        IsBinary: bool
+        OverrideBlink: ExpressionOverride
+        OverrideLookAt: ExpressionOverride
+        OverrideMouth: ExpressionOverride
+        MaterialColorBinds: MaterialColorBind array
+        TextureTransformBinds: TextureTransformBind array
+    }
+
+[<RequireQualifiedAccess; NoComparison>]
+type ConstraintKind =
+    | Rotation
+    | Roll of axis: Vector3
+    | Aim of axis: Vector3
+
+[<NoComparison>]
+type NodeConstraint =
+    {
+        Source: int
+        Destination: int
+        Weight: float32
+        Kind: ConstraintKind
+    }
+
+[<RequireQualifiedAccess; NoComparison>]
+type ConstraintStep =
+    | Apply of NodeConstraint
+    | UpdateWorld of node: int
+
 [<NoComparison>]
 type RigBindings =
     {
         Humanoid: Humanoid
         Expressions: ExpressionBindings
+        ExpressionRules: ExpressionRule array
+        Constraints: ConstraintStep array
         Gaze: GazeMode
+        Ranges: GazeRanges
         Springs: SpringRig
     }
 
@@ -337,6 +438,7 @@ module RigBindings =
 
         let expressions =
             {
+                Neutral = expression "neutral" ""
                 Blink = expression "blink" "まばたき"
                 BlinkLeft = expression "blink_l" ""
                 BlinkRight = expression "blink_r" ""
@@ -362,7 +464,16 @@ module RigBindings =
         {
             Humanoid = humanoid
             Expressions = expressions
+            ExpressionRules = [||]
+            Constraints = [||]
             Gaze = gaze
+            Ranges =
+                {
+                    HorizontalInner = None
+                    HorizontalOuter = None
+                    VerticalUp = None
+                    VerticalDown = None
+                }
             Springs = springs
         }
 
@@ -377,6 +488,79 @@ module RigBindings =
 
         resolve (find bones _.Name) (find morphs _.Name) GazeMode.Bone { Chains = [||]; ColliderGroups = [||] }
 
+[<Struct; NoComparison>]
+type SkinSlot = { Node: int; InverseBind: Matrix4x4 }
+
+[<NoComparison>]
+type AffineBind =
+    {
+        LocalTranslation: Vector3 array
+        LocalRotation: Quaternion array
+        LocalScale: Vector3 array
+        RestLocal: Matrix4x4 array
+        RestWorld: Matrix4x4 array
+        InverseRestWorld: Matrix4x4 array
+        RestWorldRotation: Quaternion array
+        Palette: SkinSlot array
+    }
+
+[<RequireQualifiedAccess; NoComparison>]
+type BindLayout =
+    | TranslationOnly
+    | Affine of AffineBind
+
+module BindLayout =
+    let count boneCount =
+        function
+        | BindLayout.TranslationOnly -> boneCount
+        | BindLayout.Affine bind -> bind.Palette.Length
+
+    let node layout slot =
+        match layout with
+        | BindLayout.TranslationOnly -> slot
+        | BindLayout.Affine bind -> bind.Palette[slot].Node
+
+    let fill (slots: SkinSlot array) (world: Matrix4x4 array) (output: Matrix4x4 array) =
+        for i = 0 to slots.Length - 1 do
+            let slot = slots[i]
+            output[i] <- slot.InverseBind * world[slot.Node]
+
+    let restPalette =
+        function
+        | BindLayout.TranslationOnly -> Array.empty
+        | BindLayout.Affine bind ->
+            let matrices = Array.zeroCreate bind.Palette.Length
+            fill bind.Palette bind.RestWorld matrices
+            matrices
+
+    let blend (palette: Matrix4x4 array) (v: Vertex) =
+        let mutable m = Matrix4x4.Multiply(palette[v.Bones[0]], v.Weights[0])
+
+        for i = 1 to v.Bones.Length - 1 do
+            m <- m + Matrix4x4.Multiply(palette[v.Bones[i]], v.Weights[i])
+
+        m
+
+    let restBounds layout (vertices: Vertex array) =
+        let palette = restPalette layout
+        let mutable low = Vector3(Single.PositiveInfinity)
+        let mutable high = Vector3(Single.NegativeInfinity)
+
+        for v in vertices do
+            let p =
+                if palette.Length = 0 then
+                    v.Position
+                else
+                    Vector3.Transform(v.Position, blend palette v)
+
+            if not (Single.IsFinite(p.LengthSquared())) then
+                raise (InvalidDataException "Invalid rest position.")
+
+            low <- Vector3.Min(low, p)
+            high <- Vector3.Max(high, p)
+
+        struct (low, high)
+
 [<NoComparison>]
 type Model =
     {
@@ -389,6 +573,7 @@ type Model =
         Materials: Material array
         Rig: RigBindings
         Bones: Bone array
+        BindLayout: BindLayout
         Morphs: Morph array
         RigidBodies: RigidBody array
         Joints: RigidJoint array
@@ -398,8 +583,10 @@ type Model =
 [<NoComparison>]
 type internal RuntimeRig =
     {
+        Head: int
         Bindings: RigBindings
         Bones: Bone array
+        BindLayout: BindLayout
         Height: float32
         Morphs: Morph array
         RigidBodies: RigidBody array
@@ -409,6 +596,11 @@ type internal RuntimeRig =
 module internal RuntimeRig =
     let ofModel (model: Model) =
         {
+            Head =
+                match model.Portrait with
+                | Some p -> p.Head
+                | None -> model.Rig.Humanoid.Head
+            BindLayout = model.BindLayout
             Bindings = model.Rig
             Bones = model.Bones
             Height = model.Height
@@ -417,6 +609,7 @@ module internal RuntimeRig =
                 model.Morphs
                 |> Array.map (fun morph ->
                     match morph.Data with
+                    | MorphData.VertexNormal _
                     | MorphData.Vertex _ ->
                         { morph with
                             Data = MorphData.Vertex Array.empty
@@ -541,7 +734,13 @@ module Morph =
 
     let vertices morph =
         match morph.Data with
+        | MorphData.VertexNormal(offsets, _)
         | MorphData.Vertex offsets -> offsets
+        | _ -> Array.empty
+
+    let normals morph =
+        match morph.Data with
+        | MorphData.VertexNormal(_, offsets) -> offsets
         | _ -> Array.empty
 
     let uvs morph =
@@ -740,6 +939,11 @@ module Model =
                             else
                                 m.Texture
                         SphereTexture = solid m.SphereTexture
+                        Surface =
+                            MaterialSurface.AuthoredMToon
+                                { settings with
+                                    ShadeTexture = solid settings.ShadeTexture
+                                }
                     })
 
         images.ToArray(), parts
@@ -1175,6 +1379,7 @@ module Model =
                         if target >= 0 && Single.IsFinite factor && factor <> 0.f then
                             groupOffsets[entries] <- struct (target, Math.Clamp(factor, -4.f, 4.f))
                             entries <- entries + 1
+                    | MorphData.VertexNormal _ -> invalidOp "Unexpected PMX normal morph."
                     | MorphData.Vertex offsets ->
                         let i = index 2 true
                         let delta = v3 ()
@@ -1270,7 +1475,8 @@ module Model =
                     Data =
                         match data with
                         | MorphData.Group offsets -> MorphData.Group offsets[.. entries - 1]
-                        | MorphData.Vertex offsets -> MorphData.Vertex offsets
+                        | MorphData.VertexNormal _
+                        | MorphData.Vertex _ -> data
                         | MorphData.Bone offsets -> MorphData.Bone offsets[.. entries - 1]
                         | MorphData.Uv offsets -> MorphData.Uv offsets[.. entries - 1]
                         | MorphData.Material offsets -> MorphData.Material offsets[.. entries - 1]
@@ -1501,6 +1707,7 @@ module Model =
             Indices = indices
             Textures = textures.ToArray()
             Materials = materials
+            BindLayout = BindLayout.TranslationOnly
             Rig = RigBindings.pmx bones morphs
             Bones = bones
             Morphs = morphs

@@ -95,6 +95,7 @@ let private portraitModel () =
 
     {
         Name = "portrait"
+        BindLayout = BindLayout.TranslationOnly
         SourceSha256 = Some(String('A', 64))
         Height = 10.f
         Bones = bones
@@ -228,19 +229,19 @@ let tests =
                             ShadeColor = Vector3.One
                             ShadeShift = -0.1f
                             ShadeToony = 0.9f
-                            MatcapFactor = 0.7f
+                            MatcapFactor = Vector3(0.7f, 0.6f, 0.5f)
                             AuthoredShading = 1
                             AuthoredCompositing = 1
                             OutlineMode = 3
                             OutlineWidth = 0.005f
-                            OutlineMixed = 1
+                            OutlineLightingMix = 0.25f
                         }
                     |]
 
                 let fields =
                     MemoryMarshal.Cast<GpuRaster.AvatarMaterialDesc, int>(material.AsSpan())
 
-                Expect.equal fields.Length 83 "332-byte material descriptor"
+                Expect.equal fields.Length 85 "340-byte material descriptor"
                 Expect.equal fields[66] 4 "region at byte 264"
                 Expect.equal fields[67] 12 "fringe index count at byte 268"
                 let bits = BitConverter.SingleToInt32Bits
@@ -258,13 +259,36 @@ let tests =
                         bits -0.1f
                         bits 0.9f
                         bits 0.7f
+                        bits 0.6f
+                        bits 0.5f
                         1
                         1
                         3
                         bits 0.005f
-                        1
+                        bits 0.25f
                     |]
-                    "authoring fields from byte 272 through 331"
+                    "authoring fields from byte 272 through 339"
+
+                let factors: GpuRaster.MaterialFactors array =
+                    [|
+                        {
+                            Mul = Vector4(1.f)
+                            Add = Vector4(2.f)
+                            Color = Vector4(3.f)
+                            Shade = Vector4(4.f)
+                            Outline = Vector4(5.f)
+                            Matcap = Vector4(6.f)
+                            UvTransform = Vector4(7.f)
+                        }
+                    |]
+
+                let vectors =
+                    MemoryMarshal.Cast<GpuRaster.MaterialFactors, Vector4>(factors.AsSpan())
+
+                Expect.sequenceEqual
+                    (vectors.ToArray())
+                    (Array.init 7 (fun i -> Vector4(float32 (i + 1))))
+                    "112-byte material morph layout"
             }
             test "head axes preserve roll and remove scale and shear with a stable degenerate fallback" {
                 let near actual expected =
@@ -906,6 +930,7 @@ let tests =
                     {
                         Matrices = Array.create model.Bones.Length Matrix4x4.Identity
                         MorphWeights = [||]
+                        HeadTransform = Matrix4x4.Identity
                     }
 
                 let pose () = identity

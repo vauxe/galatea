@@ -6,6 +6,68 @@ open System.Numerics
 /// SDEF rotates around an authored center while blending two corrected control points.
 /// CPU bounds and GPU deformation share this data contract; runtime deformation stays on the GPU.
 module Skinning =
+    type internal Palette(rig: RuntimeRig) =
+        let inverse =
+            match rig.BindLayout with
+            | BindLayout.TranslationOnly -> rig.Bones |> Array.map (fun b -> Matrix4x4.CreateTranslation(-b.Position))
+            | BindLayout.Affine _ -> Array.empty
+
+        member _.Evaluate(world: Matrix4x4 array, skin: Matrix4x4 array) =
+            let head = rig.Head
+
+            match rig.BindLayout with
+            | BindLayout.TranslationOnly ->
+                for i = 0 to skin.Length - 1 do
+                    skin[i] <- inverse[i] * world[i]
+
+                if head >= 0 && head < skin.Length then
+                    skin[head]
+                else
+                    Matrix4x4.Identity
+            | BindLayout.Affine bind ->
+                BindLayout.fill bind.Palette world skin
+
+                if head >= 0 && head < world.Length then
+                    bind.InverseRestWorld[head] * world[head]
+                else
+                    Matrix4x4.Identity
+
+    // Rows here are columns in WGSL. The cofactor is det(M) * inverse-transpose(M).
+    let normal (m: Matrix4x4) (n: Vector3) =
+        let x = Vector3(m.M11, m.M12, m.M13)
+        let y = Vector3(m.M21, m.M22, m.M23)
+        let z = Vector3(m.M31, m.M32, m.M33)
+        // The determinant test is relative to scale so tiny units do not
+        // turn a well-conditioned nonuniform transform into a singular one.
+        let largest = Vector3.Max(Vector3.Abs x, Vector3.Max(Vector3.Abs y, Vector3.Abs z))
+        let k = max largest.X (max largest.Y largest.Z)
+        let factor = if k > 0.f then 1.f / k else 1.f
+        let x, y, z = x * factor, y * factor, z * factor
+        let yz = Vector3.Cross(y, z)
+        let det = Vector3.Dot(x, yz)
+
+        let transformed =
+            if abs det <= 1e-12f then
+                n.X * x + n.Y * y + n.Z * z
+            else
+                (n.X * yz + n.Y * Vector3.Cross(z, x) + n.Z * Vector3.Cross(x, y))
+                * MathF.CopySign(1.f, det)
+
+        SpringMath.direction (-Vector3.UnitZ) transformed
+
+    let internal restVertices palette (vertices: Vertex array) =
+        if Array.isEmpty palette then
+            vertices
+        else
+            vertices
+            |> Array.map (fun v ->
+                let m = BindLayout.blend palette v
+
+                { v with
+                    Position = Vector3.Transform(v.Position, m)
+                    Normal = normal m v.Normal
+                })
+
     let rotation (matrix: Matrix4x4) =
         let x = Vector3(matrix.M11, matrix.M12, matrix.M13)
         let y = Vector3(matrix.M21, matrix.M22, matrix.M23)
@@ -73,3 +135,10 @@ module Skinning =
                     p <- p + Vector3.Transform(position, matrix) * vertex.Weights[j]
 
                 p
+
+        member _.Normal(vertex: Vertex, value: Vector3) =
+            match vertex.Sdef with
+            | Some _ ->
+                let a, b = vertex.Bones[0], vertex.Bones[1]
+                Vector3.Transform(value, Quaternion.Slerp(boneRotation a, boneRotation b, 1.f - vertex.Weights[0]))
+            | None -> normal (BindLayout.blend matrices vertex) value
