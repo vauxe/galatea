@@ -469,13 +469,13 @@ module Interactive =
                                 TuiPreferences.companion home model prefs token
                                 |> Result.map (fun pack ->
                                     fun () -> Backdrop.Companion(new CompanionView(app.Invalidate), pack))
-                            | AvatarMode.Pmx ->
-                                TuiPreferences.pmx prefs
+                            | AvatarMode.Model3D ->
+                                TuiPreferences.model3D prefs
                                 |> Result.map (fun opts ->
                                     fun () ->
-                                        let pmx = AvatarView.create opts app.Invalidate
-                                        pmx.Start()
-                                        Backdrop.Pmx pmx)
+                                        let model3D = AvatarView.create opts app.Invalidate
+                                        model3D.Start()
+                                        Backdrop.Model3D model3D)
 
                         do!
                             post (fun () ->
@@ -764,9 +764,9 @@ module Interactive =
                         | StageAction.FocusComposer -> app.Focus "composer"
                         | StageAction.PanAvatar(w, h, x, y) ->
                             match stage with
-                            | Backdrop.Pmx pmx ->
+                            | Backdrop.Model3D model3D ->
                                 let scene = AvatarInteraction.applyToScene state.avatar Scene.initial
-                                update (AvatarAction.SetPan(pmx.Pan(w, h, x, y, scene)))
+                                update (AvatarAction.SetPan(model3D.Pan(w, h, x, y, scene)))
                             | Backdrop.Off
                             | Backdrop.Companion _ -> ()
 

@@ -192,7 +192,7 @@ module MaterialProfile =
             UploadIndices: int array
         }
 
-    let private headExtent (model: Model) (rig: PortraitRig.Landmarks) =
+    let private headExtent (model: Model) (rig: PortraitLandmarks) =
         max (model.Height * 0.10f) ((rig.EyeCenter.Y - model.Bones[rig.Head].Position.Y) * 2.4f)
 
     let private wrapUv (u: float32) =
@@ -207,8 +207,21 @@ module MaterialProfile =
         let y = min (tex.Height - 1) (int (wrapUv uv.Y * float32 tex.Height))
         tex[x, y]
 
+    let private dynamicBones (model: Model) includeBody visit =
+        let visitBone bone =
+            if bone >= 0 && bone < model.Bones.Length && includeBody bone then
+                visit bone
+
+        for rb in model.RigidBodies do
+            if rb.Mode = 1uy || rb.Mode = 2uy then
+                visitBone rb.Bone
+
+        for chain in model.Rig.Springs.Chains do
+            for joint in chain.Joints do
+                visitBone joint.Node
+
     // Only the GPU copy is partitioned. Keep both runs stable, including winding and PMX material ranges.
-    let private splitFringe (model: Model) (rig: PortraitRig.Landmarks) (materials: MaterialSettings array) =
+    let private splitFringe (model: Model) (rig: PortraitLandmarks) (materials: MaterialSettings array) =
         let boneCount = model.Bones.Length
         let head = model.Bones[rig.Head].Position
         let eye = rig.EyeCenter
@@ -241,15 +254,12 @@ module MaterialProfile =
                     cur <- model.Bones[cur].Parent
                     steps <- steps + 1
 
-        for rb in model.RigidBodies do
-            if (rb.Mode = 1uy || rb.Mode = 2uy) && rb.Bone >= 0 && rb.Bone < boneCount then
-                let mutable cur = rb.Bone
-                let mutable steps = 0
+        dynamicBones model (fun _ -> true) (fun bone ->
+            let mutable cur = bone
 
-                while cur >= 0 && cur < boneCount && steps < boneCount do
-                    hasDynamicInSubtree[cur] <- true
-                    cur <- model.Bones[cur].Parent
-                    steps <- steps + 1
+            while cur >= 0 && cur < boneCount && not hasDynamicInSubtree[cur] do
+                hasDynamicInSubtree[cur] <- true
+                cur <- model.Bones[cur].Parent)
 
         let isRigidAccessoryBone =
             Array.init boneCount (fun b ->
@@ -360,7 +370,13 @@ module MaterialProfile =
                             FringeCount = count
                         }
 
-                    if count < mat.Count then
+                    // Authored surfaces draw their complete range in authored triangle order.
+                    let inferred =
+                        match mat.Surface with
+                        | MaterialSurface.PmxInferred -> true
+                        | MaterialSurface.AuthoredMToon settings -> settings.AlphaPolicy = AlphaPolicy.Inferred
+
+                    if inferred && count < mat.Count then
                         if obj.ReferenceEquals(source, upload) then
                             upload <- Array.copy source
 
@@ -790,7 +806,7 @@ module MaterialProfile =
             do!
                 check
                     (model.SourceSha256 = Some(fingerprint.ToUpperInvariant()))
-                    "The material profile targets different PMX bytes."
+                    "The material profile targets different model bytes."
 
             let! name = required "model" settings |> Result.bind (text "model")
             do! check (name = model.Name) "The studio material profile names a different model."
@@ -819,8 +835,8 @@ module MaterialProfile =
         }
 
     /// Deterministic rig, morph, rigid-body, 3D head-space geometry, and sampled chromaticity optical inference
-    /// for unprofiled humanoid PMX assets in Studio mode (no material-name string heuristics).
-    let private inferTopologicalStudio (model: Model) (rig: PortraitRig.Landmarks) =
+    /// for unprofiled humanoid assets in Studio mode (no material-name string heuristics).
+    let private inferTopologicalStudio (model: Model) (rig: PortraitLandmarks) =
         let boneCount = model.Bones.Length
         let headIdx = rig.Head
         let headPos = model.Bones[headIdx].Position
@@ -875,14 +891,8 @@ module MaterialProfile =
 
         let hasDirectDynamicBody = Array.zeroCreate<bool> boneCount
 
-        for rb in model.RigidBodies do
-            if
-                (rb.Mode = 1uy || rb.Mode = 2uy)
-                && rb.Bone >= 0
-                && rb.Bone < boneCount
-                && not (coreSkeletonNames.Contains model.Bones[rb.Bone].Name)
-            then
-                hasDirectDynamicBody[rb.Bone] <- true
+        dynamicBones model (fun bone -> not (coreSkeletonNames.Contains model.Bones[bone].Name)) (fun bone ->
+            hasDirectDynamicBody[bone] <- true)
 
         let isEyeBone =
             Array.init boneCount (fun b ->
@@ -1394,7 +1404,7 @@ module MaterialProfile =
 
         lighting, [| 0.42f; 0.20f; 0.52f; 0.f |], materials
 
-    let private inferProfile (model: Model) (landmarks: PortraitRig.Landmarks option) =
+    let private inferProfile (model: Model) (landmarks: PortraitLandmarks option) =
         match landmarks with
         | Some rig when rig.HasTorso && model.Materials.Length >= 3 -> inferTopologicalStudio model rig
         | Some _
@@ -1411,7 +1421,7 @@ module MaterialProfile =
             lighting, [| 0.32f; 0.14f; 0.35f; 0.f |], [||]
 
     let tryLoad model materialProfile =
-        let landmarks = PortraitRig.tryFind model
+        let landmarks = model.Portrait
 
         result {
             let! lighting, post, materials =

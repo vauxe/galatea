@@ -12,7 +12,7 @@ open Galatea.Avatar
 type internal AvatarMode =
     | Off
     | Companion
-    | Pmx
+    | Model3D
 
 type internal TuiPreferences =
     {
@@ -58,7 +58,7 @@ module internal TuiPreferences =
         function
         | AvatarMode.Off -> "off"
         | AvatarMode.Companion -> "companion"
-        | AvatarMode.Pmx -> "pmx"
+        | AvatarMode.Model3D -> "3d"
 
     let private parse json =
         result {
@@ -81,8 +81,8 @@ module internal TuiPreferences =
                 match defaultArg mode "off" with
                 | "off" -> Ok AvatarMode.Off
                 | "companion" -> Ok AvatarMode.Companion
-                | "pmx" -> Ok AvatarMode.Pmx
-                | _ -> Error "Expected off, companion or pmx."
+                | "3d" -> Ok AvatarMode.Model3D
+                | _ -> Error "Expected off, companion or 3d."
 
             let! display = optional "avatarDisplay"
             let! display = traverseOption parseDisplay display
@@ -133,7 +133,7 @@ module internal TuiPreferences =
         Config.ensurePrivateDir home
         SafeFs.replaceFile (Path.Combine(home, "tui.json")) (Utf8.encode json)
 
-    let pmx prefs =
+    let model3D prefs =
         {
             Model = defaultArg prefs.avatarModelPath ""
             Color = StageColor.Color

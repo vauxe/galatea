@@ -51,7 +51,7 @@ module internal SlashCommands =
             "Schedules",
             "/schedules [list | add --id id --once time prompt | add --id id --cron \"expr\" prompt | remove id | run id]"
             "Compose", "/btw question /review [focus] /editor /copy /paste [image] /<skill-name> [args]"
-            "Display", "/theme [id] /avatar [off|companion [pack]|pmx|auto|cells|sixel|kitty|path] /help"
+            "Display", "/theme [id] /avatar [off|companion [pack]|3d|auto|cells|sixel|kitty|path] /help"
         ]
 
     let help =
@@ -302,10 +302,10 @@ module internal SlashCommands =
                     avatarMode = AvatarMode.Companion
                     avatarPack = nonempty pack |> Option.orElse prefs.avatarPack
                 }
-        | "pmx", "" ->
+        | "3d", "" ->
             Ok
                 { prefs with
-                    avatarMode = AvatarMode.Pmx
+                    avatarMode = AvatarMode.Model3D
                 }
         | ("cells" | "kitty" | "sixel" | "auto"), "" ->
             TuiPreferences.parseDisplay args
@@ -322,14 +322,14 @@ module internal SlashCommands =
                         avatarMode = AvatarMode.Companion
                         avatarPack = Some path
                     }
-            elif path.EndsWith(".pmx", StringComparison.OrdinalIgnoreCase) && File.Exists path then
+            elif Avatar.AvatarOptions.isModelPath path && File.Exists path then
                 Ok
                     { prefs with
-                        avatarMode = AvatarMode.Pmx
+                        avatarMode = AvatarMode.Model3D
                         avatarModelPath = Some path
                     }
             else
-                Error "Expected an existing PMX file or companion directory."
+                Error "Expected an existing .pmx or .vrm file or companion directory."
 
     let private schedule remote (s: TuiState) args =
         match split args with
@@ -764,7 +764,7 @@ module internal SlashCommands =
             | "/avatar", "" ->
                 return
                     info
-                        $"Avatar {TuiPreferences.modeName p.avatarMode} · /avatar off | companion [pack] | pmx | path | auto | cells | sixel | kitty"
+                        $"Avatar {TuiPreferences.modeName p.avatarMode} · /avatar off | companion [pack] | 3d | .pmx/.vrm path | auto | cells | sixel | kitty"
             | "/avatar", _ -> return avatar localCwd p args |> Result.map (saved env.home)
             | "/help", "" -> return info help
             | "!share", "" ->

@@ -234,7 +234,8 @@ fn portrait_dof(pos: vec2<i32>, size: vec2<i32>, centerDepth: f32, color: vec3<f
     let ray = vec3((position.xy - 0.5 * vec2<f32>(size)) * pixelStep, -1.0);
     let n = geometry_normal(geomSample);
     foreground *= contact_ao(pos, size, centerDepth, ray, pixelStep, n, geometry_aux(geomSample));
-    if frame.head_up.w <= 0.5 || role == 2u {
+    // 0 = spatial fallback, 1 = stencil fringe, 2 = authored compositing for all roles.
+    if frame.head_up.w < 1.5 && (frame.head_up.w <= 0.5 || role == 2u) {
         let shadow = hair_drop_shadow(pos, size, role, centerDepth, light, ssScale);
         foreground *= mix(vec3(1.0), vec3(0.74, 0.56, 0.61), shadow);
     }

@@ -11,29 +11,29 @@ open Galatea.Terminal
 type internal Backdrop =
     | Off
     | Companion of CompanionView * CompanionPack
-    | Pmx of AvatarView
+    | Model3D of AvatarView
 
     member this.Close() =
         match this with
         | Off -> Task.CompletedTask
         | Companion(view, _) -> (view :> IAsyncDisposable).DisposeAsync().AsTask()
-        | Pmx view -> view.CloseAsync()
+        | Model3D view -> view.CloseAsync()
 
     member this.Configure caps =
         match this with
         | Off -> ()
         | Companion(view, _) -> view.ConfigureTerminal caps
-        | Pmx view -> view.ConfigureTerminal caps
+        | Model3D view -> view.ConfigureTerminal caps
 
     member this.BeforeFrame() =
         match this with
         | Off -> None
         | Companion(view, _) -> view.BeforeFrame()
-        | Pmx view -> view.BeforeFrame()
+        | Model3D view -> view.BeforeFrame()
 
     member this.Drawn(cells: CellBuffer) =
         match this with
-        | Pmx view -> view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims)
+        | Model3D view -> view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims)
         | Companion _
         | Off -> ()
 
@@ -65,13 +65,13 @@ module internal TuiView =
             else
                 view.Suspend()
                 None
-        | Backdrop.Pmx view ->
+        | Backdrop.Model3D view ->
             let preferred = AvatarInteraction.automaticGraphics (Some caps)
 
             match AvatarInteraction.display preferred (Some view.Options) CompanionOptions.defaults with
             | StageDisplay.Companion _ -> None
-            | StageDisplay.Pmx(mode, _) ->
-                let show = visible && AvatarInteraction.pmxBackdropActive width height
+            | StageDisplay.Model3D(mode, _) ->
+                let show = visible && AvatarInteraction.model3DBackdropActive width height
 
                 view.Publish(
                     width,

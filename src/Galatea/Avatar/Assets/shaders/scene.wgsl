@@ -10,6 +10,9 @@ struct Material {
     pbr: vec4<f32>, finish: vec4<f32>, layers: vec4<f32>, paint: vec4<f32>,
     shade: vec4<f32>, band: vec4<f32>, sss: vec4<f32>, sheenTint: vec4<f32>,
     morphMul: vec4<f32>, morphAdd: vec4<f32>,
+    policy: vec4<f32>, // alpha policy, cutoff, authored shading, matcap factor
+    mtoon: vec4<f32>,  // shift, toony, outline mode, width
+    shadeColor: vec4<f32>, // linear shadow multiplier, mixed outline
 }
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var filtering: sampler;
@@ -27,8 +30,8 @@ struct Material {
 // The shadow pass also packs 24-bit depth into RGBA8 for portable raw blocker reads.
 @group(2) @binding(5) var shadowDepth: texture_2d<f32>;
 
-struct Vertex { @builtin(position) position: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) height: f32, @location(3) world: vec3<f32> }
-struct OutlineVertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) edge: f32 }
+struct Vertex { @builtin(position) position: vec4<f32>, @location(0) normal: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) height: f32, @location(3) world: vec3<f32>, @location(4) edgeScale: f32 }
+struct OutlineVertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) edge: f32, @location(2) ndl: f32 }
 struct Fragment { @location(0) geometry: vec4<u32>, @location(1) picking: vec4<u32> }
 
 struct Derivatives {
@@ -73,13 +76,24 @@ struct ShadowVertex { @builtin(position) position: vec4<f32>, @location(0) uv: v
     return ShadowVertex(vec4(light_position(position), 1.0), uv);
 }
 
+const INFERRED = 0.0;
+const OPAQUE = 1.0;
+const MASK = 2.0;
+const BLEND = 3.0;
+
+fn mtoon_lit(ndl: f32) -> f32 {
+    let halfWidth = 1.0 - material.mtoon.y;
+    return clamp((ndl + material.mtoon.x + halfWidth) / max(2.0 * halfWidth, 1e-4), 0.0, 1.0);
+}
+
 fn effective_alpha(texAlpha: f32) -> f32 {
+    if material.policy.x == OPAQUE { return 1.0; }
     return clamp(texAlpha * material.morphMul.w + material.morphAdd.w, 0.0, 1.0);
 }
 
 fn shadow_alpha(v: ShadowVertex, front: bool) {
     let alpha = effective_alpha(textureSample(albedo, filtering, v.uv).a);
-    if (!front && material.surface.x == 0.0) || alpha < 0.5 { discard; }
+    if (!front && material.surface.x == 0.0) || alpha < select(0.5, material.policy.y, material.policy.x == MASK) { discard; }
 }
 @fragment fn shadow_depth_fragment(v: ShadowVertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     shadow_alpha(v, front);
@@ -159,8 +173,8 @@ fn project(view: vec3<f32>) -> vec4<f32> {
     return vec4(view.x * frame.projection.y, view.y * frame.studio.w, clipZ, view.z);
 }
 
-@vertex fn scene_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> Vertex {
-    return Vertex(project(view_position(position)), normal, uv, position.y, position);
+@vertex fn scene_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) outline: vec4<f32>) -> Vertex {
+    return Vertex(project(view_position(position)), normal, uv, position.y, position, outline.w);
 }
 
 // PMX faces -Z. The CPU orthonormalizes the two animated axes, including head roll.
@@ -217,9 +231,21 @@ fn fringe_light(localLight: vec3<f32>) -> f32 {
 ) -> OutlineVertex {
     let view = view_position(position);
     let rawEdge = material.surface.z * clamp(outline.w, 0.0, 4.0);
-    if rawEdge == 0.0 { return OutlineVertex(project(view), uv, 0.0); }
+    if rawEdge == 0.0 || material.mtoon.z == 1.0 { return OutlineVertex(project(view), uv, 0.0, 0.0); }
 
     let on = safe_unit(outline.xyz, safe_unit(normal, vec3(0.0, 0.0, -1.0)));
+    if material.mtoon.z >= 2.0 {
+        let width = material.mtoon.w * max(outline.w, 0.0);
+        let ndl = dot(on, normalize(frame.key.xyz));
+        let direction = camera_rotation(on);
+        if material.mtoon.z == 2.0 {
+            return OutlineVertex(project(view + direction * width), uv, width, ndl);
+        }
+        let clip = project(view);
+        let offset = direction.xy / max(length(direction.xy), 1e-4)
+            * (2.0 * width * frame.viewport.y * clip.w) / frame.viewport.xy;
+        return OutlineVertex(vec4(clip.xy + offset, clip.zw), uv, width, ndl);
+    }
     let nx = frame.camera.x * on.x + frame.camera.y * on.z;
     let nz = -frame.camera.y * on.x + frame.camera.x * on.z;
     let ny = frame.camera.z * on.y - frame.camera.w * nz;
@@ -244,7 +270,7 @@ fn fringe_light(localLight: vec3<f32>) -> f32 {
     let pushOffset = bias * min(safeDepth / projY, frame.projection.w * 0.35);
     let pushed = project(vec3(view.xy * (1.0 + pushOffset / safeDepth), view.z + pushOffset));
     let offset = dir2 * pxWidth * (2.0 / frame.viewport.xy) * pushed.w;
-    return OutlineVertex(vec4(pushed.xy + offset, pushed.zw), uv, rawEdge);
+    return OutlineVertex(vec4(pushed.xy + offset, pushed.zw), uv, rawEdge, 0.0);
 }
 
 fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -255,10 +281,20 @@ fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
     let texel = textureSample(albedo, filtering, v.uv);
     let alpha = effective_alpha(texel.a);
     let edgeAlpha = clamp(material.surface.w, 0.0, 1.0);
-    if v.edge <= 0.0 || alpha < 0.995 || edgeAlpha <= 0.001 { discard; }
+    if v.edge <= 0.0 || edgeAlpha <= 0.001 { discard; }
+    if material.policy.x >= BLEND {
+        if alpha <= 0.00392 { discard; }
+    } else if alpha < material.policy.y { discard; }
 
     let unpremul = clamp(texel.rgb / max(texel.a, 0.00001) * material.morphMul.rgb + material.morphAdd.rgb, vec3(0.0), vec3(1.5));
     let surfBase = mix(unpremul, decode_srgb(material.paint.rgb), material.paint.w) * material.diffuse.rgb;
+    if material.mtoon.z >= 2.0 {
+        let response = mix(material.shadeColor.rgb, vec3(1.0), mtoon_lit(v.ndl));
+        let mixed = surfBase * (response * frame.key.w + vec3(frame.environment.x));
+        let ink = material.edge.yzw * mix(vec3(1.0), mixed, material.shadeColor.w);
+        let opacity = edgeAlpha * select(1.0, alpha, material.policy.x >= BLEND);
+        return vec4(ink * opacity, opacity);
+    }
     let luma = dot(surfBase, vec3(0.2126, 0.7152, 0.0722));
     // Rich chroma-boosted anime ink harmonized with underlying surface hue (warm sienna on skin, deep slate-teal on hair).
     let chromaBoost = clamp(mix(vec3(luma), surfBase, 1.65), vec3(0.0), vec3(1.2));
@@ -502,7 +538,12 @@ fn studio_surface(
     var shadowTint = vec3(0.0);
     var toonOwned = false;
     let hasSdf = (u32(material.ambient.w) & 2u) != 0u;
-    if hasSdf {
+    if material.policy.z != 0.0 {
+        terminatorLit = mtoon_lit(shapeNdl);
+        shadowTint = material.shadeColor.rgb;
+        diffuseResponse = mix(shadowTint, vec3(1.0), terminatorLit);
+        toonOwned = true;
+    } else if hasSdf {
         let horizontal = (light * head_axes()).xz;
         let cosFront = horizontal.y / max(length(horizontal), 1e-5);
         let threshold = 1.0 - (cosFront * 0.5 + 0.5);
@@ -569,9 +610,13 @@ fn studio_surface(
         let upperLid = smoothstep(0.54, 0.94, eyeV);
         let lidTint = mix(vec3(1.0), vec3(0.55, 0.58, 0.76), upperLid * 0.68);
         if isSclera {
-            diffuseResponse = mix(vec3(0.88, 0.87, 0.94), vec3(1.0), 0.72 + 0.28 * diffuseCosine) * lidTint;
+            if material.policy.z == 0.0 {
+                diffuseResponse = mix(vec3(0.88, 0.87, 0.94), vec3(1.0), 0.72 + 0.28 * diffuseCosine) * lidTint;
+            }
         } else {
-            diffuseResponse = mix(diffuseResponse, vec3(0.92), 0.48) * lidTint;
+            if material.policy.z == 0.0 {
+                diffuseResponse = mix(diffuseResponse, vec3(0.92), 0.48) * lidTint;
+            }
             let baseLuma = dot(base, vec3(0.2126, 0.7152, 0.0722));
             let headroom = (1.0 - smoothstep(0.25, 0.85, baseLuma)) * (1.0 - 0.65 * material.finish.y);
             let lowerJewel = pow(1.0 - eyeV, 2.2) * (1.0 - upperLid);
@@ -782,9 +827,9 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
             let sphStrength = select(0.72, 0.18, s.evalRole == 1u || s.evalRole == 2u);
             studioBase *= mix(vec3(1.0), s.sphereSample, sphStrength);
         } else {
-            rgb += s.sphereSample;
+            rgb += s.sphereSample * material.policy.w;
             let spaScale = select(1.0, 0.22, s.evalRole == 1u || s.evalRole == 2u);
-            sphereAdd = s.sphereSample * spaScale;
+            sphereAdd = s.sphereSample * select(spaScale, material.policy.w, material.policy.z != 0.0);
         }
     }
     if material.maps.z != 0.0 {
@@ -800,6 +845,11 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
     }
 
     let visible = visibility(v.world, s.geomNormal, s.d);
+    // Studio blends against the same shaded MToon color as the unprofiled path.
+    if material.policy.z != 0.0 {
+        let response = mix(material.shadeColor.rgb, vec3(1.0), mtoon_lit(s.ndl) * visible);
+        rgb = studioBase * response * frame.key.w + diffuse_fill(studioBase, s.normal) + sphereAdd;
+    }
     if material.finish.z != 0.0 {
         // Reuse fwidth(uv.x) from the uniform derivative stage, before alpha discard.
         let du = abs(s.d.uvDx.x) + abs(s.d.uvDy.x);
@@ -808,7 +858,7 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
             studioBase, rgb, sphereAdd, visible, v.world, s.sampleUv, du,
             s.roughSample, s.sdfSample, s.coordGrad, variance, s.toonShadow
         );
-    } else {
+    } else if material.policy.z == 0.0 {
         let litFactor = smoothstep(-0.12, 0.38, s.ndl) * visible;
         let warmTerminator = vec3(1.0, 0.78, 0.76) * (4.0 * litFactor * (1.0 - litFactor)) * 0.065;
         let celShade = mix(vec3(0.72, 0.68, 0.78), vec3(1.01, 0.99, 0.98), litFactor);
@@ -822,10 +872,14 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
 }
 
 fn pick_value(v: Vertex) -> vec4<u32> {
-    let edge = vec4<u32>(clamp(material.edge, vec4(0.0), vec4(1.0)) * 15.0 + vec4(0.5));
+    var ink = material.edge;
+    if material.mtoon.z != 0.0 {
+        ink.x *= select(0.0, clamp(v.edgeScale, 0.0, 1.0), material.mtoon.z >= 2.0 && material.mtoon.w > 0.0);
+    }
+    let edge = vec4<u32>(clamp(ink, vec4(0.0), vec4(1.0)) * 15.0 + vec4(0.5));
     let packedEdge = (edge.x << 12u) | (edge.y << 8u) | (edge.z << 4u) | edge.w;
     let role = clamp(u32(material.id.y + 0.5), 0u, 15u);
-    let tint = u32(clamp(material.surface.y, 0.0, 1.0) * 15.0 + 0.5);
+    let tint = u32(clamp(select(material.surface.y, material.shadeColor.w, material.mtoon.z >= 2.0), 0.0, 1.0) * 15.0 + 0.5);
     let matWord = (u32(material.id.x) + 1u) | (role << 8u) | (tint << 12u);
     return vec4(matWord, bitcast<u32>(v.height) & 65535u, bitcast<u32>(v.height) >> 16u, packedEdge);
 }
@@ -849,14 +903,14 @@ fn pick_value(v: Vertex) -> vec4<u32> {
 
 @fragment fn scene_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let s = sample_fragment_inputs(v, front);
-    if (!front && material.surface.x == 0.0) || s.alpha < 0.995 { discard; }
+    if (!front && material.surface.x == 0.0) || s.alpha < material.policy.y { discard; }
     let out = shade_fragment_inputs(v, s);
     return vec4(out.rgb, 1.0);
 }
 
 @fragment fn translucent_fragment(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let s = sample_fragment_inputs(v, front);
-    if (!front && material.surface.x == 0.0) || s.alpha <= 0.00392 || s.alpha >= 0.995 { discard; }
+    if (!front && material.surface.x == 0.0) || s.alpha <= 0.00392 || (material.policy.x == INFERRED && s.alpha >= 0.995) { discard; }
     let out = shade_fragment_inputs(v, s);
     return vec4(out.rgb * out.alpha, out.alpha);
 }
@@ -895,7 +949,8 @@ fn pick_fragment(v: Vertex, front: bool, texel: vec4<f32>) -> Fragment {
     let pick = pick_value(v);
     let role = (pick.x >> 8u) & 15u;
     let aux = select(0u, 1u, role == 3u || effective_alpha(texel.a) < 0.5)
-            | select(0u, 2u, role == 1u) | select(0u, 4u, role == 4u);
+            | select(0u, 2u, role == 1u) | select(0u, 4u, role == 4u)
+            | select(0u, 8u, material.mtoon.z >= 2.0);
     let geomNormal = oriented_normal(v, front);
     let normal = shading_normal(geomNormal, local_basis(v, geomNormal));
     let unpremul = clamp(texel.rgb / max(texel.a, 0.00001) * material.morphMul.rgb + material.morphAdd.rgb, vec3(0.0), vec3(1.0));
@@ -914,6 +969,7 @@ fn pick_fragment(v: Vertex, front: bool, texel: vec4<f32>) -> Fragment {
     // Preserve the independent hit test at the original UV, including for parallax materials.
     let texel = textureSample(albedo, filtering, v.uv);
     let result = pick_fragment(v, front, texel);
-    if (!front && material.surface.x == 0.0) || effective_alpha(texel.a) <= 0.15 { discard; }
+    let a = effective_alpha(texel.a);
+    if (!front && material.surface.x == 0.0) || select(a <= 0.15, a < material.policy.y, material.policy.x == MASK) { discard; }
     return result;
 }

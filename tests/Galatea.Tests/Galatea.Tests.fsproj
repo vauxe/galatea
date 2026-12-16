@@ -46,6 +46,7 @@
     <Compile Include="TerminalDeviceTests.fs" />
     <Compile Include="TerminalLifecycleTests.fs" />
     <Compile Include="TerminalTests.fs" />
+    <Compile Include="VrmTests.fs" />
     <Compile Include="CliTests.fs" />
     <Compile Include="TuiTests.fs" />
     <Compile Include="Program.fs" />

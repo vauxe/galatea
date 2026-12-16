@@ -129,23 +129,24 @@ module TextureImage =
             })
         |> Result.defaultWith pmxTextureError
 
-    /// Inspect dimensions before decoding; one read-only stream supplies both operations.
-    let tryLoad (budget: TextureBudget) limit path =
-        readTexture path (fun input ->
-            result {
-                let! struct (width, height) = inspect limit input
-                let pixels = int64 width * int64 height
-                do! check (budget.TryReserve pixels) "Avatar textures exceed the combined 256 Mi-pixel budget."
-                let mutable loaded = false
+    let internal tryDecode (budget: TextureBudget) limit input =
+        result {
+            let! struct (width, height) = inspect limit input
+            let pixels = int64 width * int64 height
+            do! check (budget.TryReserve pixels) "Avatar textures exceed the combined 256 Mi-pixel budget."
+            let mutable loaded = false
 
-                try
-                    let! image = decode width height input
-                    loaded <- true
-                    return image
-                finally
-                    if not loaded then
-                        budget.Release pixels
-            })
+            try
+                let! image = decode width height input
+                loaded <- true
+                return image
+            finally
+                if not loaded then
+                    budget.Release pixels
+        }
+
+    let tryLoad budget limit path =
+        readTexture path (tryDecode budget limit)
 
     let load budget limit path =
         tryLoad budget limit path |> Result.defaultWith invalidOp

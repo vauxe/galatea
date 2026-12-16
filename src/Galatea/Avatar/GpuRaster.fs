@@ -58,7 +58,7 @@ module GpuRaster =
 
         struct (forward, unitOr (orthogonal fallback |> Vector3.Normalize) up)
 
-    let internal headRadius (modelHeight: float32) (headY: float32) (rig: PortraitRig.Landmarks) =
+    let internal headRadius (modelHeight: float32) (headY: float32) (rig: PortraitLandmarks) =
         let baseRadius = max 0.01f (modelHeight * 0.095f)
         // Cap height-derived head radius by eye-to-head anatomy so tall wings/accessories do not inflate it.
         if rig.LeftEye >= 0 && rig.RightEye >= 0 && rig.EyeCenter.Y > headY + 0.05f then
@@ -132,6 +132,19 @@ module GpuRaster =
             AnimeHigh: Float8
             Region: int
             FringeCount: int
+            AlphaPolicy: int
+            AlphaCutoff: float32
+            CullMode: int
+            RenderQueue: int
+            ShadeColor: Vector3
+            ShadeShift: float32
+            ShadeToony: float32
+            MatcapFactor: float32
+            AuthoredShading: int
+            AuthoredCompositing: int
+            OutlineMode: int
+            OutlineWidth: float32
+            OutlineMixed: int
         }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
@@ -457,7 +470,7 @@ module GpuRaster =
         let mutable materialMorphDirty = false
 
         let headBone, face, headLandmark, headRadiusBase =
-            match PortraitRig.tryFind model with
+            match model.Portrait with
             | Some rig ->
                 let anchor = model.Bones[rig.Head].Position
                 let radius = headRadius modelHeight anchor.Y rig
@@ -472,13 +485,18 @@ module GpuRaster =
             | _ -> Camera.fullBounds model
 
         let handle, description, isSoftware, anisotropy =
-            // Automatic material profiling samples the model's textures before upload.
+            Array.iter TextureImage.validateBuffer model.Textures
+
+            let textures, materials =
+                // The caller owns the model's pixels, including opaque-only sources.
+                Model.prepareTextures (Model.textureBudget model) (fun _ -> true) model.Textures model.Materials
+
             let model =
                 { model with
-                    Textures = Array.copy model.Textures
+                    Textures = textures
+                    Materials = materials
                 }
 
-            Array.iter TextureImage.validateBuffer model.Textures
             let profile = MaterialProfile.load model materialProfile
             let handle = create model.Textures.Length model.Materials.Length (defaultArg gpu "")
             let check result = check handle result
@@ -506,20 +524,54 @@ module GpuRaster =
 
                     let specular, ambient = material.Specular, material.Ambient
 
+                    let authored =
+                        match material.Surface with
+                        | MaterialSurface.PmxInferred -> None
+                        | MaterialSurface.AuthoredMToon settings -> Some settings
+
+                    let value project fallback =
+                        authored |> Option.map project |> Option.defaultValue fallback
+
+                    let policy, cutoff =
+                        match value _.AlphaPolicy AlphaPolicy.Inferred with
+                        | AlphaPolicy.Inferred -> 0, 0.995f
+                        | AlphaPolicy.Opaque -> 1, 0.f
+                        | AlphaPolicy.Mask cutoff -> 2, cutoff
+                        | AlphaPolicy.Blend -> 3, 0.f
+                        | AlphaPolicy.BlendWithDepth -> 4, 0.f
+
+                    let defaultCull =
+                        if material.DoubleSided then
+                            CullMode.None
+                        else
+                            CullMode.Back
+
+                    let cull =
+                        match value _.CullMode defaultCull with
+                        | CullMode.None -> 0
+                        | CullMode.Front -> 1
+                        | CullMode.Back -> 2
+
+                    let outline, width =
+                        match value _.Outline OutlineMode.Pmx with
+                        | OutlineMode.Pmx -> 0, 0.f
+                        | OutlineMode.None -> 1, 0.f
+                        | OutlineMode.World width -> 2, width
+                        | OutlineMode.Screen width -> 3, width
+
+                    let enabled = if outline = 0 then material.EdgeEnabled else width > 0.f
+                    let size = if outline = 0 then material.EdgeSize else 1.f
+
                     let edge =
-                        if material.EdgeEnabled then
-                            Math.Clamp(material.EdgeColor.W * material.EdgeSize, 0.f, 1.f)
+                        if enabled then
+                            Math.Clamp(material.EdgeColor.W * size, 0.f, 1.f)
                         else
                             0.f
 
-                    let rawEdgeSize =
-                        if material.EdgeEnabled then
-                            Math.Clamp(material.EdgeSize, 0.f, 4.f)
-                        else
-                            0.f
+                    let rawEdgeSize = if enabled then Math.Clamp(size, 0.f, 4.f) else 0.f
 
                     let edgeAlpha =
-                        if material.EdgeEnabled then
+                        if enabled then
                             Math.Clamp(material.EdgeColor.W, 0.f, 1.f)
                         else
                             0.f
@@ -533,6 +585,19 @@ module GpuRaster =
 
                     let mutable descriptor =
                         {
+                            AlphaPolicy = policy
+                            AlphaCutoff = cutoff
+                            CullMode = cull
+                            RenderQueue = value _.RenderQueue 2000
+                            ShadeColor = value _.ShadeColor Vector3.One
+                            ShadeShift = value _.ShadeShift 0.f
+                            ShadeToony = value _.ShadeToony 0.f
+                            MatcapFactor = value _.MatcapFactor 1.f
+                            AuthoredShading = if authored.IsSome then 1 else 0
+                            AuthoredCompositing = if value _.AuthoredCompositing false then 1 else 0
+                            OutlineMode = outline
+                            OutlineWidth = width
+                            OutlineMixed = if value _.OutlineMixed false then 1 else 0
                             First = material.First
                             Count = material.Count
                             Texture = material.Texture
@@ -548,7 +613,7 @@ module GpuRaster =
                                 {
                                     Low =
                                         Vector4(
-                                            (if material.DoubleSided then 1.f else 0.f),
+                                            (if cull = 2 then 0.f else 1.f),
                                             settings |> Option.map _.SeeThrough |> Option.defaultValue 0.f,
                                             rawEdgeSize,
                                             edgeAlpha

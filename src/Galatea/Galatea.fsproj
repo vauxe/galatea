@@ -101,6 +101,9 @@
     <Compile Include="Avatar/GlyphCatalog.fs" />
     <Compile Include="Avatar/TextureImage.fs" />
     <Compile Include="Avatar/Model.fs" />
+    <Compile Include="Avatar/Glb.fs" />
+    <Compile Include="Avatar/VrmModel.fs" />
+    <Compile Include="Avatar/ModelLoader.fs" />
     <Compile Include="Avatar/Skinning.fs" />
     <Compile Include="Avatar/SceneState.fs" />
     <Compile Include="Avatar/SecondaryMotion.fs" />

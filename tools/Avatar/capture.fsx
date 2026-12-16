@@ -183,7 +183,7 @@ let binaryDirectory =
     | [ path ] -> path
     | _ -> failwith "Pass one Galatea output directory to FSI with -I or --lib."
 
-let model = Model.load modelPath
+let model = ModelLoader.load modelPath
 
 let renderer =
     new StageRenderer.Renderer(

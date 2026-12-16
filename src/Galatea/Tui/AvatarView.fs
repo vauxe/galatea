@@ -35,7 +35,7 @@ type AvatarCamera =
 [<RequireQualifiedAccess>]
 type StageDisplay =
     | Companion of CellDisplay
-    | Pmx of mode: AvatarRenderMode * preferredGraphics: AvatarDisplay option
+    | Model3D of mode: AvatarRenderMode * preferredGraphics: AvatarDisplay option
 
 [<NoComparison>]
 type AvatarInteraction =
@@ -47,7 +47,7 @@ type AvatarInteraction =
     }
 
 module internal AvatarInteraction =
-    let pmxBackdropActive columns rows =
+    let model3DBackdropActive columns rows =
         columns >= 20 && rows >= 6 && WorkerProtocol.validDimensions columns rows
 
     let private cameraFromScene (scene: SceneState) =
@@ -91,8 +91,8 @@ module internal AvatarInteraction =
             camera = cameraFromScene Scene.initial
         }
 
-    let display preferred (pmx: AvatarOptions option) (companion: CompanionOptions) =
-        match pmx with
+    let display preferred (model3D: AvatarOptions option) (companion: CompanionOptions) =
+        match model3D with
         | None -> StageDisplay.Companion companion.Display
         | Some options ->
             let preferred =
@@ -101,7 +101,7 @@ module internal AvatarInteraction =
                 | AvatarDisplay.Sixel -> Some options.Display
                 | _ -> preferred
 
-            StageDisplay.Pmx(
+            StageDisplay.Model3D(
                 renderMode options.Display (Option.map (fun mode -> renderMode mode None) preferred),
                 preferred
             )
@@ -242,7 +242,7 @@ type internal AvatarView
         match performance with
         | Some performance when not awaitingResizeScrims ->
             let renderRows =
-                if AvatarInteraction.pmxBackdropActive columns rows then
+                if AvatarInteraction.model3DBackdropActive columns rows then
                     rows
                 else
                     0
@@ -331,9 +331,9 @@ type internal AvatarView
                 }
 
         let output = directive.Output
-        let pmx = AvatarDirector.toPmxDirective output
+        let model3D = AvatarDirector.toModelDirective output
 
-        let action = pmx.Action
+        let action = model3D.Action
 
         let newAction =
             action.IsSome
@@ -346,10 +346,10 @@ type internal AvatarView
 
         animation <-
             { animation with
-                SpeakingUntil = if pmx.Speaking then Double.MaxValue else 0.
-                Expression = pmx.Expression
-                Gaze = pmx.Gaze
-                Fatigue = pmx.Fatigue
+                SpeakingUntil = if model3D.Speaking then Double.MaxValue else 0.
+                Expression = model3D.Expression
+                Gaze = model3D.Gaze
+                Fatigue = model3D.Fatigue
                 Action = if newAction then action.Value else animation.Action
                 ActionStart = if newAction then now else animation.ActionStart
             }
@@ -394,7 +394,7 @@ type internal AvatarView
         awaitingResizeScrims <-
             resized
             && scrimsFollow
-            && AvatarInteraction.pmxBackdropActive width height
+            && AvatarInteraction.model3DBackdropActive width height
             && (animation.Mode = AvatarRenderMode.Graphics
                 || animation.Mode = AvatarRenderMode.Sixel)
             && AvatarPresence.isSettledSleep (AvatarPresence.atTime now directive.SleepAt animation)

@@ -120,6 +120,11 @@ let avatarAbi () =
             "galatea.unit.terminal.fringe partition preserves PMX ranges and excludes hats headphones tails and alpha decals"
             "galatea.unit.terminal.behind-face hidden brow cannot consume stencil or bleed over visible brow behind fringe"
             "galatea.unit.terminal.character LUT and Kitty glow preserve exact background picking across all outputs"
+            "galatea.unit.vrm.GPU MToon preserves signed shade shifts and the full ramp width"
+            "galatea.unit.vrm.GPU Studio MToon face and hair keep authored shade color in cast shadows"
+            "galatea.unit.vrm.GPU policies preserve identity, cutoff, queue order and depth across both blend alpha ranges"
+            "galatea.unit.vrm.GPU Blend overlays cast no shadow-map blockers"
+            "galatea.unit.vrm.GPU authored compositing suppresses spatial hair shadows for face, skin and eyes"
         ]
 
     let executed, skipped =

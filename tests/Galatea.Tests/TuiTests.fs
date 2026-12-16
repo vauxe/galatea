@@ -702,11 +702,20 @@ let private commands =
                             "/avatar cells"
                             "/avatar kitty"
                             "/avatar sixel"
-                            "/avatar pmx"
+                            "/avatar 3d"
                             "/avatar off"
                         ] do
                         let! result = run line
                         Expect.isTrue result.IsPreferences line
+
+                    for extension in [ ".pmx"; ".VRM" ] do
+                        let path = tmp.Write ("model" + extension) ""
+
+                        match! run ("/avatar " + path) with
+                        | CommandEffect.Preferences prefs ->
+                            Expect.equal prefs.avatarMode AvatarMode.Model3D "unified avatar mode"
+                            Expect.equal prefs.avatarModelPath (Some path) "selected local model"
+                        | _ -> failtest "avatar path"
 
                     match! run "/search answer" with
                     | CommandEffect.Search query ->
@@ -1054,6 +1063,19 @@ let private commands =
                     }
 
                 Expect.isFalse (TuiPreferences.load tmp.Root |> ok).shareShellOutput "private default"
+
+                let model =
+                    { prefs with
+                        avatarMode = AvatarMode.Model3D
+                        avatarModelPath = Some "/tmp/avatar.vrm"
+                    }
+
+                TuiPreferences.save tmp.Root model
+                Expect.equal (TuiPreferences.load tmp.Root |> ok) model "3d round trip"
+                Expect.equal (TuiPreferences.modeName model.avatarMode) "3d" "persisted key"
+                Expect.equal (TuiPreferences.model3D model |> ok).Model "/tmp/avatar.vrm" "VRM options"
+                tmp.Write "tui.json" """{"avatarMode":"pmx"}""" |> ignore
+                Expect.isError (TuiPreferences.load tmp.Root) "no legacy PMX mode"
                 TuiPreferences.save tmp.Root prefs
                 Expect.equal (TuiPreferences.load tmp.Root |> ok) prefs "round trip"
                 Expect.equal (mode (tmp.Path "tui.json")) 0o600 "private"

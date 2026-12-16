@@ -16,7 +16,7 @@ module StageRenderer =
             | Some path -> None, Some(SecondaryMotion.load model path)
             | None -> None, None
 
-        let springs = motion |> Option.filter (fun profile -> profile.Springs.Length > 0)
+        let springs = motion |> Option.filter _.HasSprings
         Animator.Evaluator(model, ?motion = springs, ?vmd = vmd)
 
     /// The native renderer validates `GALATEA_GPU_BACKEND`.

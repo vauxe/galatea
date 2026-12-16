@@ -67,6 +67,7 @@ let private portraitModel () =
             ToonTexture = -1
             First = first
             Count = 3
+            Surface = MaterialSurface.PmxInferred
             DoubleSided = false
             EdgeEnabled = true
             EdgeSize = 1.f
@@ -97,6 +98,8 @@ let private portraitModel () =
         SourceSha256 = Some(String('A', 64))
         Height = 10.f
         Bones = bones
+        Rig = RigBindings.pmx bones [||]
+        Portrait = PortraitRig.pmx bones 10.f
         Vertices = vertices.ToArray()
         Indices = Array.init vertices.Count id
         Textures = [||]
@@ -218,15 +221,50 @@ let tests =
                         { Unchecked.defaultof<GpuRaster.AvatarMaterialDesc> with
                             Region = MaterialProfile.regionCode MaterialProfile.DrawRegion.FrontFringe
                             FringeCount = 12
+                            AlphaPolicy = 4
+                            AlphaCutoff = 0.25f
+                            CullMode = 2
+                            RenderQueue = 2501
+                            ShadeColor = Vector3.One
+                            ShadeShift = -0.1f
+                            ShadeToony = 0.9f
+                            MatcapFactor = 0.7f
+                            AuthoredShading = 1
+                            AuthoredCompositing = 1
+                            OutlineMode = 3
+                            OutlineWidth = 0.005f
+                            OutlineMixed = 1
                         }
                     |]
 
                 let fields =
                     MemoryMarshal.Cast<GpuRaster.AvatarMaterialDesc, int>(material.AsSpan())
 
-                Expect.equal fields.Length 68 "272-byte material descriptor"
+                Expect.equal fields.Length 83 "332-byte material descriptor"
                 Expect.equal fields[66] 4 "region at byte 264"
                 Expect.equal fields[67] 12 "fringe index count at byte 268"
+                let bits = BitConverter.SingleToInt32Bits
+
+                Expect.sequenceEqual
+                    (fields.Slice(68).ToArray())
+                    [|
+                        4
+                        bits 0.25f
+                        2
+                        2501
+                        bits 1.f
+                        bits 1.f
+                        bits 1.f
+                        bits -0.1f
+                        bits 0.9f
+                        bits 0.7f
+                        1
+                        1
+                        3
+                        bits 0.005f
+                        1
+                    |]
+                    "authoring fields from byte 272 through 331"
             }
             test "head axes preserve roll and remove scale and shear with a stable degenerate fallback" {
                 let near actual expected =
@@ -253,12 +291,12 @@ let tests =
 
                 let rig =
                     {
-                        PortraitRig.Head = 1
-                        PortraitRig.LeftEye = 2
-                        PortraitRig.RightEye = 3
-                        PortraitRig.BothEyes = -1
-                        PortraitRig.EyeCenter = Vector3(0.f, 17.5f, 0.f)
-                        PortraitRig.HasTorso = true
+                        PortraitLandmarks.Head = 1
+                        PortraitLandmarks.LeftEye = 2
+                        PortraitLandmarks.RightEye = 3
+                        PortraitLandmarks.BothEyes = -1
+                        PortraitLandmarks.EyeCenter = Vector3(0.f, 17.5f, 0.f)
+                        PortraitLandmarks.HasTorso = true
                     }
 
                 Expect.floatClose Accuracy.medium (float (GpuRaster.headRadius 20.0f 16.872f rig)) 1.90 "normal height"
@@ -334,7 +372,15 @@ let tests =
 
                 let bones = Array.copy model.Bones
                 bones[1] <- { bones[1] with Name = "joint" }
-                let inferred = MaterialProfile.load { model with Bones = bones } None
+
+                let inferred =
+                    MaterialProfile.load
+                        { model with
+                            Bones = bones
+                            Portrait = PortraitRig.pmx bones model.Height
+                        }
+                        None
+
                 Expect.equal inferred.Materials[1].Role MaterialProfile.Role.Face "shared parent of both eyes"
 
                 bones[1] <- { bones[1] with EnglishName = "Head" }
@@ -352,7 +398,14 @@ let tests =
                         EnglishName = "Right Eye"
                     }
 
-                let translated = MaterialProfile.load { model with Bones = bones } None
+                let translated =
+                    MaterialProfile.load
+                        { model with
+                            Bones = bones
+                            Portrait = PortraitRig.pmx bones model.Height
+                        }
+                        None
+
                 Expect.equal translated.Materials[0].Role MaterialProfile.Role.Face "secondary PMX bone names"
                 Expect.equal translated.Materials[8].Role MaterialProfile.Role.Eye "secondary PMX eye"
             }
@@ -417,6 +470,56 @@ let tests =
                 Expect.equal (parts |> Array.map _.Index) [| 0 .. materials.Count - 1 |] "original material IDs"
                 Expect.equal parts[mixed].Region MaterialProfile.DrawRegion.FrontFringe "mixed hair"
                 Expect.equal parts[mixed].FringeCount 6 "fringe prefix counts indices"
+
+                let spring =
+                    { Unchecked.defaultof<SpringJoint> with
+                        Node = 4
+                    }
+
+                let chain =
+                    {
+                        Joints =
+                            [|
+                                { spring with Node = -1 }
+                                spring
+                                { spring with
+                                    Node = fixture.Bones.Length
+                                }
+                            |]
+                        ColliderGroups = [||]
+                        Center = None
+                    }
+
+                let springRig =
+                    { fixture.Rig with
+                        Springs =
+                            {
+                                Chains = [| chain |]
+                                ColliderGroups = [||]
+                            }
+                    }
+
+                let profileWithSprings bones =
+                    MaterialProfile.load
+                        { fixture with
+                            Bones = bones
+                            RigidBodies = [||]
+                            Rig = springRig
+                        }
+                        None
+
+                let vrm = profileWithSprings fixture.Bones
+                Expect.equal vrm.Materials[3].Role MaterialProfile.Role.Hair "spring joint identifies dynamic hair"
+                Expect.equal vrm.Materials[mixed].FringeCount 6 "spring membership permits fringe partition"
+
+                let core = Array.copy fixture.Bones
+                core[4] <- { core[4] with Name = "首" }
+
+                Expect.equal
+                    (profileWithSprings core).Materials[3].Role
+                    MaterialProfile.Role.Face
+                    "core spring excluded"
+
                 Expect.equal parts[mixed + 1].Region MaterialProfile.DrawRegion.FrontFringe "all fringe"
                 Expect.equal parts[mixed + 1].FringeCount 6 "entire material"
 
@@ -429,7 +532,15 @@ let tests =
                 Array.blit (order |> Array.map ((+) first)) 0 expected first order.Length
                 Expect.sequenceEqual profile.UploadIndices expected "stable prefix, suffix, winding and adjacent ranges"
                 Expect.sequenceEqual fixture.Indices original "CPU indices are unchanged"
-                let prop = MaterialProfile.load { fixture with Bones = [||] } None
+
+                let prop =
+                    MaterialProfile.load
+                        { fixture with
+                            Bones = [||]
+                            Portrait = None
+                        }
+                        None
+
                 Expect.isEmpty prop.Materials "no inferred regions without a rig"
                 Expect.sequenceEqual prop.UploadIndices original "no partition without a rig"
 
@@ -521,9 +632,9 @@ let tests =
                         }
                     |]
 
-                let linkedRig = (PortraitRig.tryFind { model with Bones = floatBones }).Value
+                let linkedRig = (PortraitRig.pmx floatBones model.Height).Value
                 Expect.floatClose Accuracy.medium (float linkedRig.EyeCenter.Y) 8.9 "linked eyes override floating 両目"
-                let fallbackRig = (PortraitRig.tryFind { model with Bones = floatBones[..2] }).Value
+                let fallbackRig = (PortraitRig.pmx floatBones[..2] model.Height).Value
                 Expect.isLessThan fallbackRig.EyeCenter.Y 9.3f "floating 両目 ignored in fallback"
             }
             test "explicit profile derives draw regions without changing shading roles or the JSON schema" {
@@ -987,6 +1098,7 @@ let tests =
                         ToonTexture = -1
                         First = first
                         Count = 6
+                        Surface = MaterialSurface.PmxInferred
                         DoubleSided = false
                         EdgeEnabled = false
                         EdgeSize = 0.f

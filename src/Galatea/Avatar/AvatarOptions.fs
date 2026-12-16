@@ -25,14 +25,17 @@ module AvatarOptions =
     let private hasExtension extension (path: string) =
         String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase)
 
+    let isModelPath path =
+        hasExtension ".pmx" path || hasExtension ".vrm" path
+
     let tryValidate options =
         result {
             do!
                 check
                     (not (String.IsNullOrWhiteSpace options.Model)
                      && Path.IsPathFullyQualified options.Model
-                     && hasExtension ".pmx" options.Model)
-                    "model: Use an absolute .pmx path."
+                     && isModelPath options.Model)
+                    "model: Use an absolute .pmx or .vrm path."
 
             return options
         }

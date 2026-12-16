@@ -173,7 +173,7 @@ type DirectorOutput =
 
 
 [<NoComparison>]
-type PmxDirective =
+type ModelDirective =
     {
         Expression: Expression
         Gaze: Vector2
@@ -557,7 +557,7 @@ module AvatarDirector =
 
             DirectorEmotion.key chosen.Emotion + "_" + suffix
 
-        // PMX uses the pose beat start to retrigger actions, including a second poke while already proud.
+        // 3D animation uses the pose beat start to retrigger actions, including a second poke while already proud.
         let poseCut =
             if chosen.Pose = PoseSlot.Proud || chosen.Emotion = DirectorEmotion.Flustered then
                 TransitionCurve.PoseCut 0.15
@@ -663,7 +663,7 @@ module AvatarDirector =
         | TransitionCurve.PoseCut _
         | TransitionCurve.SnappyCut -> 1.f, None
 
-    let toPmxDirective (output: DirectorOutput) =
+    let toModelDirective (output: DirectorOutput) =
         let cacheCue =
             output.Pose = PoseSlot.Natural && output.Emotion = DirectorEmotion.Sleepy
 

@@ -56,12 +56,15 @@ typedef struct {
 /* MaterialProfile.regionCode. A mixed FrontFringe range ends with OtherHair. */
 typedef enum { Ordinary, FaceReceiver, EyeSurface, BrowOrLash, FrontFringe, OtherHair } DrawRegion;
 
+typedef enum { Inferred, Opaque, Mask, Blend, BlendWithDepth } AlphaPolicy;
 typedef struct {
+  AlphaPolicy alpha_policy;
+  int cull_mode, render_queue, authored_compositing;
   int first, count, texture, sphere, toon, fringe_count;
   DrawRegion region;
   float diffuse[4];
   float alpha_scale, alpha_add;
-  float data[68];
+  float data[80];
   Texture roughness, normal_map, sdf_map;
   WGPUBuffer buffer;
   WGPUBindGroup group;
@@ -100,7 +103,7 @@ typedef enum { ShadowOff, ShadowSoft } ShadowMode;
 typedef enum {
   Solid, Eyes, Brows, Fringe, FringeMark, FringeDepth, FringeOverBrow,
   FringeMask, FaceShade, BrowAlpha, BrowBleed,
-  Outline, TranslucentBack, Translucent, Pick, ShadowMap
+  Outline, BlendOutline, TranslucentBack, Translucent, TranslucentBoth, DepthBlend, DepthBlendFront, DepthBlendBack, Pick, ShadowMap
 } PipelineKind;
 
 typedef struct {
@@ -131,12 +134,17 @@ static const SceneRule scene_rules[Pick] = {
   [BrowAlpha]       = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_False, 0, StencilD, WGPUStencilOperation_Replace, "brow_alpha_fragment"},
   [BrowBleed]       = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_False, StencilH | StencilD, StencilB, WGPUStencilOperation_Replace, "brow_bleed_fragment"},
   [Outline]         = {WGPUCompareFunction_Less,      WGPUOptionalBool_True,  0, 0, WGPUStencilOperation_Keep, "outline_fragment"},
+  [BlendOutline]    = {WGPUCompareFunction_Less,      WGPUOptionalBool_False, 0, 0, WGPUStencilOperation_Keep, "outline_fragment"},
+  [DepthBlend]      = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_True,  0, 0, WGPUStencilOperation_Keep, "translucent_fragment"},
+  [DepthBlendFront] = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_True,  0, 0, WGPUStencilOperation_Keep, "translucent_fragment"},
+  [DepthBlendBack]  = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_True,  0, 0, WGPUStencilOperation_Keep, "translucent_fragment"},
+  [TranslucentBoth] = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_False, 0, 0, WGPUStencilOperation_Keep, "translucent_fragment"},
   [TranslucentBack] = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_False, 0, 0, WGPUStencilOperation_Keep, "translucent_fragment"},
   [Translucent]     = {WGPUCompareFunction_LessEqual, WGPUOptionalBool_False, 0, 0, WGPUStencilOperation_Keep, "translucent_fragment"},
 };
 
 typedef struct {
-  WGPURenderPipeline cutout, cutout_cull, opaque, opaque_cull;
+  WGPURenderPipeline cutout, cutout_cull, opaque, opaque_cull, cutout_front, opaque_front;
 } SurfacePipelines;
 
 struct Renderer {
@@ -168,6 +176,7 @@ struct Renderer {
   size_t studio_size;
   Texture *textures;
   Material *materials;
+  int draw_order[UINT8_MAX], order_dirty, authored_compositing;
   Texture color, picking, depth, geometry, spatial_hdr;
   Texture bloom_down[BLOOM_LEVELS], bloom_up[BLOOM_LEVELS];
   Texture color_msaa, depth_msaa;
@@ -332,7 +341,10 @@ static void free_texture(Texture *t) {
 static WGPURenderPipeline pipeline_variant(Renderer *, WGPUShaderModule, PipelineKind, WGPUCullMode, int);
 
 static SurfacePipelines surface_pipelines(Renderer *r, WGPUShaderModule module, PipelineKind kind) {
+  int front = kind == Solid || kind == ShadowMap || kind == Pick;
   return (SurfacePipelines){
+    .cutout_front = front ? pipeline_variant(r, module, kind, WGPUCullMode_Front, 0) : NULL,
+    .opaque_front = front ? pipeline_variant(r, module, kind, WGPUCullMode_Front, 1) : NULL,
     .cutout = pipeline_variant(r, module, kind, WGPUCullMode_None, 0),
     .cutout_cull = pipeline_variant(r, module, kind, WGPUCullMode_Back, 0),
     .opaque = pipeline_variant(r, module, kind, WGPUCullMode_None, 1),
@@ -341,6 +353,8 @@ static SurfacePipelines surface_pipelines(Renderer *r, WGPUShaderModule module, 
 }
 
 static void drop_surfaces(SurfacePipelines *p) {
+  DROP(RenderPipeline, p->cutout_front);
+  DROP(RenderPipeline, p->opaque_front);
   DROP(RenderPipeline, p->cutout);
   DROP(RenderPipeline, p->cutout_cull);
   DROP(RenderPipeline, p->opaque);
@@ -348,7 +362,8 @@ static void drop_surfaces(SurfacePipelines *p) {
 }
 
 static WGPURenderPipeline surface_variant(const SurfacePipelines *p, const Material *m, int opaque) {
-  int cull = m->data[8] == 0.f;
+  if (m->cull_mode == 1 && p->opaque_front) return opaque ? p->opaque_front : p->cutout_front;
+  int cull = m->cull_mode == 2;
   return opaque ? (cull ? p->opaque_cull : p->opaque) : (cull ? p->cutout_cull : p->cutout);
 }
 
@@ -365,7 +380,7 @@ static int prepare_shadow(Renderer *r, ShadowMode mode) {
   SurfacePipelines pipelines = {0};
   if (mode == ShadowSoft) pipelines = surface_pipelines(r, r->shadow_shader, ShadowMap);
   int complete = next.view && raw.view &&
-      (mode == ShadowOff || (pipelines.cutout && pipelines.cutout_cull && pipelines.opaque && pipelines.opaque_cull));
+      (mode == ShadowOff || (pipelines.cutout_front && pipelines.opaque_front && pipelines.cutout && pipelines.cutout_cull && pipelines.opaque && pipelines.opaque_cull));
   if (!complete || atomic_load(&r->lifecycle.failed)) {
     drop_surfaces(&pipelines);
     free_texture(&raw);
@@ -595,7 +610,7 @@ static WGPURenderPipeline pipeline_variant(Renderer *r, WGPUShaderModule module,
   const SceneRule *rule = kind < Pick ? &scene_rules[kind] : NULL;
   d.layout = kind == ShadowMap ? r->shadow_layout : r->scene_layout;
   d.vertex.module = module;
-  d.vertex.entryPoint = S(kind == Outline ? "outline_vertex" : kind == ShadowMap ? "shadow_vertex" :
+  d.vertex.entryPoint = S((kind == Outline || kind == BlendOutline) ? "outline_vertex" : kind == ShadowMap ? "shadow_vertex" :
                           kind == FringeMask ? "fringe_shadow_vertex" : "scene_vertex");
   WGPUVertexAttribute attributes[4] = {WGPU_VERTEX_ATTRIBUTE_INIT,
                                        WGPU_VERTEX_ATTRIBUTE_INIT,
@@ -610,7 +625,7 @@ static WGPURenderPipeline pipeline_variant(Renderer *r, WGPUShaderModule module,
   }
   WGPUVertexBufferLayout vertex = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
   vertex.arrayStride = VERTEX_STRIDE;
-  vertex.attributeCount = kind == Outline ? 4 : 3;
+  vertex.attributeCount = kind == ShadowMap || kind == FringeMask ? 3 : 4;
   vertex.attributes = attributes;
   d.vertex.bufferCount = 1;
   d.vertex.buffers = &vertex;
@@ -689,7 +704,7 @@ static WGPUPipelineLayout scene_layout(Renderer *r, int shadows) {
   material[0].texture.viewDimension = WGPUTextureViewDimension_2D;
   material[1].sampler.type = WGPUSamplerBindingType_Filtering;
   material[2].buffer.type = WGPUBufferBindingType_Uniform;
-  material[2].buffer.minBindingSize = 272;
+  material[2].buffer.minBindingSize = sizeof(((Material *)0)->data);
   for (int i = 3; i < 8; i++) {
     material[i].texture.sampleType = WGPUTextureSampleType_Float;
     material[i].texture.viewDimension = WGPUTextureViewDimension_2D;
@@ -1024,8 +1039,8 @@ API Renderer *avatar_gpu_create_from_assets_v4(const AvatarAsset *assets, int as
   for (int i = Solid; i <= FringeOverBrow; i++)
     r->surfaces[i] = surface_pipelines(r, module, (PipelineKind)i);
   for (int i = FringeMask; i < Pick; i++) {
-    WGPUCullMode cull = (i == Outline || i == TranslucentBack) ? WGPUCullMode_Front :
-                        (i == BrowBleed || i == Translucent) ? WGPUCullMode_Back : WGPUCullMode_None;
+    WGPUCullMode cull = (i == Outline || i == BlendOutline || i == TranslucentBack || i == DepthBlendFront) ? WGPUCullMode_Front :
+                        (i == BrowBleed || i == Translucent || i == DepthBlendBack) ? WGPUCullMode_Back : WGPUCullMode_None;
     r->overlays[i] = pipeline_variant(r, module, (PipelineKind)i, cull, 0);
   }
   r->picking_pipelines = surface_pipelines(r, module, Pick);
@@ -1517,10 +1532,21 @@ typedef struct AvatarMaterialDesc {
   int first, count, texture, sphere, sphere_mode, toon, profiled;
   float diffuse[4], pmx[7], surface[8], pbr[8], layers[8], shade[8], anime[16];
   int region, fringe_count;
+  int alpha_policy;
+  float alpha_cutoff;
+  int cull_mode, render_queue;
+  float shade_color[3], shade_shift, shade_toony, matcap_factor;
+  int authored_shading, authored_compositing, outline_mode;
+  float outline_width;
+  int outline_mixed;
 } AvatarMaterialDesc;
-_Static_assert(sizeof(AvatarMaterialDesc) == 272, "Avatar material ABI layout");
+_Static_assert(sizeof(AvatarMaterialDesc) == 332, "Avatar material ABI layout");
 _Static_assert(offsetof(AvatarMaterialDesc, region) == 264, "DrawRegion offset");
 _Static_assert(offsetof(AvatarMaterialDesc, fringe_count) == 268, "FringeCount offset");
+
+_Static_assert(offsetof(AvatarMaterialDesc, alpha_policy) == 272, "AlphaPolicy offset");
+_Static_assert(offsetof(AvatarMaterialDesc, shade_color) == 288, "ShadeColor offset");
+_Static_assert(offsetof(AvatarMaterialDesc, outline_mixed) == 328, "OutlineMixed offset");
 
 API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *desc) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
@@ -1531,15 +1557,23 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   if (index < 0 || index >= r->material_count || first < 0 || count < 0 ||
       first > r->index_count - count || tex < -1 || tex >= r->texture_count)
     return fail(r, "Invalid material range.");
+  if (desc->alpha_policy < Inferred || desc->alpha_policy > BlendWithDepth ||
+      desc->cull_mode < 0 || desc->cull_mode > 2 || desc->outline_mode < 0 || desc->outline_mode > 3 ||
+      !isfinite(desc->alpha_cutoff) || desc->alpha_cutoff < 0 || desc->alpha_cutoff > 1 ||
+      !isfinite(desc->shade_shift) || !isfinite(desc->shade_toony) || !isfinite(desc->matcap_factor) ||
+      !isfinite(desc->outline_width) || desc->outline_width < 0)
+    return fail(r, "Invalid material policy or shading parameters.");
+  for (int i = 0; i < 3; i++)
+    if (!isfinite(desc->shade_color[i])) return fail(r, "Invalid shade color.");
   if (desc->region < Ordinary || desc->region > OtherHair ||
       desc->fringe_count < 0 || desc->fringe_count > count || desc->fringe_count % 3 ||
       (desc->region == FrontFringe) != (desc->fringe_count > 0))
     return fail(r, "Invalid material draw region or fringe range.");
   if (sphere< -1 || sphere>=r->texture_count || toon< -1 || toon>=r->texture_count || mode<0 || mode>2)
-    return fail(r,"Invalid PMX material or texture reference.");
+    return fail(r,"Invalid model material or texture reference.");
   for (int i=0;i<7;i++)
     if (!isfinite(values[i]) || values[i]<0 || (i!=3 && values[i]>1))
-      return fail(r,"Invalid PMX color or specular exponent.");
+      return fail(r,"Invalid material color or specular exponent.");
   for (int i=0;i<8;i++)
     if (!isfinite(surface[i]) || surface[i]<0 || surface[i]>(i==2?4.f:1.f) ||
         (i==0 && surface[i]!=0.f && surface[i]!=1.f))
@@ -1572,6 +1606,11 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
       if (!isfinite(values[i])) return fail(r, "Anime material parameters must be finite.");
   }
   Material *m = &r->materials[index];
+  m->alpha_policy = (AlphaPolicy)desc->alpha_policy;
+  m->render_queue = desc->render_queue;
+  m->cull_mode = desc->cull_mode;
+  m->authored_compositing = desc->authored_compositing;
+  r->order_dirty = 1;
   m->first = first;
   m->count = count;
   m->region = (DrawRegion)desc->region;
@@ -1584,7 +1623,7 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   free_texture(&m->normal_map);
   free_texture(&m->sdf_map);
   memcpy(m->diffuse, diffuse, 16);
-  float data[68] = {0};
+  float data[80] = {0};
   data[0] = srgb_decode(diffuse[0]);
   data[1] = srgb_decode(diffuse[1]);
   data[2] = srgb_decode(diffuse[2]);
@@ -1593,6 +1632,16 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   data[7] = 1.f;    /* default selfShadow = 1.0 */
   data[12] = 1.f;
   data[60] = 1.f; data[61] = 1.f; data[62] = 1.f; data[63] = diffuse[3];
+  data[68] = (float)desc->alpha_policy;
+  data[69] = desc->alpha_cutoff;
+  data[70] = (float)desc->authored_shading;
+  data[71] = desc->matcap_factor;
+  data[72] = desc->shade_shift;
+  data[73] = desc->shade_toony;
+  data[74] = (float)desc->outline_mode;
+  data[75] = desc->outline_width;
+  memcpy(data + 76, desc->shade_color, sizeof(desc->shade_color));
+  data[79] = (float)desc->outline_mixed;
   memcpy(m->data, data, sizeof(data));
   values = desc->pmx;
   for (int i = 0; i < 3; i++) {
@@ -2094,10 +2143,27 @@ static void draw_range(SceneDraw *draw, WGPURenderPipeline pipeline, const Mater
   wgpuRenderPassEncoderDrawIndexed(draw->pass, (uint32_t)count, 1, (uint32_t)first, 0, 0);
 }
 
+/* Only sort the indirection. Material slots are also morph targets and picking IDs. */
+static void sort_materials(Renderer *r) {
+  r->authored_compositing = 0;
+  for (int i = 0; i < r->material_count; i++) {
+    const Material *m = &r->materials[i];
+    int j = i;
+    while (j > 0 && r->materials[r->draw_order[j-1]].render_queue > m->render_queue) {
+      r->draw_order[j] = r->draw_order[j-1];
+      j--;
+    }
+    r->draw_order[j] = i;
+    r->authored_compositing |= m->authored_compositing;
+  }
+  r->order_dirty = 0;
+}
+
 static void draw_surfaces(Renderer *r, SceneDraw *draw, PipelineKind kind, DrawRegion region, uint32_t reference) {
   wgpuRenderPassEncoderSetStencilReference(draw->pass, reference);
   for (int i = 0; i < r->material_count; i++) {
     const Material *m = &r->materials[i];
+    if (m->alpha_policy != Inferred) continue;
     int first = m->first, count = m->count;
     if (region == Ordinary) {
       if (m->region != Ordinary && m->region != OtherHair && m->region != FrontFringe) continue;
@@ -2121,12 +2187,12 @@ static void draw_surfaces(Renderer *r, SceneDraw *draw, PipelineKind kind, DrawR
 typedef enum { NoFringe, FringeOnly, FringeWithShadow } FringeMode;
 
 static FringeMode fringe_mode(const Renderer *r, float head_radius) {
-  if (head_radius <= 0.f) return NoFringe;
+  if (r->authored_compositing || head_radius <= 0.f) return NoFringe;
   int caster = 0, receiver = 0;
   for (int i = 0; i < r->material_count; i++) {
     const Material *m = &r->materials[i];
-    if (m->fringe_count && material_visible(r, m, 0.5f, INFINITY)) caster = 1;
-    if (m->region == FaceReceiver && material_visible(r, m, 0.995f, INFINITY)) receiver = 1;
+    if (m->alpha_policy == Inferred && m->fringe_count && material_visible(r, m, 0.5f, INFINITY)) caster = 1;
+    if (m->alpha_policy == Inferred && m->region == FaceReceiver && material_visible(r, m, 0.995f, INFINITY)) receiver = 1;
     if (caster && receiver) break;
   }
   if (!caster) return NoFringe;
@@ -2135,6 +2201,10 @@ static FringeMode fringe_mode(const Renderer *r, float head_radius) {
 
 static uint32_t fit_mode(const Renderer *r) {
   return r->output_kind <= Pixel ? r->output_kind : Chars;
+}
+
+static int has_outline(const Renderer *r, const Material *m) {
+  return fit_mode(r) == Chars && m->count && m->data[10] > 0.f && m->data[11] > 0.f && m->data[74] != 1.f;
 }
 
 static void draw_scene(Renderer *r, WGPURenderPassEncoder pass, FringeMode fringe) {
@@ -2146,12 +2216,12 @@ static void draw_scene(Renderer *r, WGPURenderPassEncoder pass, FringeMode fring
     wgpuRenderPassEncoderSetStencilReference(pass, StencilF | StencilS);
     for (int i = 0; i < r->material_count; i++) {
       Material *m = &r->materials[i];
-      if (m->fringe_count && material_visible(r, m, 0.5f, INFINITY))
+      if (m->alpha_policy == Inferred && m->fringe_count && material_visible(r, m, 0.5f, INFINITY))
         draw_range(&draw, r->overlays[FringeMask], m, m->first, m->fringe_count);
     }
     for (int i = 0; i < r->material_count; i++) {
       Material *m = &r->materials[i];
-      if (m->region == FaceReceiver && material_visible(r, m, 0.995f, INFINITY))
+      if (m->alpha_policy == Inferred && m->region == FaceReceiver && material_visible(r, m, 0.995f, INFINITY))
         draw_range(&draw, r->overlays[FaceShade], m, m->first, m->count);
     }
   }
@@ -2162,7 +2232,7 @@ static void draw_scene(Renderer *r, WGPURenderPassEncoder pass, FringeMode fring
   wgpuRenderPassEncoderSetStencilReference(pass, StencilD);
   for (int i = 0; i < r->material_count; i++) {
     Material *m = &r->materials[i];
-    if (m->region == BrowOrLash && material_visible(r, m, 0.05f, 0.995f))
+    if (m->alpha_policy == Inferred && m->region == BrowOrLash && material_visible(r, m, 0.05f, 0.995f))
       draw_range(&draw, r->overlays[BrowAlpha], m, m->first, m->count);
   }
 
@@ -2170,7 +2240,7 @@ static void draw_scene(Renderer *r, WGPURenderPassEncoder pass, FringeMode fring
   if (fringe != NoFringe) {
     for (int i = 0; i < r->material_count; i++) {
       Material *m = &r->materials[i];
-      if (m->region == BrowOrLash && m->data[24] > 0.f && material_visible(r, m, 0.05f, INFINITY)) {
+      if (m->alpha_policy == Inferred && m->region == BrowOrLash && m->data[24] > 0.f && material_visible(r, m, 0.05f, INFINITY)) {
         has_bleed = 1;
         break;
       }
@@ -2182,7 +2252,7 @@ static void draw_scene(Renderer *r, WGPURenderPassEncoder pass, FringeMode fring
     wgpuRenderPassEncoderSetStencilReference(pass, StencilH | StencilD | StencilB);
     for (int i = 0; i < r->material_count; i++) {
       Material *m = &r->materials[i];
-      if (m->region == BrowOrLash && m->data[24] > 0.f && material_visible(r, m, 0.05f, INFINITY))
+      if (m->alpha_policy == Inferred && m->region == BrowOrLash && m->data[24] > 0.f && material_visible(r, m, 0.05f, INFINITY))
         draw_range(&draw, r->overlays[BrowBleed], m, m->first, m->count);
     }
   }
@@ -2193,17 +2263,35 @@ static void draw_scene(Renderer *r, WGPURenderPassEncoder pass, FringeMode fring
     draw_surfaces(r, &draw, FringeOverBrow, FrontFringe, StencilB);
   }
 
+  /* Authored depth writers share one queue, independent of inferred shading roles. */
+  wgpuRenderPassEncoderSetStencilReference(pass, StencilO);
+  for (int i = 0; i < r->material_count; i++) {
+    const Material *m = &r->materials[r->draw_order[i]];
+    if (!m->count || m->alpha_policy == Inferred || m->alpha_policy == Blend) continue;
+    WGPURenderPipeline pipeline = m->alpha_policy == BlendWithDepth ?
+        r->overlays[DepthBlend + m->cull_mode] :
+        surface_variant(&r->surfaces[Solid], m, m->alpha_policy == Opaque);
+    draw_range(&draw, pipeline, m, m->first, m->count);
+  }
+
   /* Pixel and Braille construct their own silhouette from the picking matte. */
   if (fit_mode(r) == Chars) {
     for (int i = 0; i < r->material_count; i++) {
-      Material *m = &r->materials[i];
-      if (m->data[10] > 0.f && m->data[11] > 0.f && material_visible(r, m, 0.995f, INFINITY))
-        draw_range(&draw, r->overlays[Outline], m, m->first, m->count);
+      Material *m = &r->materials[r->draw_order[i]];
+      if (m->alpha_policy == Blend || !has_outline(r, m)) continue;
+      if (m->alpha_policy == Inferred && !material_visible(r, m, 0.995f, INFINITY)) continue;
+      draw_range(&draw, r->overlays[Outline], m, m->first, m->count);
     }
   }
-  /* Authored PMX order, backfaces then frontfaces per double-sided material. */
   for (int i = 0; i < r->material_count; i++) {
-    Material *m = &r->materials[i];
+    Material *m = &r->materials[r->draw_order[i]];
+    if (m->alpha_policy == Blend && m->count) {
+      if (has_outline(r, m)) draw_range(&draw, r->overlays[BlendOutline], m, m->first, m->count);
+      PipelineKind kind = m->cull_mode == 0 ? TranslucentBoth : m->cull_mode == 1 ? TranslucentBack : Translucent;
+      draw_range(&draw, r->overlays[kind], m, m->first, m->count);
+    }
+    if (m->alpha_policy != Inferred) continue;
+    /* Keep inferred backfaces before frontfaces per double-sided material. */
     if (m->region == BrowOrLash || !material_visible(r, m, 0.00392f, 0.995f)) continue;
     if (m->data[8] != 0.f)
       draw_range(&draw, r->overlays[TranslucentBack], m, m->first, m->count);
@@ -2323,8 +2411,9 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
   frame.head[3] = descriptor->head_radius;
   memcpy(frame.head_forward, descriptor->head_forward, sizeof(descriptor->head_forward));
   memcpy(frame.head_up, descriptor->head_up, sizeof(descriptor->head_up));
+  if (r->order_dirty) sort_materials(r);
   FringeMode fringe = fringe_mode(r, descriptor->head_radius);
-  frame.head_up[3] = fringe == FringeWithShadow ? 1.f : 0.f;
+  frame.head_up[3] = r->authored_compositing ? 2.f : fringe == FringeWithShadow ? 1.f : 0.f;
   memcpy(frame.post, r->post, sizeof(frame.post));
   uint32_t kind = output_mode < 2 && r->output_kind >= Kitty ? Chars : r->output_kind;
   uint32_t flags = (kind << OUTPUT_SHIFT) | (r->software_adapter ? FLAG_SOFTWARE : 0u);
@@ -2376,11 +2465,11 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
     int group1_bound = 0;
     for (int i = 0; i < r->material_count; i++) {
       Material *m = &r->materials[i];
-      if (m->count <= 0 || !m->group) continue;
+      if (m->count <= 0 || !m->group || m->alpha_policy == Blend) continue;
       float lo, hi;
       material_alpha_bounds(r, m, &lo, &hi);
-      if (hi < 0.5f - 0.00001f) continue;
-      int opaque = lo >= 0.5f;
+      if (m->alpha_policy == Inferred && hi < 0.5f - 0.00001f) continue;
+      int opaque = m->alpha_policy == Opaque || (m->alpha_policy == Inferred && lo >= 0.5f);
       WGPURenderPipeline want = surface_variant(&r->shadow_pipelines, m, opaque);
       if (want != cur_pipe) {
         wgpuRenderPassEncoderSetPipeline(shadow_draw, want);
@@ -2458,8 +2547,9 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
       if (m->count <= 0) continue;
       float lo, hi;
       material_alpha_bounds(r, m, &lo, &hi);
-      if (hi < 0.15f - 0.00001f) continue;
-      WGPURenderPipeline want = surface_variant(&r->picking_pipelines, m, lo > 0.1501f);
+      if (m->alpha_policy == Inferred && hi < 0.15f - 0.00001f) continue;
+      WGPURenderPipeline want = surface_variant(&r->picking_pipelines, m,
+          m->alpha_policy == Opaque || (m->alpha_policy == Inferred && lo > 0.1501f));
       if (want != cur_pipe) {
         wgpuRenderPassEncoderSetPipeline(draw, want);
         cur_pipe = want;

@@ -442,7 +442,7 @@ module internal WorkerProcess =
                         reraise ()
 
     let private create options =
-        let model = Model.load options.Model
+        let model = ModelLoader.load options.Model
         let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
         let height = model.Height
         let pngScratch = new PngScratch()

@@ -44,45 +44,46 @@ module Animator =
             Quaternion.Normalize(Quaternion(axis * sin halfAngle, cos halfAngle))
 
     /// One render worker owns this evaluator and its reusable scratch arrays.
-    type Evaluator internal (rig: RuntimeRig, ?motion: SecondaryMotion.Profile, ?vmd: Vmd.Clip) =
+    type Evaluator internal (rig: RuntimeRig, ?motion: SecondaryMotion.Source, ?vmd: Vmd.Clip) =
         let bones = rig.Bones
         let morphs = rig.Morphs
 
-        let boneIndex name =
-            bones |> Array.tryFindIndex (fun b -> b.Name = name) |> Option.defaultValue -1
+        let h = rig.Bindings.Humanoid
+        let e = rig.Bindings.Expressions
+        let chest = if h.UpperChest >= 0 then h.UpperChest else h.Chest
 
-        let morphIndex name =
-            morphs |> Array.tryFindIndex (fun m -> m.Name = name) |> Option.defaultValue -1
+        // Project onto the torso plane so forward reach does not flatten the measured rest angle.
+        let armRoll side upper lower =
+            if upper < 0 || lower < 0 then
+                0.f
+            else
+                let direction a b fallback =
+                    if a < 0 || b < 0 then
+                        fallback
+                    else
+                        let v = bones[b].Position - bones[a].Position
 
-        let leftShoulder = boneIndex "左肩"
-        let rightShoulder = boneIndex "右肩"
-        let leftArm = boneIndex "左腕"
-        let rightArm = boneIndex "右腕"
-        let leftElbow = boneIndex "左ひじ"
-        let rightElbow = boneIndex "右ひじ"
-        let leftWrist = boneIndex "左手首"
-        let rightWrist = boneIndex "右手首"
-        let lowerBody = boneIndex "下半身"
-        let upperBody = boneIndex "上半身"
-        let upperBody2 = boneIndex "上半身2"
-        let neck = boneIndex "首"
-        let head = boneIndex "頭"
-        let eyes = boneIndex "両目"
-        let leftEye = boneIndex "左目"
-        let rightEye = boneIndex "右目"
-        let blinkMorph = morphIndex "まばたき"
-        let grinMorph = morphIndex "にこり"
-        let happyMouthMorph = morphIndex "わらい口"
-        let surpriseMorph = morphIndex "びっくり"
-        let mouthOMorph = morphIndex "お"
-        let troubledMorph = morphIndex "困る"
-        let calmMorph = morphIndex "なごみ"
-        let blushMorph = morphIndex "照れ"
-        let shyMouthMorph = morphIndex "ω"
-        let mouthAMorph = morphIndex "あ"
-        let mouthIMorph = morphIndex "い"
-        let mouthUMorph = morphIndex "う"
-        let mouthEMorph = morphIndex "え"
+                        if v.LengthSquared() < 1e-8f then
+                            fallback
+                        else
+                            Vector3.Normalize v
+
+                let up = direction h.Hips h.Neck Vector3.UnitY
+                let lateral = direction h.RightUpperArm h.LeftUpperArm Vector3.UnitX
+                let across = lateral - up * Vector3.Dot(lateral, up)
+                let arm = bones[lower].Position - bones[upper].Position
+                let outward = side * Vector3.Dot(arm, across) / max 1e-6f (across.Length())
+                let angle = atan2 (-Vector3.Dot(arm, up)) outward
+                let degree = MathF.PI / 180.f
+
+                if outward > 1e-5f && abs angle < 20.f * degree then
+                    side * (angle - 38.f * degree)
+                else
+                    0.f
+
+        let leftRoll = armRoll 1.f h.LeftUpperArm h.LeftLowerArm
+        let rightRoll = armRoll -1.f h.RightUpperArm h.RightLowerArm
+        let defaults = morphs |> Array.map _.DefaultWeight
 
         let rotations = Array.create bones.Length Quaternion.Identity
         let translations = Array.zeroCreate<Vector3> bones.Length
@@ -380,9 +381,7 @@ module Animator =
                     updateSliceFk postSlice
 
         let secondary =
-            motion
-            |> Option.map (fun profile ->
-                SecondaryMotion.Solver(bones, rig.Height, rig.RigidBodies, rig.Joints, profile, order))
+            motion |> Option.map (fun source -> SecondaryMotion.Solver(rig, source, order))
 
         let needsPrimarySkin =
             match secondary with
@@ -454,7 +453,7 @@ module Animator =
 
             Array.Fill(rotations, Quaternion.Identity)
             Array.Clear translations
-            Array.Clear weights
+            Array.Copy(defaults, weights, weights.Length)
 
             let bone i x y z =
                 if i >= 0 then
@@ -486,47 +485,47 @@ module Animator =
                     * (blend (0.016f * breath phase) (-0.026f + 0.026f * sleepBreath phase)
                        + 0.025f * inhale)
 
-                bone leftShoulder (blend 0.f 0.025f) 0.f (shoulder -1.f -0.17)
-                bone rightShoulder (blend 0.f 0.032f) 0.f (shoulder 1.f -0.32)
+                bone h.LeftShoulder (blend 0.f 0.025f) 0.f (shoulder -1.f -0.17)
+                bone h.RightShoulder (blend 0.f 0.032f) 0.f (shoulder 1.f -0.32)
 
                 bone
-                    leftArm
+                    h.LeftUpperArm
                     (blend (0.025f + 0.025f * oscillate 0.8 0.) 0.06f)
                     (blend (0.018f * breath -0.26) 0.035f)
-                    (blend (-0.76f + 0.04f * sway) -0.81f + 0.18f * danceTurn)
+                    (blend (-0.76f + 0.04f * sway) -0.81f + 0.18f * danceTurn + leftRoll)
 
                 bone
-                    rightArm
+                    h.RightUpperArm
                     (blend (0.015f + 0.02f * oscillate 0.8 0.5) 0.045f - 0.12f * wave)
                     (blend (-0.016f * breath -0.4) -0.024f - 0.18f * wave)
-                    (blend (0.8f + 0.03f * sway) 0.82f - 0.92f * wave - 0.35f * danceTurn)
+                    (blend (0.8f + 0.03f * sway) 0.82f - 0.92f * wave - 0.35f * danceTurn + rightRoll)
 
-                bone leftElbow (blend (-0.12f - 0.018f * breath -0.35) -0.20f) 0.f -0.08f
+                bone h.LeftLowerArm (blend (-0.12f - 0.018f * breath -0.35) -0.20f) 0.f -0.08f
 
                 bone
-                    rightElbow
+                    h.RightLowerArm
                     (blend (-0.09f - 0.015f * breath -0.48) -0.17f - 0.32f * wave)
                     (-0.22f * wave)
                     (0.08f - 1.12f * wave)
 
-                bone leftWrist (blend (0.012f * breath -0.48) 0.025f) 0.f (blend (-0.012f * sway) -0.02f)
+                bone h.LeftHand (blend (0.012f * breath -0.48) 0.025f) 0.f (blend (-0.012f * sway) -0.02f)
 
                 bone
-                    rightWrist
+                    h.RightHand
                     (blend (-0.012f * breath -0.61) 0.022f)
                     (0.32f * wristWave)
                     (blend (0.014f * sway) 0.018f + 0.18f * wristWave)
 
-                bone lowerBody 0.f (-0.016f * sway * awake - 0.05f * danceTurn) (-0.009f * sway * awake)
+                bone h.Hips 0.f (-0.016f * sway * awake - 0.05f * danceTurn) (-0.009f * sway * awake)
 
                 bone
-                    upperBody
+                    h.Spine
                     (blend (0.022f * breath 0.) (0.056f - 0.024f * sleepBreath 0.) - 0.034f * inhale)
                     (blend (0.022f * sway) (0.006f * sleepSway) + 0.12f * danceTurn)
                     (blend (0.014f * sway) (0.008f * sleepSway) + 0.06f * danceTurn)
 
                 bone
-                    upperBody2
+                    chest
                     (blend (0.013f * breath -0.14) (0.039f - 0.018f * sleepBreath -0.16)
                      - 0.025f * inhale)
                     (-0.006f * sway * awake + 0.04f * danceFollow)
@@ -541,14 +540,14 @@ module Animator =
                 let headBlend a b = a * (1.f - headSleep) + b * headSleep
 
                 bone
-                    neck
+                    h.Neck
                     (headBlend (0.012f * oscillate 0.9 0. - state.Gaze.Y * 0.1f) (0.10f + 0.014f * sleepBreath -0.4)
                      + 0.12f * nod * sin (elapsed * 7.f))
                     (headBlend (state.Gaze.X * 0.14f + 0.008f * sway) 0.016f)
                     (headBlend (-0.009f * sway) -0.044f - 0.014f * welcomeTilt)
 
                 bone
-                    head
+                    h.Head
                     (headBlend (-0.009f * breath -0.25) (0.13f + 0.009f * sleepBreath -0.6))
                     (headBlend (state.Gaze.X * 0.08f) -0.018f)
                     (headBlend (0.014f * sway) -0.071f + 0.035f * wave - 0.027f * welcomeTilt)
@@ -560,11 +559,12 @@ module Animator =
                         ((state.Gaze.X * 0.1f + microGazeX) * awake)
                         0.f
 
-                if eyes >= 0 then
-                    gaze eyes
-                else
-                    gaze leftEye
-                    gaze rightEye
+                match rig.Bindings.Gaze with
+                | GazeMode.Bone when h.BothEyes >= 0 -> gaze h.BothEyes
+                | GazeMode.Bone ->
+                    gaze h.LeftEye
+                    gaze h.RightEye
+                | GazeMode.Expression -> ()
 
             match vmd with
             | Some clip -> Vmd.evaluate clip t rotations translations weights
@@ -608,7 +608,18 @@ module Animator =
             let blink =
                 max (lidBase + (1.f - lidBase) * idleBlink) (0.72f * wakePulse 0.88f 0.95f 1.06f)
 
-            morph blinkMorph blink
+            if e.Blink >= 0 then
+                morph e.Blink blink
+            else
+                morph e.BlinkLeft blink
+                morph e.BlinkRight blink
+
+            if rig.Bindings.Gaze = GazeMode.Expression && not vmdDrivesBones then
+                let gaze = state.Gaze * awake
+                morph e.LookLeft (-gaze.X)
+                morph e.LookRight gaze.X
+                morph e.LookUp gaze.Y
+                morph e.LookDown (-gaze.Y)
 
             let wakeWarmth =
                 if state.Expression = Expression.Neutral then
@@ -629,22 +640,22 @@ module Animator =
                 if i >= 0 then
                     expressionTargets[i] <- weight
 
-            target grinMorph grin
+            target e.Happy grin
 
             match state.Expression with
-            | Expression.Neutral -> target calmMorph (0.25f * sleep + (if grinMorph < 0 then wakeWarmth else 0.f))
-            | Expression.Happy -> target happyMouthMorph 0.35f
+            | Expression.Neutral -> target e.Relaxed (0.25f * sleep + (if e.Happy < 0 then wakeWarmth else 0.f))
+            | Expression.Happy -> target e.HappyMouth 0.35f
             | Expression.Surprise ->
-                target surpriseMorph 0.8f
-                target mouthOMorph 0.45f
+                target e.Surprise 0.8f
+                target e.MouthO 0.45f
             | Expression.Shy ->
-                target troubledMorph 0.5f
-                target calmMorph 0.3f
-                target blushMorph 0.75f
-                target shyMouthMorph 0.2f
+                target e.Sad 0.5f
+                target e.Relaxed 0.3f
+                target e.Shy 0.75f
+                target e.ShyMouth 0.2f
             | Expression.Troubled ->
-                target troubledMorph 0.65f
-                target calmMorph 0.15f
+                target e.Sad 0.65f
+                target e.Relaxed 0.15f
 
             for i = 0 to expressionWeights.Length - 1 do
                 expressionWeights[i] <-
@@ -653,16 +664,16 @@ module Animator =
                     else
                         expressionWeights[i] + (expressionTargets[i] - expressionWeights[i]) * alpha
                 // Troubled must never inherit a lingering blush from Shy.
-                if i = blushMorph && state.Expression = Expression.Troubled then
+                if i = e.Shy && state.Expression = Expression.Troubled then
                     expressionWeights[i] <- 0.f
 
                 let eyelid =
-                    if i = surpriseMorph || (i = calmMorph && state.Expression <> Expression.Neutral) then
+                    if i = e.Surprise || (i = e.Relaxed && state.Expression <> Expression.Neutral) then
                         1.f - blink
                     else
                         1.f
 
-                let mouth = i = happyMouthMorph || i = mouthOMorph || i = shyMouthMorph
+                let mouth = i = e.HappyMouth || i = e.MouthO || i = e.ShyMouth
 
                 if not (mouth && speaking) then
                     morph i (expressionWeights[i] * eyelid)
@@ -672,10 +683,10 @@ module Animator =
                 let envI = max 0.f (oscillate 7.9 1.3)
                 let envU = max 0.f (oscillate 5.3 2.4)
                 let envE = max 0.f (oscillate 9.1 0.7)
-                morph mouthAMorph (0.08f + 0.40f * envA)
-                morph mouthIMorph (0.18f * envI)
-                morph mouthUMorph (0.14f * envU)
-                morph mouthEMorph (0.12f * envE)
+                morph e.MouthA (0.08f + 0.40f * envA)
+                morph e.MouthI (0.18f * envI)
+                morph e.MouthU (0.14f * envU)
+                morph e.MouthE (0.12f * envE)
 
             expandGroupMorphs ()
 
@@ -725,7 +736,7 @@ module Animator =
 
             struct (locals, world, skin)
 
-        new(model: Model, ?motion: SecondaryMotion.Profile, ?vmd: Vmd.Clip) =
+        new(model: Model, ?motion: SecondaryMotion.Source, ?vmd: Vmd.Clip) =
             Evaluator(RuntimeRig.ofModel model, ?motion = motion, ?vmd = vmd)
 
         member _.Reset() =

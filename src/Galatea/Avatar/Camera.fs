@@ -20,7 +20,7 @@ module Camera =
 
     /// A fixed rest-pose landmark prevents camera shake from blinking and speech.
     let faceAnchor (model: Model) =
-        match PortraitRig.tryFind model with
+        match model.Portrait with
         | Some rig -> model.Bones[rig.Head].Position
         | None ->
             let mutable low = Vector3(Single.PositiveInfinity)

@@ -43,6 +43,7 @@ module internal ProfileJson =
 /// Explicit and authored bone springs for secondary motion; independent of lighting and material names.
 module SecondaryMotion =
     open ResultWorkflow
+    open SpringMath
 
     [<NoComparison>]
     type Spring =
@@ -72,6 +73,16 @@ module SecondaryMotion =
             Colliders: Collider array
             ExplicitJson: bool
         }
+
+    [<NoComparison>]
+    type Source =
+        | Acceleration of Profile
+        | Vrm of SpringRig
+
+        member this.HasSprings =
+            match this with
+            | Acceleration profile -> profile.Springs.Length > 0
+            | Vrm rig -> rig.Chains.Length > 0
 
     let private boneOrAncestorMatches (bones: Bone array) predicate start =
         let mutable bone = start
@@ -161,7 +172,7 @@ module SecondaryMotion =
         validateLimits 64 32 false model.Bones model.Height profile
 
     /// Converts authored PMX rigid bodies and spring joints into a bounded spring-and-capsule profile.
-    let private tryFromModel (model: Model) =
+    let private tryFromPmx (model: Model) =
         if
             model.RigidBodies.Length = 0
             || not (Single.IsFinite model.Height)
@@ -474,6 +485,94 @@ module SecondaryMotion =
                     ExplicitJson = false
                 }
 
+    [<Struct; NoComparison>]
+    type private Segment =
+        {
+            Joint: SpringJoint
+            Axis: Vector3
+            Length: float32
+        }
+
+    // Validate independently of the animator's parent-first traversal. A caller can
+    // also construct a Vrm source directly, so the solver uses this same planner.
+    let private tryPlanVerlet (bones: Bone array) (rig: SpringRig) =
+        result {
+            let validNode node = node >= 0 && node < bones.Length
+
+            for group in rig.ColliderGroups do
+                for c in group do
+                    do!
+                        check
+                            (validNode c.Node
+                             && boundedVector c.Offset
+                             && boundedVector c.Tail
+                             && nonnegative c.Radius)
+                            "Invalid VRM spring collider."
+
+            let claimed = Array.zeroCreate<bool> bones.Length
+            let segments = Array.create bones.Length ValueNone
+            let owner = Array.create bones.Length -1
+            let groups = Array.zeroCreate<SpringCollider array array> rig.Chains.Length
+            let mutable budget = 1000000L
+
+            for i in 0 .. rig.Chains.Length - 1 do
+                let chain = rig.Chains[i]
+                let joints = chain.Joints
+                do! check (joints.Length >= 2) "A VRM spring chain requires at least two joints."
+
+                for joint in joints do
+                    do!
+                        check
+                            (validNode joint.Node
+                             && nonnegative joint.HitRadius
+                             && nonnegative joint.Stiffness
+                             && ProfileJson.between 0.f 1.f joint.DragForce
+                             && bounded joint.GravityPower
+                             && boundedVector joint.GravityDir)
+                            "Invalid VRM spring joint."
+
+                for j in 0 .. joints.Length - 2 do
+                    let joint = joints[j]
+                    let node = joint.Node
+                    do! check (not claimed[node]) "VRM spring driver bones must be unique."
+                    claimed[node] <- true
+
+                    let child = bones[joints[j + 1].Node]
+                    let delta = child.Position - bones[node].Position
+                    do! check (child.Parent = node && boundedVector delta) "Invalid VRM spring segment."
+                    let length = delta.Length()
+
+                    if length > 0.f then
+                        owner[node] <- i
+
+                        segments[node] <-
+                            ValueSome
+                                {
+                                    Joint = joint
+                                    Axis = delta / length
+                                    Length = length
+                                }
+
+                let indices = Array.distinct chain.ColliderGroups
+
+                for index in indices do
+                    do! check (index >= 0 && index < rig.ColliderGroups.Length) "Invalid VRM collider group."
+                    budget <- budget - int64 rig.ColliderGroups[index].Length * int64 (joints.Length - 1)
+                    do! check (budget >= 0L) "Too many VRM spring collision tests."
+
+                groups[i] <- indices |> Array.map (fun index -> rig.ColliderGroups[index])
+
+            return segments, owner, groups
+        }
+
+    let private tryFromModel (model: Model) =
+        let rig = model.Rig.Springs
+
+        if rig.Chains.Length > 0 || rig.ColliderGroups.Length > 0 then
+            tryPlanVerlet model.Bones rig |> Result.map (fun _ -> Vrm rig)
+        else
+            tryFromPmx model |> Result.map Acceleration
+
     let fromModel model =
         tryFromModel model |> Result.defaultWith (invalidArg "motion")
 
@@ -497,7 +596,7 @@ module SecondaryMotion =
                     (digest.Length = 64
                      && Seq.forall Uri.IsHexDigit digest
                      && model.SourceSha256 = Some(digest.ToUpperInvariant()))
-                    "The motion profile targets different PMX bytes."
+                    "The motion profile targets different model bytes."
 
             let binding entry =
                 result {
@@ -610,18 +709,12 @@ module SecondaryMotion =
             tryFromModel model
         else
             try
-                readProfile model path
+                readProfile model path |> Result.map Acceleration
             with :? ArgumentException as failure ->
                 Error failure.Message
 
     let load model path =
         tryLoad model path |> Result.defaultWith (invalidArg "motion")
-
-    let private direction fallback (v: Vector3) =
-        if v.LengthSquared() > 1e-12f then
-            Vector3.Normalize v
-        else
-            fallback
 
     let private rotation (a: Vector3) (b: Vector3) =
         let dot = Math.Clamp(Vector3.Dot(a, b), -1.f, 1.f)
@@ -675,25 +768,23 @@ module SecondaryMotion =
         if parent < 0 then local else local * world[parent]
 
     let inline private poseSpring (posed: Matrix4x4) (root: Vector3) rest point =
-        let delta =
-            rotation (direction -Vector3.UnitY (rest - root)) (direction -Vector3.UnitY (point - root))
+        let restDir = direction -Vector3.UnitY (rest - root)
+        let delta = rotation restDir (direction restDir (point - root))
 
         posed
         * Matrix4x4.CreateTranslation(-root)
         * Matrix4x4.CreateFromQuaternion(delta)
         * Matrix4x4.CreateTranslation(root)
 
-    /// One animator owns the solver. Time is in seconds; all lengths use model units.
-    type Solver
-        internal
-        (
-            bones: Bone array,
-            height: float32,
-            rigidBodies: RigidBody array,
-            joints: RigidJoint array,
-            profile: Profile,
-            order: int array
-        ) =
+    let private acceleration
+        (bones: Bone array)
+        height
+        (rigidBodies: RigidBody array)
+        (joints: RigidJoint array)
+        profile
+        (order: int array)
+        (step: float)
+        =
         let profile = validateLimits 256 96 true bones height profile
         let springs = profile.Springs
         let byBone = Array.create bones.Length -1
@@ -747,10 +838,7 @@ module SecondaryMotion =
                     | Some rb -> struct (1us <<< int rb.Group, rb.CollisionMask)
                     | None -> struct (0xFFFFus, 0xFFFFus))
 
-        let mutable tick: float option = None
-        let mutable lastTime = 0.
-        let step = 1. / 120.
-        do springs |> Array.iteri (fun i s -> byBone[s.Bone] <- i)
+        springs |> Array.iteri (fun i s -> byBone[s.Bone] <- i)
 
         let roots = Array.zeroCreate<Vector3> springs.Length
         let rests = Array.zeroCreate<Vector3> springs.Length
@@ -956,10 +1044,262 @@ module SecondaryMotion =
 
                             skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
 
-        new(model: Model, profile: Profile, order: int array) =
-            Solver(model.Bones, model.Height, model.RigidBodies, model.Joints, profile, order)
+        apply
 
-        member _.HasSprings = springs.Length > 0
+    [<NoComparison>]
+    type private VerletChain =
+        {
+            Center: int option
+            Nodes: int array
+            Groups: SpringCollider array array
+        }
+
+    let private chainOrder (hierarchyDeps: SortedSet<int> array) (colliderDeps: SortedSet<int> array) =
+        let count = hierarchyDeps.Length
+        let dependents = Array.init count (fun _ -> ResizeArray<int>())
+        let ready = SortedSet<int>()
+        let remaining = SortedSet<int>()
+        let minimum (indices: SortedSet<int>) = indices.Min
+
+        let isReady i =
+            hierarchyDeps[i].Count = 0 && colliderDeps[i].Count = 0
+
+        for i = 0 to count - 1 do
+            remaining.Add i |> ignore
+
+            if isReady i then
+                ready.Add i |> ignore
+
+            for parent in hierarchyDeps[i] do
+                dependents[parent].Add i
+
+            for driver in colliderDeps[i] do
+                if not (hierarchyDeps[i].Contains driver) then
+                    dependents[driver].Add i
+
+        // Follow skeletal parents first. They form a DAG, so every cycle must
+        // include a chain blocked only by colliders. Only those edges may yield.
+        let breakCycle () =
+            let path = ResizeArray<int>()
+            let seen = HashSet<int>()
+            let mutable i = minimum remaining
+
+            while seen.Add i do
+                path.Add i
+
+                i <-
+                    minimum (
+                        if hierarchyDeps[i].Count > 0 then
+                            hierarchyDeps[i]
+                        else
+                            colliderDeps[i]
+                    )
+
+            let mutable first = count
+
+            for j = path.IndexOf i to path.Count - 1 do
+                let candidate = path[j]
+
+                if hierarchyDeps[candidate].Count = 0 then
+                    first <- min first candidate
+
+            if first = count then
+                invalidOp "Cycle in VRM spring hierarchy."
+
+            first
+
+        Array.init count (fun _ ->
+            let i = if ready.Count > 0 then minimum ready else breakCycle ()
+            remaining.Remove i |> ignore
+            ready.Remove i |> ignore
+
+            for child in dependents[i] do
+                hierarchyDeps[child].Remove i |> ignore
+                colliderDeps[child].Remove i |> ignore
+
+                if isReady child && remaining.Contains child then
+                    ready.Add child |> ignore
+
+            i)
+
+    let private planVerlet (bones: Bone array) (rig: SpringRig) (order: int array) =
+        let segments, owner, groups =
+            tryPlanVerlet bones rig |> Result.defaultWith (invalidArg "motion")
+
+        let hierarchyDeps = Array.init rig.Chains.Length (fun _ -> SortedSet<int>())
+        let colliderDeps = Array.init rig.Chains.Length (fun _ -> SortedSet<int>())
+        let nodes = Array.init rig.Chains.Length (fun _ -> ResizeArray<int>())
+
+        // A passive bone inherits the nearest driven ancestor's owner. Its transform
+        // is refreshed in that same chain, before any dependent collider is sampled.
+        for node in order do
+            let parent = bones[node].Parent
+            let above = if parent < 0 then -1 else owner[parent]
+
+            if owner[node] < 0 then
+                owner[node] <- above
+            elif above >= 0 && above <> owner[node] then
+                hierarchyDeps[owner[node]].Add above |> ignore
+
+            if owner[node] >= 0 then
+                nodes[owner[node]].Add node
+
+        let plans =
+            rig.Chains
+            |> Array.mapi (fun i chain ->
+                for group in groups[i] do
+                    for collider in group do
+                        let driver = owner[collider.Node]
+
+                        if driver >= 0 && driver <> i then
+                            colliderDeps[i].Add driver |> ignore
+
+                {
+                    Center = chain.Center |> Option.filter (fun c -> isAncestor bones c chain.Joints[0].Node)
+                    Nodes = nodes[i].ToArray()
+                    Groups = groups[i]
+                })
+
+        segments, chainOrder hierarchyDeps colliderDeps |> Array.map (fun i -> plans[i])
+
+    let private collide
+        (world: Matrix4x4 array)
+        (groups: SpringCollider array array)
+        (segment: Segment)
+        (head: Vector3)
+        (axis: Vector3)
+        (candidate: Vector3)
+        =
+        let project point =
+            head + direction axis (point - head) * segment.Length
+
+        let mutable point = project candidate
+        let mutable hit = groups.Length > 0
+        let mutable pass = 0
+
+        while hit && pass < 3 do
+            hit <- false
+            pass <- pass + 1
+
+            for group in groups do
+                for collider in group do
+                    let transform = world[collider.Node]
+                    let start = Vector3.Transform(collider.Offset, transform)
+
+                    let closest =
+                        if collider.IsCapsule then
+                            let span = Vector3.Transform(collider.Tail, transform) - start
+                            let lengthSq = span.LengthSquared()
+
+                            if lengthSq > 1e-12f then
+                                start + span * Math.Clamp(Vector3.Dot(point - start, span) / lengthSq, 0.f, 1.f)
+                            else
+                                start
+                        else
+                            start
+
+                    let offset = point - closest
+                    let radius = collider.Radius + segment.Joint.HitRadius
+
+                    if offset.LengthSquared() < radius * radius then
+                        let fallback = if abs axis.Y < 0.9f then Vector3.UnitY else Vector3.UnitX
+                        point <- project (closest + direction fallback offset * radius)
+                        hit <- true
+
+        point
+
+    let private verlet (bones: Bone array) rig order (dt: float32) =
+        let segments, chains = planVerlet bones rig order
+        let tips = Array.zeroCreate<Vector3> bones.Length
+        let previous = Array.zeroCreate<Vector3> bones.Length
+        let world = Array.zeroCreate<Matrix4x4> bones.Length
+
+        let apply
+            (locals: Matrix4x4 array)
+            (primaryWorld: Matrix4x4 array)
+            (skin: Matrix4x4 array)
+            initialize
+            simulate
+            =
+            // Animator has already run parent-first FK for this exact fixed step.
+            Array.Copy(primaryWorld, world, world.Length)
+
+            for chain in chains do
+                let mutable center = Matrix4x4.Identity
+                let mutable inverse = Matrix4x4.Identity
+
+                match chain.Center with
+                | Some node ->
+                    center <- world[node]
+
+                    if not (Matrix4x4.Invert(center, &inverse)) then
+                        invalidOp "Invalid VRM spring center transform."
+                | None -> ()
+
+                for node in chain.Nodes do
+                    let posed = poseBone locals[node] world bones[node].Parent
+                    world[node] <- posed
+
+                    match segments[node] with
+                    | ValueNone -> ()
+                    | ValueSome segment ->
+                        let joint = segment.Joint
+                        let head = posed.Translation
+                        let axis = Vector3.Normalize(Vector3.TransformNormal(segment.Axis, posed))
+                        let rest = head + axis * segment.Length
+
+                        let point =
+                            if initialize then
+                                let tip = Vector3.Transform(rest, inverse)
+                                tips[node] <- tip
+                                previous[node] <- tip
+                                rest
+                            elif simulate then
+                                // Transport both samples with the center. Forces and contacts
+                                // can then be evaluated directly in world space.
+                                let inertia = (tips[node] - previous[node]) * (1.f - joint.DragForce)
+                                let stiff = axis * (dt * joint.Stiffness)
+                                let gravity = joint.GravityDir * (dt * joint.GravityPower)
+                                let next = Vector3.Transform(tips[node] + inertia, center) + stiff + gravity
+                                let point = collide world chain.Groups segment head axis next
+                                previous[node] <- tips[node]
+                                tips[node] <- Vector3.Transform(point, inverse)
+                                point
+                            else
+                                Vector3.Transform(tips[node], center)
+
+                        if not (finite point && finite tips[node]) then
+                            invalidOp "VRM secondary motion produced a non-finite tip."
+
+                        if not initialize then
+                            world[node] <- poseSpring posed head rest point
+
+            for node in order do
+                if segments[node].IsNone then
+                    world[node] <- poseBone locals[node] world bones[node].Parent
+
+                skin[node] <- Matrix4x4.CreateTranslation(-bones[node].Position) * world[node]
+
+        apply
+
+    /// One animator owns the solver. Time is in seconds; all lengths use model units.
+    type Solver internal (rig: RuntimeRig, source: Source, order: int array) =
+        let step, apply =
+            match source with
+            | Acceleration profile ->
+                let step = 1. / 120.
+                step, acceleration rig.Bones rig.Height rig.RigidBodies rig.Joints profile order step
+            | Vrm springs ->
+                let step = 1. / 60.
+                step, verlet rig.Bones springs order (float32 step)
+
+        let maxSteps = int (0.25 / step)
+        let mutable tick: float option = None
+        let mutable lastTime = 0.
+
+        new(model: Model, source: Source, order: int array) = Solver(RuntimeRig.ofModel model, source, order)
+
+        member _.HasSprings = source.HasSprings
         member _.Reset() = tick <- None
 
         member _.Evaluate
@@ -968,7 +1308,7 @@ module SecondaryMotion =
             if not (Double.IsFinite state.Time) then
                 invalidArg "state" "Secondary-motion time must be finite."
 
-            if springs.Length = 0 then
+            if not source.HasSprings then
                 primary state |> ignore
             else
                 let runStep s init sim =
@@ -983,7 +1323,7 @@ module SecondaryMotion =
                     runStep state true false
                     tick <- Some state.Time
                 | Some previousTick ->
-                    let count = min 30 (int (floor ((state.Time - previousTick + 1e-9) / step)))
+                    let count = min maxSteps (int (floor ((state.Time - previousTick + 1e-9) / step)))
 
                     for i = 1 to count do
                         let time = previousTick + float i * step

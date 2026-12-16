@@ -46,6 +46,7 @@ let private suite () =
             SchedulerTests.tests
             testList "terminal" [ Terminal.TerminalDeviceTests.tests; Terminal.TerminalLifecycleTests.tests ]
             TerminalTests.tests
+            VrmTests.tests
             CliTests.tests
             TuiTests.tests
         ]

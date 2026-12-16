@@ -29,6 +29,47 @@ type Vertex =
         EdgeScale: float32
     }
 
+[<RequireQualifiedAccess>]
+type AlphaPolicy =
+    | Inferred
+    | Opaque
+    | Mask of cutoff: float32
+    | Blend
+    | BlendWithDepth
+
+[<RequireQualifiedAccess>]
+type CullMode =
+    | None
+    | Front
+    | Back
+
+[<RequireQualifiedAccess>]
+type OutlineMode =
+    | Pmx
+    | None
+    | World of width: float32
+    | Screen of width: float32
+
+[<NoComparison>]
+type MToon =
+    {
+        AlphaPolicy: AlphaPolicy
+        CullMode: CullMode
+        RenderQueue: int
+        ShadeColor: Vector3
+        ShadeShift: float32
+        ShadeToony: float32
+        MatcapFactor: float32
+        AuthoredCompositing: bool
+        Outline: OutlineMode
+        OutlineMixed: bool
+    }
+
+[<RequireQualifiedAccess; NoComparison>]
+type MaterialSurface =
+    | PmxInferred
+    | AuthoredMToon of MToon
+
 [<NoComparison>]
 type Material =
     {
@@ -43,6 +84,7 @@ type Material =
         ToonTexture: int
         First: int
         Count: int
+        Surface: MaterialSurface
         DoubleSided: bool
         EdgeEnabled: bool
         EdgeSize: float32
@@ -121,7 +163,12 @@ type MorphData =
     | AdditionalUv
 
 [<NoComparison>]
-type Morph = { Name: string; Data: MorphData }
+type Morph =
+    {
+        Name: string
+        Data: MorphData
+        DefaultWeight: float32
+    }
 
 
 [<Struct>]
@@ -157,14 +204,190 @@ type RigidJoint =
     }
 
 [<NoComparison>]
+type Humanoid =
+    {
+        Hips: int
+        Spine: int
+        Chest: int
+        UpperChest: int
+        Neck: int
+        Head: int
+        LeftEye: int
+        RightEye: int
+        BothEyes: int
+        LeftShoulder: int
+        RightShoulder: int
+        LeftUpperArm: int
+        RightUpperArm: int
+        LeftLowerArm: int
+        RightLowerArm: int
+        LeftHand: int
+        RightHand: int
+    }
+
+[<NoComparison>]
+type ExpressionBindings =
+    {
+        Blink: int
+        BlinkLeft: int
+        BlinkRight: int
+        Happy: int
+        Angry: int
+        Sad: int
+        Relaxed: int
+        Surprise: int
+        Shy: int
+        HappyMouth: int
+        ShyMouth: int
+        MouthA: int
+        MouthI: int
+        MouthU: int
+        MouthE: int
+        MouthO: int
+        LookUp: int
+        LookDown: int
+        LookLeft: int
+        LookRight: int
+    }
+
+[<RequireQualifiedAccess>]
+type GazeMode =
+    | Bone
+    | Expression
+
+[<Struct; NoComparison>]
+type SpringJoint =
+    {
+        Node: int
+        HitRadius: float32
+        Stiffness: float32
+        GravityPower: float32
+        GravityDir: Vector3
+        DragForce: float32
+    }
+
+[<Struct; NoComparison>]
+type SpringCollider =
+    {
+        Node: int
+        Offset: Vector3
+        Tail: Vector3
+        Radius: float32
+        IsCapsule: bool
+    }
+
+[<NoComparison>]
+type SpringChain =
+    {
+        Joints: SpringJoint array
+        ColliderGroups: int array
+        Center: int option
+    }
+
+[<NoComparison>]
+type SpringRig =
+    {
+        Chains: SpringChain array
+        ColliderGroups: SpringCollider array array
+    }
+
+[<NoComparison>]
+type PortraitLandmarks =
+    {
+        Head: int
+        LeftEye: int
+        RightEye: int
+        BothEyes: int
+        EyeCenter: Vector3
+        HasTorso: bool
+    }
+
+[<NoComparison>]
+type RigBindings =
+    {
+        Humanoid: Humanoid
+        Expressions: ExpressionBindings
+        Gaze: GazeMode
+        Springs: SpringRig
+    }
+
+module RigBindings =
+    // Each slot has one VRM key and one exact PMX procedural name. Empty names are unbound.
+    let resolve bone expression gaze springs =
+        let humanoid =
+            {
+                Hips = bone "hips" "下半身"
+                Spine = bone "spine" "上半身"
+                Chest = bone "chest" "上半身2"
+                UpperChest = bone "upperChest" ""
+                Neck = bone "neck" "首"
+                Head = bone "head" "頭"
+                LeftEye = bone "leftEye" "左目"
+                RightEye = bone "rightEye" "右目"
+                BothEyes = bone "bothEyes" "両目"
+                LeftShoulder = bone "leftShoulder" "左肩"
+                RightShoulder = bone "rightShoulder" "右肩"
+                LeftUpperArm = bone "leftUpperArm" "左腕"
+                RightUpperArm = bone "rightUpperArm" "右腕"
+                LeftLowerArm = bone "leftLowerArm" "左ひじ"
+                RightLowerArm = bone "rightLowerArm" "右ひじ"
+                LeftHand = bone "leftHand" "左手首"
+                RightHand = bone "rightHand" "右手首"
+            }
+
+        let expressions =
+            {
+                Blink = expression "blink" "まばたき"
+                BlinkLeft = expression "blink_l" ""
+                BlinkRight = expression "blink_r" ""
+                Happy = expression "joy" "にこり"
+                Angry = expression "angry" "怒り"
+                Sad = expression "sorrow" "困る"
+                Relaxed = expression "fun" "なごみ"
+                Surprise = expression "surprise" "びっくり"
+                Shy = expression "shy" "照れ"
+                HappyMouth = expression "happyMouth" "わらい口"
+                ShyMouth = expression "shyMouth" "ω"
+                MouthA = expression "a" "あ"
+                MouthI = expression "i" "い"
+                MouthU = expression "u" "う"
+                MouthE = expression "e" "え"
+                MouthO = expression "o" "お"
+                LookUp = expression "lookUp" ""
+                LookDown = expression "lookDown" ""
+                LookLeft = expression "lookLeft" ""
+                LookRight = expression "lookRight" ""
+            }
+
+        {
+            Humanoid = humanoid
+            Expressions = expressions
+            Gaze = gaze
+            Springs = springs
+        }
+
+    let pmx (bones: Bone array) (morphs: Morph array) =
+        let find items nameOf _ name =
+            if name = "" then
+                -1
+            else
+                items
+                |> Array.tryFindIndex (fun item -> nameOf item = name)
+                |> Option.defaultValue -1
+
+        resolve (find bones _.Name) (find morphs _.Name) GazeMode.Bone { Chains = [||]; ColliderGroups = [||] }
+
+[<NoComparison>]
 type Model =
     {
         Name: string
         SourceSha256: string option
+        Portrait: PortraitLandmarks option
         Vertices: Vertex array
         Indices: int array
         Textures: TextureImage array
         Materials: Material array
+        Rig: RigBindings
         Bones: Bone array
         Morphs: Morph array
         RigidBodies: RigidBody array
@@ -175,6 +398,7 @@ type Model =
 [<NoComparison>]
 type internal RuntimeRig =
     {
+        Bindings: RigBindings
         Bones: Bone array
         Height: float32
         Morphs: Morph array
@@ -185,9 +409,10 @@ type internal RuntimeRig =
 module internal RuntimeRig =
     let ofModel (model: Model) =
         {
+            Bindings = model.Rig
             Bones = model.Bones
             Height = model.Height
-            // Name lookups, group targets, and GPU weights all use the original PMX slots.
+            // Name lookups, group targets, and GPU weights all use the original slots.
             Morphs =
                 model.Morphs
                 |> Array.map (fun morph ->
@@ -225,19 +450,38 @@ module Bone =
 
 /// Shared rest-pose landmarks for framing, head-space shading and material inference.
 module internal PortraitRig =
-    [<NoComparison>]
-    type Landmarks =
-        {
-            Head: int
-            LeftEye: int
-            RightEye: int
-            BothEyes: int
-            EyeCenter: Vector3
-            HasTorso: bool
-        }
+    let private landmarks (bones: Bone array) height head left right both hasTorso =
+        let paired = left >= 0 && right >= 0
 
-    let tryFind (model: Model) =
-        let bones = model.Bones
+        if head < 0 || head >= bones.Length then
+            None
+        else
+            let center =
+                if paired then
+                    (bones[left].Position + bones[right].Position) * 0.5f
+                elif
+                    both >= 0
+                    && bones[both].Position.Y >= bones[head].Position.Y - height * 0.02f
+                    && bones[both].Position.Y <= bones[head].Position.Y + height * 0.085f
+                then
+                    bones[both].Position
+                else
+                    bones[head].Position + Vector3(0.f, height * 0.052f, 0.f)
+
+            Some
+                {
+                    Head = head
+                    LeftEye = left
+                    RightEye = right
+                    BothEyes = both
+                    EyeCenter = center
+                    HasTorso = bones[head].Parent >= 0 || paired || hasTorso
+                }
+
+    let ofHumanoid bones height (h: Humanoid) =
+        landmarks bones height h.Head h.LeftEye h.RightEye h.BothEyes (h.Neck >= 0 || h.Spine >= 0 || h.Hips >= 0)
+
+    let pmx (bones: Bone array) height =
 
         let key (name: string) =
             let local = name.Substring(name.LastIndexOf(':') + 1)
@@ -278,38 +522,20 @@ module internal PortraitRig =
             else
                 -1
 
-        if head < 0 || head >= bones.Length then
-            None
-        else
-            let center =
-                if paired then
-                    (bones[left].Position + bones[right].Position) * 0.5f
-                elif
-                    both >= 0
-                    && bones[both].Position.Y >= bones[head].Position.Y - model.Height * 0.02f
-                    && bones[both].Position.Y <= bones[head].Position.Y + model.Height * 0.085f
-                then
-                    bones[both].Position
-                else
-                    bones[head].Position + Vector3(0.f, model.Height * 0.052f, 0.f)
-
-            Some
-                {
-                    Head = head
-                    LeftEye = left
-                    RightEye = right
-                    BothEyes = both
-                    EyeCenter = center
-                    HasTorso =
-                        bones[head].Parent >= 0
-                        || paired
-                        || index "首" [ "上半身"; "下半身"; "neck"; "spine"; "chest"; "torso"; "hips" ] >= 0
-                }
+        landmarks
+            bones
+            height
+            head
+            left
+            right
+            both
+            (index "首" [ "上半身"; "下半身"; "neck"; "spine"; "chest"; "torso"; "hips" ] >= 0)
 
 module Morph =
     let vertex name offsets =
         {
             Name = name
+            DefaultWeight = 0.f
             Data = MorphData.Vertex offsets
         }
 
@@ -342,6 +568,12 @@ module Morph =
 module Model =
     // Picking stores material + 1 in one byte; zero identifies the background.
     let maximumMaterials = int Byte.MaxValue
+    let internal maximumFileBytes = 128L * 1024L * 1024L
+    let internal maximumVertices = 1000000
+    let internal maximumIndices = 4000000
+    let internal maximumBones = 10000
+    let internal maximumMorphs = 10000
+    let internal maximumMorphEntries = 1000000
 
     type private TextureSource =
         | TextureFile of path: string * width: int * height: int
@@ -441,6 +673,76 @@ module Model =
 
     let textureBudget model =
         tryTextureBudget model |> Result.defaultWith invalidOp
+
+    let private opaqueTexture reserve (textures: ResizeArray<TextureImage>) retainAlpha source =
+        let original = textures[source]
+        let mutable alpha = 3
+
+        while alpha < original.Rgba.Length && original.Rgba[alpha] = 255uy do
+            alpha <- alpha + 4
+
+        if alpha >= original.Rgba.Length then
+            source
+        else
+            let rgba =
+                if retainAlpha then
+                    reserve (int64 original.PixelCount)
+                    Array.copy original.Rgba
+                else
+                    original.Rgba
+
+            while alpha < rgba.Length do
+                rgba[alpha] <- 255uy
+                alpha <- alpha + 4
+
+            if retainAlpha then
+                textures.Add { original with Rgba = rgba }
+                textures.Count - 1
+            else
+                source
+
+    // Upload premultiplies albedo. Preserve RGB under zero alpha for opaque surfaces,
+    // retaining a distinct alpha-bearing source if another material uses it.
+    let internal prepareTextures
+        (budget: TextureBudget)
+        retainAlpha
+        (textures: TextureImage array)
+        (materials: Material array)
+        =
+        let images = ResizeArray<TextureImage>(textures)
+        let opaque = System.Collections.Generic.Dictionary<int, int>()
+
+        let reserve n =
+            if not (budget.TryReserve n) then
+                raise (InvalidDataException "Avatar textures exceed the combined 256 Mi-pixel budget.")
+
+        let solid source =
+            if source < 0 then
+                -1
+            else
+                match opaque.TryGetValue source with
+                | true, i -> i
+                | false, _ ->
+                    let i = opaqueTexture reserve images (retainAlpha source) source
+                    opaque.Add(source, i)
+                    i
+
+        let parts =
+            materials
+            |> Array.map (fun m ->
+                match m.Surface with
+                | MaterialSurface.PmxInferred -> m
+                | MaterialSurface.AuthoredMToon settings ->
+                    { m with
+                        Texture =
+                            if settings.AlphaPolicy = AlphaPolicy.Opaque then
+                                solid m.Texture
+                            else
+                                m.Texture
+                        SphereTexture = solid m.SphereTexture
+                    })
+
+        images.ToArray(), parts
 
     let private formatError section reason =
         InvalidDataException($"PMX %s{section}: %s{reason}")
@@ -543,7 +845,7 @@ module Model =
         setSection "vertices"
 
         let vertices =
-            Array.init (count 1000000) (fun _ ->
+            Array.init (count maximumVertices) (fun _ ->
                 let position, normal, uv = v3 (), v3 (), v2 ()
 
                 if
@@ -619,7 +921,7 @@ module Model =
 
         setSection "indices"
 
-        let indexCount = count 4000000
+        let indexCount = count maximumIndices
 
         if indexCount % 3 <> 0 then
             invalid "Invalid PMX triangle indices."
@@ -729,6 +1031,7 @@ module Model =
                         ToonTexture = toonTexture
                         First = first
                         Count = n
+                        Surface = MaterialSurface.PmxInferred
                         DoubleSided = flags &&& 1uy <> 0uy
                         EdgeEnabled = flags &&& 16uy <> 0uy
                         EdgeSize = edgeSize
@@ -744,7 +1047,7 @@ module Model =
         setSection "bones"
 
         let bones =
-            Array.init (count 10000) (fun _ ->
+            Array.init (count maximumBones) (fun _ ->
                 let name = str ()
                 let english = str ()
                 let position = v3 ()
@@ -837,10 +1140,10 @@ module Model =
 
         setSection "morphs"
 
-        let mutable remainingMorphEntries = 1000000
+        let mutable remainingMorphEntries = maximumMorphEntries
 
         let morphs =
-            Array.init (count 10000) (fun _ ->
+            Array.init (count maximumMorphs) (fun _ ->
                 let name = str ()
                 str () |> ignore
                 r.ReadByte() |> ignore
@@ -963,6 +1266,7 @@ module Model =
 
                 {
                     Name = name
+                    DefaultWeight = 0.f
                     Data =
                         match data with
                         | MorphData.Group offsets -> MorphData.Group offsets[.. entries - 1]
@@ -1172,33 +1476,7 @@ module Model =
                 source
             else
                 if opaqueIndices[source] < 0 then
-                    let original = textures[source]
-                    let mutable alpha = 3
-
-                    while alpha < original.Rgba.Length && original.Rgba[alpha] = 255uy do
-                        alpha <- alpha + 4
-
-                    if alpha >= original.Rgba.Length then
-                        opaqueIndices[source] <- source
-                    else
-                        let retainAlpha = albedo.Contains source
-
-                        let rgba =
-                            if retainAlpha then
-                                reserve (int64 original.PixelCount)
-                                Array.copy original.Rgba
-                            else
-                                original.Rgba
-
-                        while alpha < rgba.Length do
-                            rgba[alpha] <- 255uy
-                            alpha <- alpha + 4
-
-                        if retainAlpha then
-                            opaqueIndices[source] <- textures.Count
-                            textures.Add { original with Rgba = rgba }
-                        else
-                            opaqueIndices[source] <- source
+                    opaqueIndices[source] <- opaqueTexture reserve textures (albedo.Contains source) source
 
                 opaqueIndices[source]
 
@@ -1218,10 +1496,12 @@ module Model =
         {
             Name = name
             SourceSha256 = Some sourceSha256
+            Portrait = PortraitRig.pmx bones height
             Vertices = vertices
             Indices = indices
             Textures = textures.ToArray()
             Materials = materials
+            Rig = RigBindings.pmx bones morphs
             Bones = bones
             Morphs = morphs
             RigidBodies = rigidBodies
@@ -1229,17 +1509,7 @@ module Model =
             Height = height
         }
 
-    let load (path: string) =
-        let fileBytes =
-            use input = File.OpenRead path
-
-            if input.Length > 128L * 1024L * 1024L then
-                invalidOp "PMX file exceeds 128 MiB."
-
-            let buf = Array.zeroCreate<byte>(int input.Length)
-            input.ReadExactly buf
-            buf
-
+    let internal parsePmx path fileBytes =
         let mutable section = "header"
 
         try

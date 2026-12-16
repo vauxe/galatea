@@ -103,6 +103,7 @@ fn display_color(c: vec3<f32>) -> vec3<f32> {
 
     // Crisp internal material/depth crease ink complementing 4x MSAA inverted-hull silhouette outlines.
     // Neighbors step by the supersampling scale so lines keep one grid sample of weight after downsampling.
+    // The authored strength nibble already includes the interpolated outline mask.
     let strength = f32((pick.w >> 12u) & 15u) / 15.0;
     let inkStep = max(1, i32(floor(ssScale + 0.5)));
     if material != 0u && strength > 0.0 && all(pos >= vec2(inkStep)) && all(pos < size - vec2(inkStep)) {
@@ -128,7 +129,10 @@ fn display_color(c: vec3<f32>) -> vec3<f32> {
             let baseSrgb = encode_srgb(geometry_base(geomSample));
             let luma = dot(baseSrgb, vec3(0.299, 0.587, 0.114));
             let saturated = clamp(mix(vec3(luma), baseSrgb, 1.55) * 0.36, vec3(0.03), vec3(0.65));
-            let edge = mix(authoredEdge, mix(authoredEdge, saturated, 0.80), tintStrength);
+            var edge = mix(authoredEdge, mix(authoredEdge, saturated, 0.80), tintStrength);
+            if (geometry_aux(geomSample) & 8u) != 0u {
+                edge = encode_srgb(authoredEdge * mix(vec3(1.0), gradedFg, tintStrength));
+            }
             let amount = 0.34 * internal * smoothstep(0.5, 1.0, coverage) * strength;
             gradedFg = srgb_to_linear(mix(encode_srgb(gradedFg), edge, amount));
         }
